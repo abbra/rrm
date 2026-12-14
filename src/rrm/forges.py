@@ -1,0 +1,615 @@
+"""Unified forge adapters operating over `gh` (GitHub), `glab` (GitLab), and `fj` (Forgejo) CLIs
+with REST API fallbacks.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .ingestors.submission_parser import extract_diff_files
+from .models import ForumItem, ForumPost, ReviewRecord, Submission
+from .topics import TopicClassifier
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _run_cli(cmd: list[str], *, cwd: str | Path | None = None) -> str:
+    proc = subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout
+
+
+def _http_json(url: str, headers: dict[str, str], *, method: str = "GET", payload: dict[str, Any] | None = None) -> Any:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _http_text(url: str, headers: dict[str, str]) -> str:
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def format_review_markdown(record: ReviewRecord) -> str:
+    """Format a ReviewRecord as a Markdown comment suitable for posting to a forge PR/MR."""
+    lines = [
+        f"### Request Review Memory (`{record.verdict.upper()}`)",
+        "",
+        record.summary,
+    ]
+    if record.findings:
+        lines.append("")
+        lines.append("#### Findings")
+        for f in record.findings:
+            loc = f"`{f.file_path}:{f.line}`" if f.line else (f"`{f.file_path}`" if f.file_path else "")
+            loc_part = f" ({loc})" if loc else ""
+            lines.append(f"- **[{f.severity.upper()}] `{f.pattern_key}`**{loc_part}: {f.message}")
+            if f.suggestion:
+                lines.append(f"  - *Suggestion*: {f.suggestion}")
+    lines.append("")
+    lines.append(f"_Review ID: `{record.review_id}` | Model: `{record.model}` ({record.mode})_")
+    return "\n".join(lines)
+
+
+class ForgeAdapter:
+    """Base interface for GitHub (`gh`), GitLab (`glab`), and Forgejo (`fj`) integrations."""
+
+    forge_name: str = "base"
+
+    def __init__(
+        self,
+        *,
+        repo: str = "",
+        host: str = "",
+        remote: str = "",
+        cwd: str | Path | None = None,
+        token: str = "",
+        use_cli: bool = True,
+    ) -> None:
+        self.repo = repo
+        self.host = host
+        self.remote = remote
+        self.cwd = Path(cwd) if cwd else None
+        self.token = token
+        self.use_cli = use_cli
+
+    def fetch_submission(self, pr_id: str, classifier: TopicClassifier) -> Submission:
+        raise NotImplementedError
+
+    def fetch_issues(self, classifier: TopicClassifier, *, state: str = "all", limit: int = 50) -> list[ForumItem]:
+        raise NotImplementedError
+
+    def post_review(self, pr_id: str, record: ReviewRecord) -> dict[str, Any]:
+        raise NotImplementedError
+
+
+class GitHubForgeAdapter(ForgeAdapter):
+    """Operates over `gh` CLI (preferred) or GitHub REST API."""
+
+    forge_name = "github"
+
+    def _has_cli(self) -> bool:
+        return self.use_cli and shutil.which("gh") is not None
+
+    def _repo_flags(self) -> list[str]:
+        return ["--repo", self.repo] if self.repo else []
+
+    def _api_headers(self) -> dict[str, str]:
+        tok = self.token or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN", "")
+        h = {"User-Agent": "rrm/0.1", "Accept": "application/vnd.github+json"}
+        if tok:
+            h["Authorization"] = f"Bearer {tok}"
+        return h
+
+    def fetch_submission(self, pr_id: str, classifier: TopicClassifier) -> Submission:
+        if self._has_cli():
+            fields = "number,title,body,author,url,baseRefName,headRefName,labels,createdAt,files"
+            meta_raw = _run_cli(
+                ["gh", "pr", "view", str(pr_id), *self._repo_flags(), "--json", fields],
+                cwd=self.cwd,
+            )
+            pr = json.loads(meta_raw)
+            diff_text = _run_cli(["gh", "pr", "diff", str(pr_id), *self._repo_flags()], cwd=self.cwd)
+            author = pr.get("author") or {}
+            author_name = str(author.get("login") or author.get("name") or "unknown")
+            author_email = str(author.get("email") or f"{author_name}@users.noreply.github.com")
+            labels = [
+                (lbl["name"] if isinstance(lbl, dict) else str(lbl))
+                for lbl in (pr.get("labels") or [])
+            ]
+            files = extract_diff_files(diff_text) or [
+                str(f.get("path")) for f in (pr.get("files") or []) if isinstance(f, dict) and f.get("path")
+            ]
+            title = str(pr.get("title") or f"PR #{pr_id}")
+            description = str(pr.get("body") or "")
+            topics = classifier.classify(paths=files, text=f"{title}\n{description}", labels=labels)
+            return Submission(
+                submission_id=f"github-pr-{pr.get('number', pr_id)}",
+                source_kind="github_pr",
+                title=title,
+                author_name=author_name,
+                author_email=author_email,
+                created_at=str(pr.get("createdAt") or _now_iso()),
+                diff_text=diff_text,
+                description=description,
+                files_changed=files,
+                topics=topics,
+                url=str(pr.get("url") or ""),
+                base_ref=str(pr.get("baseRefName") or ""),
+                head_ref=str(pr.get("headRefName") or ""),
+                metadata={"forge": "github", "labels": labels, "number": pr.get("number", pr_id)},
+            )
+
+        if not self.repo:
+            raise RuntimeError("`gh` CLI not available; pass --forge-repo owner/repo for GitHub REST fallback.")
+        base_api = f"https://{self.host}/api/v3" if self.host else "https://api.github.com"
+        pr_url = f"{base_api}/repos/{self.repo}/pulls/{pr_id}"
+        pr = _http_json(pr_url, self._api_headers())
+        diff_headers = dict(self._api_headers())
+        diff_headers["Accept"] = "application/vnd.github.v3.diff"
+        diff_text = _http_text(pr_url, diff_headers)
+        user = pr.get("user") or {}
+        author_name = str(user.get("login") or "unknown")
+        labels = [str(l["name"]) for l in (pr.get("labels") or []) if isinstance(l, dict)]
+        files = extract_diff_files(diff_text)
+        title = str(pr.get("title") or f"PR #{pr_id}")
+        description = str(pr.get("body") or "")
+        return Submission(
+            submission_id=f"github-pr-{pr.get('number', pr_id)}",
+            source_kind="github_pr",
+            title=title,
+            author_name=author_name,
+            author_email=f"{author_name}@users.noreply.github.com",
+            created_at=str(pr.get("created_at") or _now_iso()),
+            diff_text=diff_text,
+            description=description,
+            files_changed=files,
+            topics=classifier.classify(paths=files, text=f"{title}\n{description}", labels=labels),
+            url=str(pr.get("html_url") or ""),
+            base_ref=str((pr.get("base") or {}).get("ref") or ""),
+            head_ref=str((pr.get("head") or {}).get("ref") or ""),
+            metadata={"forge": "github", "labels": labels, "number": pr.get("number", pr_id)},
+        )
+
+    def fetch_issues(self, classifier: TopicClassifier, *, state: str = "all", limit: int = 50) -> list[ForumItem]:
+        if self._has_cli():
+            fields = "number,title,body,author,state,labels,createdAt,updatedAt,url,comments"
+            raw = _run_cli(
+                [
+                    "gh",
+                    "issue",
+                    "list",
+                    *self._repo_flags(),
+                    "--state",
+                    state,
+                    "--limit",
+                    str(limit),
+                    "--json",
+                    fields,
+                ],
+                cwd=self.cwd,
+            )
+            issues = json.loads(raw)
+        else:
+            if not self.repo:
+                raise RuntimeError("`gh` CLI not available; pass --forge-repo owner/repo for GitHub REST fallback.")
+            base_api = f"https://{self.host}/api/v3" if self.host else "https://api.github.com"
+            url = f"{base_api}/repos/{self.repo}/issues?state={state}&per_page={limit}"
+            issues = [i for i in _http_json(url, self._api_headers()) if "pull_request" not in i]
+
+        items: list[ForumItem] = []
+        for it in issues:
+            labels = [
+                (lbl["name"] if isinstance(lbl, dict) else str(lbl))
+                for lbl in (it.get("labels") or [])
+            ]
+            author_obj = it.get("author") or it.get("user") or {}
+            author = str(author_obj.get("login") if isinstance(author_obj, dict) else author_obj)
+            posts = [
+                ForumPost(
+                    post_id=str(c.get("id", idx)),
+                    author=str((c.get("author") or {}).get("login") if isinstance(c.get("author"), dict) else ""),
+                    created_at=str(c.get("createdAt") or c.get("created_at") or ""),
+                    body=str(c.get("body") or ""),
+                )
+                for idx, c in enumerate(it.get("comments") or [])
+                if isinstance(c, dict)
+            ]
+            title = str(it.get("title") or "")
+            body = str(it.get("body") or "")
+            items.append(
+                ForumItem(
+                    source_kind="github_issue",
+                    external_id=str(it.get("number") or it.get("id")),
+                    title=title,
+                    author=author,
+                    status=str(it.get("state") or "open").lower(),
+                    created_at=str(it.get("createdAt") or it.get("created_at") or _now_iso()),
+                    updated_at=str(it.get("updatedAt") or it.get("updated_at") or it.get("createdAt") or _now_iso()),
+                    url=str(it.get("url") or it.get("html_url") or ""),
+                    body=body,
+                    labels=labels,
+                    topics=classifier.classify(text="\n".join([title, body] + [p.body for p in posts]), labels=labels),
+                    posts=posts,
+                )
+            )
+        return items
+
+    def post_review(self, pr_id: str, record: ReviewRecord) -> dict[str, Any]:
+        body = format_review_markdown(record)
+        if self._has_cli():
+            verdict_flag = {
+                "approve": "--approve",
+                "request_changes": "--request-changes",
+            }.get(record.verdict, "--comment")
+            out = _run_cli(
+                ["gh", "pr", "review", str(pr_id), *self._repo_flags(), verdict_flag, "--body", body],
+                cwd=self.cwd,
+            )
+            return {"forge": "github", "via": "gh", "pr_id": pr_id, "output": out.strip()}
+        if not self.repo:
+            raise RuntimeError("`gh` CLI not available; pass --forge-repo owner/repo.")
+        base_api = f"https://{self.host}/api/v3" if self.host else "https://api.github.com"
+        event = {"approve": "APPROVE", "request_changes": "REQUEST_CHANGES"}.get(record.verdict, "COMMENT")
+        res = _http_json(
+            f"{base_api}/repos/{self.repo}/pulls/{pr_id}/reviews",
+            self._api_headers(),
+            method="POST",
+            payload={"body": body, "event": event},
+        )
+        return {"forge": "github", "via": "rest", "pr_id": pr_id, "id": res.get("id")}
+
+
+class GitLabForgeAdapter(ForgeAdapter):
+    """Operates over `glab` CLI (preferred) or GitLab REST API v4."""
+
+    forge_name = "gitlab"
+
+    def _has_cli(self) -> bool:
+        return self.use_cli and shutil.which("glab") is not None
+
+    def _repo_flags(self) -> list[str]:
+        return ["--repo", self.repo] if self.repo else []
+
+    def _api_base(self) -> str:
+        host = (self.host or os.environ.get("GITLAB_HOST") or "gitlab.com").strip()
+        if host.startswith("http://") or host.startswith("https://"):
+            return f"{host.rstrip('/')}/api/v4"
+        return f"https://{host}/api/v4"
+
+    def _api_headers(self) -> dict[str, str]:
+        tok = self.token or os.environ.get("GITLAB_TOKEN") or os.environ.get("GLAB_TOKEN", "")
+        h = {"User-Agent": "rrm/0.1", "Content-Type": "application/json"}
+        if tok:
+            h["PRIVATE-TOKEN"] = tok
+        return h
+
+    def _changes_to_diff(self, changes: list[dict[str, Any]]) -> str:
+        chunks: list[str] = []
+        for ch in changes:
+            old_p = ch.get("old_path", "")
+            new_p = ch.get("new_path", old_p)
+            diff = ch.get("diff", "")
+            chunks.append(f"diff --git a/{old_p} b/{new_p}\n--- a/{old_p}\n+++ b/{new_p}\n{diff}")
+        return "\n".join(chunks)
+
+    def fetch_submission(self, pr_id: str, classifier: TopicClassifier) -> Submission:
+        if self._has_cli():
+            mr = json.loads(
+                _run_cli(["glab", "mr", "view", str(pr_id), *self._repo_flags(), "--output", "json"], cwd=self.cwd)
+            )
+            diff_text = _run_cli(["glab", "mr", "diff", str(pr_id), *self._repo_flags(), "--raw"], cwd=self.cwd)
+        else:
+            if not self.repo:
+                raise RuntimeError("`glab` CLI not available; pass --forge-repo group/project for GitLab REST fallback.")
+            proj = urllib.parse.quote(self.repo, safe="")
+            mr = _http_json(f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}/changes", self._api_headers())
+            diff_text = self._changes_to_diff(mr.get("changes") or [])
+
+        author = mr.get("author") or {}
+        author_name = str(author.get("username") or author.get("name") or "unknown")
+        author_email = str(author.get("email") or f"{author_name}@users.noreply.gitlab.local")
+        labels = [str(l) for l in (mr.get("labels") or [])]
+        files = extract_diff_files(diff_text)
+        title = str(mr.get("title") or f"MR !{pr_id}")
+        description = str(mr.get("description") or "")
+        iid = mr.get("iid") or pr_id
+        return Submission(
+            submission_id=f"gitlab-mr-{iid}",
+            source_kind="gitlab_mr",
+            title=title,
+            author_name=author_name,
+            author_email=author_email,
+            created_at=str(mr.get("created_at") or _now_iso()),
+            diff_text=diff_text,
+            description=description,
+            files_changed=files,
+            topics=classifier.classify(paths=files, text=f"{title}\n{description}", labels=labels),
+            url=str(mr.get("web_url") or ""),
+            base_ref=str(mr.get("target_branch") or ""),
+            head_ref=str(mr.get("source_branch") or ""),
+            metadata={"forge": "gitlab", "labels": labels, "iid": iid},
+        )
+
+    def fetch_issues(self, classifier: TopicClassifier, *, state: str = "all", limit: int = 50) -> list[ForumItem]:
+        if self._has_cli():
+            cmd = ["glab", "issue", "list", *self._repo_flags(), "--per-page", str(limit), "--output", "json"]
+            if state == "all":
+                cmd.append("--all")
+            elif state == "closed":
+                cmd.append("--closed")
+            issues = json.loads(_run_cli(cmd, cwd=self.cwd))
+        else:
+            if not self.repo:
+                raise RuntimeError("`glab` CLI not available; pass --forge-repo group/project for GitLab REST fallback.")
+            proj = urllib.parse.quote(self.repo, safe="")
+            url = f"{self._api_base()}/projects/{proj}/issues?state={state}&per_page={limit}"
+            issues = _http_json(url, self._api_headers())
+
+        items: list[ForumItem] = []
+        for it in issues:
+            author = it.get("author") or {}
+            labels = [str(l) for l in (it.get("labels") or [])]
+            title = str(it.get("title") or "")
+            body = str(it.get("description") or "")
+            items.append(
+                ForumItem(
+                    source_kind="gitlab_issue",
+                    external_id=str(it.get("iid") or it.get("id")),
+                    title=title,
+                    author=str(author.get("username") or author.get("name") or ""),
+                    status=str(it.get("state") or "opened").lower(),
+                    created_at=str(it.get("created_at") or _now_iso()),
+                    updated_at=str(it.get("updated_at") or it.get("created_at") or _now_iso()),
+                    url=str(it.get("web_url") or ""),
+                    body=body,
+                    labels=labels,
+                    topics=classifier.classify(text=f"{title}\n{body}", labels=labels),
+                )
+            )
+        return items
+
+    def post_review(self, pr_id: str, record: ReviewRecord) -> dict[str, Any]:
+        body = format_review_markdown(record)
+        if self._has_cli():
+            out = _run_cli(
+                ["glab", "mr", "note", str(pr_id), *self._repo_flags(), "--message", body],
+                cwd=self.cwd,
+            )
+            return {"forge": "gitlab", "via": "glab", "pr_id": pr_id, "output": out.strip()}
+        if not self.repo:
+            raise RuntimeError("`glab` CLI not available; pass --forge-repo group/project.")
+        proj = urllib.parse.quote(self.repo, safe="")
+        res = _http_json(
+            f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}/notes",
+            self._api_headers(),
+            method="POST",
+            payload={"body": body},
+        )
+        return {"forge": "gitlab", "via": "rest", "pr_id": pr_id, "id": res.get("id")}
+
+
+class ForgejoForgeAdapter(ForgeAdapter):
+    """Operates over `fj` (forgejo-cli) or Forgejo/Gitea REST API v1."""
+
+    forge_name = "forgejo"
+
+    def _has_cli(self) -> bool:
+        return self.use_cli and shutil.which("fj") is not None
+
+    def _fj_global_flags(self) -> list[str]:
+        flags = ["--style", "minimal"]
+        if self.host:
+            flags.extend(["--host", self.host])
+        if self.cwd:
+            flags.extend(["--cwd", str(self.cwd)])
+        return flags
+
+    def _fj_pr_flags(self) -> list[str]:
+        flags: list[str] = []
+        if self.remote:
+            flags.extend(["--remote", self.remote])
+        return flags
+
+    def _api_base(self) -> str:
+        host = (self.host or os.environ.get("FORGEJO_HOST") or "codeberg.org").strip()
+        if host.startswith("http://") or host.startswith("https://"):
+            return f"{host.rstrip('/')}/api/v1"
+        return f"https://{host}/api/v1"
+
+    def _api_headers(self) -> dict[str, str]:
+        tok = self.token or os.environ.get("FORGEJO_TOKEN") or os.environ.get("GITEA_TOKEN", "")
+        h = {"User-Agent": "rrm/0.1", "Content-Type": "application/json"}
+        if tok:
+            h["Authorization"] = f"token {tok}"
+        return h
+
+    def _parse_fj_body(self, text: str, pr_id: str) -> tuple[str, str, str]:
+        """Parse `fj --style minimal pr view <id> body` output into (title, author, description)."""
+        lines = [ln.rstrip() for ln in text.splitlines()]
+        title = f"PR #{pr_id}"
+        author = "unknown"
+        desc_lines: list[str] = []
+        for idx, ln in enumerate(lines):
+            stripped = ln.strip()
+            if idx == 0 and stripped:
+                # Often formatted like "#12 Title here" or "Title here (#12)"
+                title = re.sub(r"^#\d+\s+", "", stripped).strip() or title
+                continue
+            m_author = re.match(r"^(?:Author|Opened by|Created by|By):\s*@?([^\s(]+)", stripped, re.IGNORECASE)
+            if m_author:
+                author = m_author.group(1).strip()
+                continue
+            desc_lines.append(ln)
+        return title, author, "\n".join(desc_lines).strip()
+
+    def fetch_submission(self, pr_id: str, classifier: TopicClassifier) -> Submission:
+        # If REST repo + token/host explicitly given and CLI disabled, use REST API directly
+        if self._has_cli() and not (self.repo and not self.cwd and not self.remote):
+            base = ["fj", *self._fj_global_flags(), "pr", *self._fj_pr_flags(), "view", str(pr_id)]
+            body_out = _run_cli([*base, "body"], cwd=self.cwd)
+            diff_text = _run_cli([*base, "diff"], cwd=self.cwd)
+            try:
+                labels_out = _run_cli([*base, "labels"], cwd=self.cwd)
+                labels = [ln.strip("- •\t ") for ln in labels_out.splitlines() if ln.strip()]
+            except subprocess.CalledProcessError:
+                labels = []
+            title, author_name, description = self._parse_fj_body(body_out, pr_id)
+            files = extract_diff_files(diff_text)
+            return Submission(
+                submission_id=f"forgejo-pr-{pr_id}",
+                source_kind="forgejo_pr",
+                title=title,
+                author_name=author_name,
+                author_email=f"{author_name}@users.noreply.forgejo.local",
+                created_at=_now_iso(),
+                diff_text=diff_text,
+                description=description,
+                files_changed=files,
+                topics=classifier.classify(paths=files, text=f"{title}\n{description}", labels=labels),
+                metadata={"forge": "forgejo", "via": "fj", "labels": labels, "number": pr_id},
+            )
+
+        if not self.repo:
+            raise RuntimeError("`fj` CLI not used/available; pass --forge-repo owner/repo for Forgejo REST API.")
+        pr_url = f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}"
+        pr = _http_json(pr_url, self._api_headers())
+        diff_url = str(pr.get("diff_url") or f"{pr_url}.diff")
+        diff_text = _http_text(diff_url, self._api_headers())
+        user = pr.get("user") or {}
+        author_name = str(user.get("login") or user.get("username") or "unknown")
+        author_email = str(user.get("email") or f"{author_name}@users.noreply.forgejo.local")
+        labels = [str(l["name"]) for l in (pr.get("labels") or []) if isinstance(l, dict)]
+        files = extract_diff_files(diff_text)
+        title = str(pr.get("title") or f"PR #{pr_id}")
+        description = str(pr.get("body") or "")
+        return Submission(
+            submission_id=f"forgejo-pr-{pr.get('number', pr_id)}",
+            source_kind="forgejo_pr",
+            title=title,
+            author_name=author_name,
+            author_email=author_email,
+            created_at=str(pr.get("created_at") or _now_iso()),
+            diff_text=diff_text,
+            description=description,
+            files_changed=files,
+            topics=classifier.classify(paths=files, text=f"{title}\n{description}", labels=labels),
+            url=str(pr.get("html_url") or ""),
+            base_ref=str((pr.get("base") or {}).get("ref") or ""),
+            head_ref=str((pr.get("head") or {}).get("ref") or ""),
+            metadata={"forge": "forgejo", "via": "rest", "labels": labels, "number": pr.get("number", pr_id)},
+        )
+
+    def fetch_issues(self, classifier: TopicClassifier, *, state: str = "all", limit: int = 50) -> list[ForumItem]:
+        if self._has_cli() and not (self.token and self.repo):
+            cmd = ["fj", *self._fj_global_flags(), "issue", "search", "--state", state]
+            if self.repo:
+                cmd.extend(["--repo", self.repo])
+            if self.remote:
+                cmd.extend(["--remote", self.remote])
+            out = _run_cli(cmd, cwd=self.cwd)
+            items: list[ForumItem] = []
+            for ln in out.splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                m = re.match(r"^#?(\d+)\s+(.+)$", ln)
+                if not m:
+                    continue
+                issue_id, title = m.group(1), m.group(2).strip()
+                items.append(
+                    ForumItem(
+                        source_kind="forgejo_issue",
+                        external_id=issue_id,
+                        title=title,
+                        author="",
+                        status="open" if state == "open" else state,
+                        created_at=_now_iso(),
+                        updated_at=_now_iso(),
+                        topics=classifier.classify(text=title),
+                    )
+                )
+                if len(items) >= limit:
+                    break
+            return items
+
+        if not self.repo:
+            raise RuntimeError("Pass --forge-repo owner/repo for Forgejo REST issue ingestion.")
+        url = f"{self._api_base()}/repos/{self.repo}/issues?type=issues&state={state}&limit={limit}"
+        issues = _http_json(url, self._api_headers())
+        out_items: list[ForumItem] = []
+        for it in issues:
+            user = it.get("user") or {}
+            labels = [str(l["name"]) for l in (it.get("labels") or []) if isinstance(l, dict)]
+            title = str(it.get("title") or "")
+            body = str(it.get("body") or "")
+            out_items.append(
+                ForumItem(
+                    source_kind="forgejo_issue",
+                    external_id=str(it.get("number") or it.get("id")),
+                    title=title,
+                    author=str(user.get("login") or user.get("username") or ""),
+                    status=str(it.get("state") or "open").lower(),
+                    created_at=str(it.get("created_at") or _now_iso()),
+                    updated_at=str(it.get("updated_at") or it.get("created_at") or _now_iso()),
+                    url=str(it.get("html_url") or ""),
+                    body=body,
+                    labels=labels,
+                    topics=classifier.classify(text=f"{title}\n{body}", labels=labels),
+                )
+            )
+        return out_items
+
+    def post_review(self, pr_id: str, record: ReviewRecord) -> dict[str, Any]:
+        body = format_review_markdown(record)
+        if self._has_cli() and not (self.token and self.repo):
+            cmd = ["fj", *self._fj_global_flags(), "pr", *self._fj_pr_flags(), "comment", str(pr_id), body]
+            out = _run_cli(cmd, cwd=self.cwd)
+            return {"forge": "forgejo", "via": "fj", "pr_id": pr_id, "output": out.strip()}
+        if not self.repo:
+            raise RuntimeError("Pass --forge-repo owner/repo to post via Forgejo REST API.")
+        res = _http_json(
+            f"{self._api_base()}/repos/{self.repo}/issues/{pr_id}/comments",
+            self._api_headers(),
+            method="POST",
+            payload={"body": body},
+        )
+        return {"forge": "forgejo", "via": "rest", "pr_id": pr_id, "id": res.get("id")}
+
+
+def create_forge_adapter(
+    forge: str,
+    *,
+    repo: str = "",
+    host: str = "",
+    remote: str = "",
+    cwd: str | Path | None = None,
+    token: str = "",
+    use_cli: bool = True,
+) -> ForgeAdapter:
+    name = forge.strip().lower()
+    if name in ("gh", "github"):
+        return GitHubForgeAdapter(repo=repo, host=host, remote=remote, cwd=cwd, token=token, use_cli=use_cli)
+    if name in ("glab", "gitlab"):
+        return GitLabForgeAdapter(repo=repo, host=host, remote=remote, cwd=cwd, token=token, use_cli=use_cli)
+    if name in ("fj", "forgejo", "gitea"):
+        return ForgejoForgeAdapter(repo=repo, host=host, remote=remote, cwd=cwd, token=token, use_cli=use_cli)
+    raise ValueError(f"Unsupported forge: {forge!r} (expected github|gh, gitlab|glab, forgejo|fj|gitea)")
