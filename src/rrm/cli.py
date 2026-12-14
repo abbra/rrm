@@ -1,0 +1,522 @@
+"""Command-line interface for Request Review Memory (`rrm`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from .config import ForgeEndpoint, RRMConfig
+from .context import ContextBuilder
+from .forges import create_forge_adapter
+from .ingestors import (
+    ingest_forum_source,
+    ingest_git_repo,
+    ingest_hyperkitty_json,
+    ingest_maildir,
+    ingest_mbox,
+    parse_diff_submission,
+    parse_format_patch,
+    parse_git_range_submission,
+    parse_github_pr,
+)
+from .llm import create_llm_client
+from .mcp_server import serve_stdio
+from .models import ContributorNote, Submission
+from .reviewer import ReviewEngine
+from .storage import StoreBundle, inspect_database, merge_database
+from .tools import MemoryToolRegistry
+from .topics import TopicClassifier
+from .trends import TrendAnalyzer
+
+
+def _resolve_forge_adapter(args: argparse.Namespace, cfg: RRMConfig, *, role: str):
+    ep = cfg.get_forge(role)
+    forge_name = getattr(args, "forge", None) or (ep.forge if ep else "")
+    if not forge_name:
+        raise ValueError(
+            f"No forge specified and no '{role}' forge configured. "
+            f"Pass --forge or run `rrm config set-forge --role {role} --forge ...`."
+        )
+    repo = getattr(args, "forge_repo", "") or (ep.repo if ep else "")
+    host = getattr(args, "forge_host", "") or (ep.host if ep else "")
+    remote = getattr(args, "forge_remote", "") or (ep.remote if ep else "")
+    no_cli = bool(getattr(args, "no_cli", False)) or (not ep.use_cli if ep and not getattr(args, "forge", None) else False)
+    cwd_arg = getattr(args, "repo", "")
+    cwd = cwd_arg if cwd_arg and cwd_arg != "." else None
+    token = getattr(args, "forge_token", "") or getattr(args, "github_token", "") or ""
+    return create_forge_adapter(
+        forge_name,
+        repo=repo,
+        host=host,
+        remote=remote,
+        cwd=cwd,
+        token=token,
+        use_cli=not no_cli,
+    )
+
+
+def _load_submission_from_args(args: argparse.Namespace, classifier: TopicClassifier, cfg: RRMConfig) -> Submission:
+    if getattr(args, "diff", None):
+        diff_text = sys.stdin.read() if args.diff == "-" else Path(args.diff).read_text(encoding="utf-8", errors="replace")
+        return parse_diff_submission(
+            diff_text,
+            classifier,
+            title=args.title or "",
+            author_name=args.author_name or "unknown",
+            author_email=args.author_email or "",
+            description=args.description or "",
+        )
+    if getattr(args, "patch", None):
+        return parse_format_patch(args.patch, classifier)
+    if getattr(args, "git_range", None):
+        return parse_git_range_submission(args.repo, args.git_range, classifier, title=args.title or "")
+    if getattr(args, "github_pr", None):
+        return parse_github_pr(args.github_pr, classifier, token=args.github_token or "")
+    if getattr(args, "forge", None) or getattr(args, "pr_id", None):
+        if not getattr(args, "pr_id", None):
+            raise ValueError("--pr-id is required when fetching from a forge")
+        adapter = _resolve_forge_adapter(args, cfg, role="prs")
+        return adapter.fetch_submission(str(args.pr_id), classifier)
+    raise ValueError("Provide one of --diff, --patch, --git-range, --github-pr, or --pr-id (with --forge or configured prs forge)")
+
+
+def _print_json(data: Any) -> None:
+    print(json.dumps(data, indent=2))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="rrm",
+        description="Request Review Memory: stateful AI code review with per-source SQLite memory.",
+    )
+    parser.add_argument("--data-dir", default=".rrm", help="Directory containing per-source SQLite DBs (default: .rrm)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # init
+    p_init = sub.add_parser("init", help="Initialize a deployment data directory and SQLite databases")
+    p_init.add_argument("--project-id", default="default", help="Project identifier")
+    p_init.add_argument("--origin-id", default="", help="Unique origin identifier for this deployment")
+
+    # status
+    sub.add_parser("status", help="Show database paths and record counts")
+
+    # config (split-forge & project settings)
+    p_cfg = sub.add_parser("config", help="View or configure project & split-forge bindings")
+    cfg_sub = p_cfg.add_subparsers(dest="cfg_cmd", required=True)
+    cfg_sub.add_parser("show", help="Show current configuration")
+    p_cfg_f = cfg_sub.add_parser("set-forge", help="Bind a forge to a role (issues, prs, or default)")
+    p_cfg_f.add_argument("--role", choices=["issues", "prs", "default"], required=True)
+    p_cfg_f.add_argument("--forge", choices=["github", "gh", "gitlab", "glab", "forgejo", "fj", "gitea"], required=True)
+    p_cfg_f.add_argument("--forge-repo", default="", help="Repo slug (owner/repo or group/project)")
+    p_cfg_f.add_argument("--forge-host", default="", help="Host (e.g. codeberg.org, gitlab.example.com)")
+    p_cfg_f.add_argument("--forge-remote", default="", help="Git remote name (for fj)")
+    p_cfg_f.add_argument("--no-cli", action="store_true", help="Prefer REST API over CLI for this role")
+
+    # ingest
+    p_ingest = sub.add_parser("ingest", help="Ingest history from Git, mailing lists, or forums/issues")
+    ing_sub = p_ingest.add_subparsers(dest="ingest_kind", required=True)
+
+    p_ig = ing_sub.add_parser("git", help="Ingest commits from a Git repository")
+    p_ig.add_argument("repo", nargs="?", default=".", help="Path to Git repo (default: .)")
+    p_ig.add_argument("--rev-range", default="HEAD", help="Git revision range (default: HEAD)")
+    p_ig.add_argument("--since", default="", help="Limit commits since date (e.g. '90 days ago')")
+    p_ig.add_argument("--max-count", type=int, default=500, help="Max commits to ingest")
+    p_ig.add_argument("--branch", default="", help="Optional branch label")
+
+    p_iml = ing_sub.add_parser("ml", help="Ingest mailing list archive (mbox, maildir, hyperkitty JSON)")
+    p_iml.add_argument("format", choices=["mbox", "maildir", "hyperkitty"], help="Archive format")
+    p_iml.add_argument("path", help="Path to mbox file, Maildir directory, or HyperKitty JSON file")
+    p_iml.add_argument("--list-name", default="", help="Mailing list name")
+
+    p_if = ing_sub.add_parser("forum", help="Ingest forum or issue tracker items from JSON/URL")
+    p_if.add_argument(
+        "source",
+        choices=["discourse", "github", "gitlab", "forgejo", "pagure", "bugzilla"],
+        help="Source platform",
+    )
+    p_if.add_argument("path_or_url", help="Local JSON file path or REST API URL")
+
+    p_iforge = ing_sub.add_parser("forge", help="Ingest issues directly via gh, glab, or fj CLI (uses configured 'issues' forge if omitted)")
+    p_iforge.add_argument("forge", nargs="?", default="", choices=["", "github", "gh", "gitlab", "glab", "forgejo", "fj", "gitea"])
+    p_iforge.add_argument("--forge-repo", default="", help="Repository slug (owner/repo or group/project)")
+    p_iforge.add_argument("--forge-host", default="", help="Custom forge host (e.g. gitlab.example.com, codeberg.org)")
+    p_iforge.add_argument("--forge-remote", default="", help="Git remote name (for fj)")
+    p_iforge.add_argument("--repo", default="", help="Local git repo working directory")
+    p_iforge.add_argument("--state", choices=["open", "closed", "all"], default="all")
+    p_iforge.add_argument("--limit", type=int, default=50)
+    p_iforge.add_argument("--forge-token", default="", help="API token (if using REST fallback)")
+    p_iforge.add_argument("--no-cli", action="store_true", help="Force REST API instead of gh/glab/fj CLI")
+
+    # trends
+    p_tr = sub.add_parser("trends", help="Compute or inspect general & per-topic project trends")
+    tr_sub = p_tr.add_subparsers(dest="trends_cmd", required=True)
+
+    p_tr_upd = tr_sub.add_parser("update", help="Recompute and save trends across all source DBs")
+    p_tr_upd.add_argument("--window-days", type=int, default=30, help="Lookback window in days")
+
+    p_tr_show = tr_sub.add_parser("show", help="Show project or topic trend")
+    p_tr_show.add_argument("--topic", default="", help="Specific topic (omit for project-wide trend)")
+    p_tr_show.add_argument("--window-days", type=int, default=30, help="Lookback window in days")
+    p_tr_show.add_argument("--json", action="store_true", help="Output JSON")
+
+    # contributors
+    p_co = sub.add_parser("contributors", help="Inspect or manage per-contributor review notes")
+    co_sub = p_co.add_subparsers(dest="contrib_cmd", required=True)
+    co_sub.add_parser("list", help="List tracked contributors")
+
+    p_co_show = co_sub.add_parser("show", help="Show a contributor's profile and recurring notes")
+    p_co_show.add_argument("identifier", help="Email, handle, or display name")
+    p_co_show.add_argument("--all", action="store_true", help="Include resolved notes")
+    p_co_show.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_co_note = co_sub.add_parser("add-note", help="Manually add a contributor review note")
+    p_co_note.add_argument("--email", default="", help="Contributor email")
+    p_co_note.add_argument("--name", default="", help="Contributor display name")
+    p_co_note.add_argument("--pattern", required=True, help="Normalized pattern_key (e.g. missing-tests)")
+    p_co_note.add_argument("--category", default="maintainability", help="Finding category")
+    p_co_note.add_argument("--severity", default="medium", choices=["info", "low", "medium", "high", "critical"])
+    p_co_note.add_argument("--summary", required=True, help="Actionable note for future reviews")
+
+    p_co_res = co_sub.add_parser("resolve-note", help="Mark a contributor note as resolved")
+    p_co_res.add_argument("identifier", help="Contributor ID or email")
+    p_co_res.add_argument("pattern", help="pattern_key to resolve")
+
+    p_co_alias = co_sub.add_parser("add-alias", help="Link a cross-forge handle/email alias to a contributor")
+    p_co_alias.add_argument("identifier", help="Canonical contributor ID or email")
+    p_co_alias.add_argument("alias_type", help="Alias kind (e.g. github, forgejo, gitlab, email)")
+    p_co_alias.add_argument("alias_value", help="Alias value (e.g. GitHub username)")
+
+    # Shared submission flags helper
+    def add_submission_args(p: argparse.ArgumentParser) -> None:
+        g = p.add_mutually_exclusive_group(required=False)
+        g.add_argument("--diff", help="Path to unified diff file (or '-' for stdin)")
+        g.add_argument("--patch", help="Path to git format-patch file")
+        g.add_argument("--git-range", help="Git revision range (e.g. main..HEAD)")
+        g.add_argument("--github-pr", help="Path to GitHub PR JSON or GitHub API URL")
+        p.add_argument("--forge", choices=["github", "gh", "gitlab", "glab", "forgejo", "fj", "gitea"], default="", help="Fetch PR/MR via gh, glab, or fj CLI (defaults to configured 'prs' forge when --pr-id is set)")
+        p.add_argument("--pr-id", default="", help="PR/MR number/ID (uses --forge or configured 'prs' forge)")
+        p.add_argument("--forge-repo", default="", help="Forge repo slug (owner/repo or group/project)")
+        p.add_argument("--forge-host", default="", help="Custom forge host")
+        p.add_argument("--forge-remote", default="", help="Git remote name (for fj)")
+        p.add_argument("--forge-token", default="", help="Forge API token (REST fallback)")
+        p.add_argument("--no-cli", action="store_true", help="Force REST API instead of gh/glab/fj CLI")
+        p.add_argument("--repo", default=".", help="Git repo path for --git-range or forge CLI cwd (default: .)")
+        p.add_argument("--title", default="", help="Override submission title")
+        p.add_argument("--author-name", default="", help="Author name (for --diff)")
+        p.add_argument("--author-email", default="", help="Author email (for --diff)")
+        p.add_argument("--description", default="", help="Submission description (for --diff)")
+        p.add_argument("--github-token", default="", help="Optional GitHub API token")
+
+    # context
+    p_ctx = sub.add_parser("context", help="Generate a long-term context pack for any LLM")
+    add_submission_args(p_ctx)
+    p_ctx.add_argument("--window-days", type=int, default=30, help="Trend window in days")
+    p_ctx.add_argument("--format", choices=["markdown", "json"], default="markdown", help="Output format")
+    p_ctx.add_argument("--concise", action="store_true", help="Compact summary mode")
+    p_ctx.add_argument("--max-chars", type=int, default=16000, help="Character budget for markdown output")
+
+    # review
+    p_rev = sub.add_parser("review", help="Run a stateful pull-request / patch review")
+    add_submission_args(p_rev)
+    p_rev.add_argument("--provider", choices=["heuristic", "openai", "anthropic", "ollama"], default="heuristic")
+    p_rev.add_argument("--model", default="", help="Model name for chosen provider")
+    p_rev.add_argument("--api-key", default="", help="API key (falls back to provider env var)")
+    p_rev.add_argument("--base-url", default="", help="Custom API base URL")
+    p_rev.add_argument("--mode", choices=["context", "tools", "hybrid"], default="hybrid")
+    p_rev.add_argument("--window-days", type=int, default=30)
+    p_rev.add_argument("--no-persist", action="store_true", help="Do not save review or update contributor notes")
+    p_rev.add_argument("--post-comment", action="store_true", help="Post review summary back to PR/MR via --forge")
+    p_rev.add_argument("--json", action="store_true", help="Output review as JSON")
+
+    # tools
+    p_tools = sub.add_parser("tools", help="List or invoke advertised LLM memory tools")
+    t_sub = p_tools.add_subparsers(dest="tools_cmd", required=True)
+    p_tl = t_sub.add_parser("list", help="List tool schemas")
+    p_tl.add_argument("--schema", choices=["generic", "openai", "anthropic", "mcp"], default="generic")
+    p_tc = t_sub.add_parser("call", help="Execute a memory tool")
+    p_tc.add_argument("name", help="Tool name")
+    p_tc.add_argument("--args", default="{}", help="JSON object of tool arguments")
+
+    # db
+    p_db = sub.add_parser("db", help="Inspect or merge per-source SQLite databases across deployments")
+    db_sub = p_db.add_subparsers(dest="db_cmd", required=True)
+    p_db_in = db_sub.add_parser("inspect", help="Inspect metadata and counts of a SQLite DB file")
+    p_db_in.add_argument("db_path", help="Path to SQLite .db file")
+    p_db_mg = db_sub.add_parser("merge", help="Merge another deployment's SQLite DB into this deployment")
+    p_db_mg.add_argument("source_db", help="Path to external SQLite .db file")
+
+    # mcp-serve
+    sub.add_parser("mcp-serve", help="Start stdio JSON-RPC 2.0 MCP server advertising memory tools")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "init":
+        cfg = RRMConfig(data_dir=args.data_dir, project_id=args.project_id, origin_id=args.origin_id)
+        cfg.save()
+        with StoreBundle(cfg) as bundle:
+            _print_json(bundle.summary_stats())
+        return 0
+
+    if args.command == "db" and args.db_cmd == "inspect":
+        _print_json(inspect_database(args.db_path))
+        return 0
+
+    cfg = RRMConfig.load(args.data_dir)
+    if not cfg.config_path.exists():
+        cfg.save()
+    classifier = TopicClassifier(cfg.topic_rules)
+
+    with StoreBundle(cfg) as bundle:
+        if args.command == "status":
+            _print_json(bundle.summary_stats())
+            return 0
+
+        if args.command == "config":
+            if args.cfg_cmd == "show":
+                _print_json(
+                    {
+                        "data_dir": str(cfg.data_dir),
+                        "project_id": cfg.project_id,
+                        "origin_id": cfg.origin_id,
+                        "forges": {role: asdict(ep) for role, ep in cfg.forges.items()},
+                        "shared_dbs": cfg.shared_dbs,
+                    }
+                )
+                return 0
+            if args.cfg_cmd == "set-forge":
+                cfg.forges[args.role] = ForgeEndpoint(
+                    forge=args.forge,
+                    repo=args.forge_repo,
+                    host=args.forge_host,
+                    remote=args.forge_remote,
+                    use_cli=not args.no_cli,
+                )
+                cfg.save()
+                _print_json({"role": args.role, "endpoint": asdict(cfg.forges[args.role])})
+                return 0
+
+        if args.command == "ingest":
+            if args.ingest_kind == "git":
+                n = ingest_git_repo(
+                    args.repo,
+                    bundle.git,
+                    classifier,
+                    rev_range=args.rev_range,
+                    since=args.since,
+                    max_count=args.max_count,
+                    branch=args.branch,
+                )
+                _print_json({"ingested": n, "db": str(bundle.git.path)})
+                return 0
+            if args.ingest_kind == "ml":
+                if args.format == "mbox":
+                    n = ingest_mbox(args.path, bundle.mailing_lists, classifier, list_name=args.list_name)
+                elif args.format == "maildir":
+                    n = ingest_maildir(args.path, bundle.mailing_lists, classifier, list_name=args.list_name)
+                else:
+                    n = ingest_hyperkitty_json(args.path, bundle.mailing_lists, classifier, list_name=args.list_name)
+                _print_json({"ingested": n, "db": str(bundle.mailing_lists.path)})
+                return 0
+            if args.ingest_kind == "forum":
+                n = ingest_forum_source(args.source, args.path_or_url, bundle.forums, classifier)
+                _print_json({"ingested": n, "db": str(bundle.forums.path)})
+                return 0
+            if args.ingest_kind == "forge":
+                adapter = _resolve_forge_adapter(args, cfg, role="issues")
+                items = adapter.fetch_issues(classifier, state=args.state, limit=args.limit)
+                n = bundle.forums.upsert_many(items)
+                _print_json({"forge": adapter.forge_name, "ingested": n, "db": str(bundle.forums.path)})
+                return 0
+
+        if args.command == "trends":
+            analyzer = TrendAnalyzer(bundle)
+            if args.trends_cmd == "update":
+                pt, tts = analyzer.compute_and_save(window_days=args.window_days)
+                _print_json({"project_trend": asdict(pt), "topics_updated": len(tts)})
+                return 0
+            if args.trends_cmd == "show":
+                if args.topic:
+                    tt = bundle.trends.get_topic_trend(args.topic, args.window_days)
+                    if not tt:
+                        analyzer.compute_and_save(window_days=args.window_days)
+                        tt = bundle.trends.get_topic_trend(args.topic, args.window_days)
+                    if not tt:
+                        print(f"No trend data for topic {args.topic!r}", file=sys.stderr)
+                        return 1
+                    if args.json:
+                        _print_json(asdict(tt))
+                    else:
+                        print(tt.summary)
+                        for h in tt.recent_highlights:
+                            print(f"  - [{h['source']}] {h['title']} ({str(h.get('date', ''))[:10]})")
+                else:
+                    pt = bundle.trends.get_project_trend(args.window_days)
+                    if not pt:
+                        pt, _ = analyzer.compute_and_save(window_days=args.window_days)
+                    if args.json:
+                        _print_json(asdict(pt))
+                    else:
+                        print(pt.summary)
+                        for t in pt.active_topics[:8]:
+                            print(
+                                f"  - {t['topic']}: {t['commits']} commits, "
+                                f"{t['ml_messages']} ML, {t['forum_items']} forum, {t['reviews']} reviews"
+                            )
+                return 0
+
+        if args.command == "contributors":
+            if args.contrib_cmd == "list":
+                profiles = bundle.contributors.list_contributors()
+                _print_json(
+                    [
+                        {
+                            "contributor_id": p.contributor_id,
+                            "display_name": p.display_name,
+                            "primary_email": p.primary_email,
+                            "total_submissions": p.total_submissions,
+                            "active_notes": len(p.notes),
+                        }
+                        for p in profiles
+                    ]
+                )
+                return 0
+            if args.contrib_cmd == "show":
+                prof = bundle.contributors.get_profile(args.identifier, include_resolved=args.all)
+                if not prof:
+                    print(f"Contributor not found: {args.identifier}", file=sys.stderr)
+                    return 1
+                if args.json:
+                    _print_json(asdict(prof))
+                else:
+                    print(f"{prof.display_name} <{prof.primary_email}> ({prof.contributor_id})")
+                    print(f"Submissions: {prof.total_submissions} | Findings: {prof.total_findings}")
+                    for n in prof.notes:
+                        print(
+                            f"  - [{n.severity.upper()}][{n.status}] {n.pattern_key} "
+                            f"({n.occurrences}x, {n.category}): {n.summary}"
+                        )
+                return 0
+            if args.contrib_cmd == "add-note":
+                cid = bundle.contributors.ensure_contributor(email=args.email, name=args.name)
+                bundle.contributors.upsert_note(
+                    ContributorNote(
+                        contributor_id=cid,
+                        pattern_key=args.pattern.strip().lower(),
+                        category=args.category,
+                        summary=args.summary,
+                        severity=args.severity,
+                    )
+                )
+                _print_json({"contributor_id": cid, "pattern_key": args.pattern.strip().lower(), "status": "active"})
+                return 0
+            if args.contrib_cmd == "resolve-note":
+                cid = bundle.contributors.resolve_contributor_id(args.identifier)
+                ok = bundle.contributors.set_note_status(cid, args.pattern.strip().lower(), "resolved")
+                _print_json({"contributor_id": cid, "pattern_key": args.pattern, "resolved": ok})
+                return 0 if ok else 1
+            if args.contrib_cmd == "add-alias":
+                cid = bundle.contributors.resolve_contributor_id(args.identifier)
+                bundle.contributors.ensure_contributor(contributor_id=cid)
+                bundle.contributors.add_alias(cid, args.alias_type, args.alias_value)
+                _print_json(
+                    {
+                        "contributor_id": cid,
+                        "alias_type": args.alias_type,
+                        "alias_value": args.alias_value,
+                    }
+                )
+                return 0
+
+        if args.command == "context":
+            submission = _load_submission_from_args(args, classifier, cfg)
+            builder = ContextBuilder(bundle)
+            if args.format == "json":
+                print(builder.build_json(submission, window_days=args.window_days, concise=args.concise))
+            else:
+                print(
+                    builder.build_markdown(
+                        submission,
+                        window_days=args.window_days,
+                        concise=args.concise,
+                        max_chars=args.max_chars,
+                    )
+                )
+            return 0
+
+        if args.command == "review":
+            submission = _load_submission_from_args(args, classifier, cfg)
+            client = create_llm_client(
+                args.provider,
+                model=args.model,
+                api_key=args.api_key,
+                base_url=args.base_url,
+            )
+            engine = ReviewEngine(bundle, client)
+            record = engine.review(
+                submission,
+                mode=args.mode,
+                window_days=args.window_days,
+                persist=not args.no_persist,
+            )
+            post_result = None
+            if args.post_comment:
+                if not args.pr_id:
+                    raise ValueError("--post-comment requires --pr-id")
+                adapter = _resolve_forge_adapter(args, cfg, role="prs")
+                post_result = adapter.post_review(str(args.pr_id), record)
+            if args.json:
+                payload = asdict(record)
+                if post_result is not None:
+                    payload["posted"] = post_result
+                _print_json(payload)
+            else:
+                print(f"Review {record.review_id} | Verdict: {record.verdict.upper()} | Model: {record.model} ({record.mode})")
+                print(f"Summary: {record.summary}")
+                for f in record.findings:
+                    loc = f"{f.file_path}:{f.line}" if f.line else f.file_path
+                    print(f"  - [{f.severity.upper()}] {f.pattern_key} ({loc}): {f.message}")
+                    if f.suggestion:
+                        print(f"    Suggestion: {f.suggestion}")
+                if post_result is not None:
+                    print(f"Posted review to {post_result['forge']} PR/MR #{post_result['pr_id']} via {post_result['via']}.")
+            return 0
+
+        if args.command == "tools":
+            reg = MemoryToolRegistry(bundle)
+            if args.tools_cmd == "list":
+                if args.schema == "openai":
+                    _print_json(reg.openai_schemas())
+                elif args.schema == "anthropic":
+                    _print_json(reg.anthropic_schemas())
+                elif args.schema == "mcp":
+                    _print_json(reg.mcp_schemas())
+                else:
+                    _print_json(reg.list_tools())
+                return 0
+            if args.tools_cmd == "call":
+                tool_args = json.loads(args.args)
+                _print_json(reg.execute(args.name, tool_args))
+                return 0
+
+        if args.command == "db" and args.db_cmd == "merge":
+            _print_json(merge_database(bundle, args.source_db))
+            return 0
+
+        if args.command == "mcp-serve":
+            serve_stdio(MemoryToolRegistry(bundle))
+            return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
