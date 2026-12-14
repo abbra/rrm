@@ -1,0 +1,135 @@
+"""Tests for per-source SQLite stores, FTS5 search, and cross-deployment DB merging."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from rrm.config import RRMConfig
+from rrm.models import CommitRecord, ContributorNote, ForumItem, MailingListMessage
+from rrm.storage import StoreBundle, inspect_database, merge_database
+
+
+def test_independent_dbs_and_fts_search(tmp_path: Path) -> None:
+    cfg = RRMConfig(data_dir=tmp_path / "node_a", project_id="demo", origin_id="node-a")
+    cfg.save()
+
+    with StoreBundle(cfg) as bundle:
+        # Verify each source has its own SQLite file
+        for fname in ("git.db", "mailing_lists.db", "forums.db", "reviews.db", "contributors.db", "trends.db"):
+            assert (cfg.data_dir / fname).exists()
+
+        bundle.git.upsert_many(
+            [
+                CommitRecord(
+                    sha="aaa111",
+                    author_name="Alice",
+                    author_email="alice@example.com",
+                    authored_at="2026-12-01T10:00:00+00:00",
+                    subject="auth: enforce PKCE token verification",
+                    body="Prevents downgrade attacks on OAuth callback.",
+                    files=["src/auth/pkce.py", "tests/test_pkce.py"],
+                    topics=["auth", "testing"],
+                )
+            ]
+        )
+        bundle.mailing_lists.upsert_many(
+            [
+                MailingListMessage(
+                    message_id="<msg-1@example.com>",
+                    list_name="dev",
+                    subject="[RFC] Deprecate legacy session cookies",
+                    sender_name="Bob",
+                    sender_email="bob@example.com",
+                    sent_at="2026-12-02T12:00:00+00:00",
+                    body="We should migrate all auth endpoints to PKCE + short-lived tokens.",
+                    topics=["auth"],
+                )
+            ]
+        )
+        bundle.forums.upsert_many(
+            [
+                ForumItem(
+                    source_kind="discourse",
+                    external_id="42",
+                    title="OAuth PKCE rollout schedule",
+                    author="carol",
+                    status="open",
+                    created_at="2026-12-03T09:00:00+00:00",
+                    updated_at="2026-12-03T09:00:00+00:00",
+                    body="Tracking remaining auth endpoints that need PKCE.",
+                    topics=["auth"],
+                )
+            ]
+        )
+
+        # FTS5 queries including special characters should work cleanly
+        assert len(bundle.git.search("src/auth/pkce.py PKCE")) == 1
+        assert len(bundle.mailing_lists.search("legacy session cookies")) == 1
+        assert len(bundle.forums.search("PKCE rollout")) == 1
+
+
+def test_federated_merge_across_deployments(tmp_path: Path) -> None:
+    cfg_a = RRMConfig(data_dir=tmp_path / "deploy_a", project_id="demo", origin_id="deploy-a")
+    cfg_b = RRMConfig(data_dir=tmp_path / "deploy_b", project_id="demo", origin_id="deploy-b")
+
+    with StoreBundle(cfg_a) as a:
+        a.git.upsert_many(
+            [
+                CommitRecord(
+                    sha="sha-a1",
+                    author_name="Alice",
+                    author_email="alice@example.com",
+                    authored_at="2026-12-05T10:00:00+00:00",
+                    subject="storage: add WAL checkpointing",
+                    files=["src/storage/wal.py"],
+                    topics=["storage"],
+                )
+            ]
+        )
+        cid = a.contributors.ensure_contributor(email="alice@example.com", name="Alice")
+        a.contributors.upsert_note(
+            ContributorNote(
+                contributor_id=cid,
+                pattern_key="missing-tests",
+                category="testing",
+                summary="Often forgets unit tests for edge cases",
+                occurrences=2,
+                severity="medium",
+                topics=["storage"],
+                evidence=[{"submission_id": "pr-1", "finding_id": "f-1"}],
+            )
+        )
+
+    with StoreBundle(cfg_b) as b:
+        cid_b = b.contributors.ensure_contributor(email="alice@example.com", name="Alice")
+        b.contributors.upsert_note(
+            ContributorNote(
+                contributor_id=cid_b,
+                pattern_key="missing-tests",
+                category="testing",
+                summary="Needs regression tests for bugfixes",
+                occurrences=1,
+                severity="high",
+                topics=["auth"],
+                evidence=[{"submission_id": "pr-2", "finding_id": "f-2"}],
+            )
+        )
+
+        info = inspect_database(cfg_a.db_path("git"))
+        assert info["meta"]["db_type"] == "git"
+        assert info["counts"]["commits"] == 1
+
+        res_git = merge_database(b, cfg_a.db_path("git"))
+        assert res_git["merged_records"] == 1
+        assert b.git.count() == 1
+
+        res_contrib = merge_database(b, cfg_a.db_path("contributors"))
+        assert res_contrib["merged_records"] == 1
+        prof = b.contributors.get_profile("alice@example.com")
+        assert prof is not None
+        assert len(prof.notes) == 1
+        note = prof.notes[0]
+        assert note.occurrences >= 3
+        assert note.severity == "high"
+        assert set(note.topics) == {"auth", "storage"}
+        assert len(note.evidence) == 2
