@@ -1358,3 +1358,30 @@ def test_live_update_stream_pushes_on_change_and_requires_login(web: Harness) ->
 def test_stream_slots_are_capped(web: Harness) -> None:
     web.app.MAX_STREAMS = 0
     assert web.req("GET", "/api/stream")[0] == 503
+
+
+def test_redeliver_dry_run_changes_nothing_and_replay_cap_applies(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm.web import server
+
+    p = make_project(web)
+    for n in (1, 2, 3):
+        web.hook(p, "pull_request", pr_payload(n), f"d{n}")
+    for jid in [j["id"] for j in web.req("GET", "/api/jobs")[1]["items"]]:
+        web.db.finish_job(jid)
+    deliveries = len(web.req("GET", f"/api/deliveries?project_id={p['id']}")[1]["items"])
+    base = f"/api/projects/{p['id']}/"
+    for action, body in (("redeliver-all", {}), ("redeliver-range", {"since": "2000-01-01"}),
+                         ("redeliver-selected", {"delivery_ids": [1, 2]})):
+        dry = web.req("POST", base + action, {**body, "dry_run": True})[1]
+        assert dry["dry_run"] and dry["would_replay"] >= 2 and "replayed" not in dry, action
+    assert len(web.req("GET", f"/api/deliveries?project_id={p['id']}")[1]["items"]) == deliveries
+    assert web.req("GET", "/api/jobs?status=queued")[1]["items"] == []
+    assert "webhook_redeliver_all" not in [a["action"] for a in web.req("GET", "/api/audit")[1]["items"]]
+
+    monkeypatch.setattr(server, "REPLAY_HOURLY_CAP", 2)
+    out = web.req("POST", base + "redeliver-all", {})[1]
+    assert out["replayed"] == 2 and out["capped"] is True
+    again = web.req("POST", base + "redeliver-all", {})[1]
+    assert again["replayed"] == 0 and again["capped"] is True
+    one = web.req("POST", "/api/deliveries/1/redeliver", {})
+    assert one[0] == 429
