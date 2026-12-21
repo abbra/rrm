@@ -1089,3 +1089,24 @@ def test_labels_from_author_history_only_when_issue_has_no_topic(web: Harness) -
     web.drain()
     item = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
     assert item["labels"] == ["topic:storage", "topic:network"]  # top two, nothing else guessed
+
+
+def test_stale_issues_get_one_nudge_per_idle_period(web: Harness) -> None:
+    from rrm.storage.sync import StoreBundle
+    from rrm.web.worker import project_config
+
+    p = make_project(web, stale_days=30)
+    web.hook(p, "issues", issue_payload(1, "Old unloved issue", "nobody cares", "2026-01-01T10:00:00+00:00"), "i1")
+    web.hook(p, "issues", issue_payload(2, "Fresh issue", "recent", _ago(2)), "i2")
+    web.drain()
+    for oid in [o["id"] for o in web.req("GET", "/api/outbox?status=all")[1]["items"]]:
+        web.req("POST", f"/api/outbox/{oid}/drop")
+    with StoreBundle(project_config(web.worker.root, web.db.get_project(p["id"]))) as b:
+        b.forums.conn.execute("UPDATE forum_items SET updated_at = ? WHERE external_id = '1'", ("2026-01-01T10:00:00",))
+        b.forums.conn.commit()
+    assert web.worker.nudge_stale() == 1
+    assert web.worker.nudge_stale() == 0  # idempotent within the period
+    item = next(i for i in web.req("GET", "/api/outbox?status=pending")[1]["items"] if i["verdict"] == "stale")
+    assert item["target_ref"] == "1" and "30 days" in item["body"] and item["labels"] == ["stale"]
+    web.req("POST", f"/api/outbox/{item['id']}/drop")
+    assert web.worker.nudge_stale() == 0  # dropping it does not bring it straight back
