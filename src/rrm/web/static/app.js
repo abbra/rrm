@@ -493,7 +493,26 @@ function outboxCard(item, reload) {
     body);
 }
 
-function diffView(id) {
+// Pairs each diff line with the findings that point at it (new-file side, same rule as the server's inline comments).
+function annotateDiff(diff, findings) {
+  const want = new Map();
+  for (const f of findings) if (f.file_path && f.line) {
+    const k = `${f.file_path}:${f.line}`;
+    want.set(k, [...(want.get(k) || []), f]);
+  }
+  let path = '';
+  let line = 0;
+  return diff.split('\n').map((text) => {
+    let hits = [];
+    if (text.startsWith('+++ ')) { path = text.slice(4).trim().replace(/^b\//, ''); line = 0; }
+    else if (text.startsWith('--- ') || text.startsWith('diff ')) { /* header */ }
+    else if (text.startsWith('@@')) { const m = /\+(\d+)/.exec(text); line = m ? +m[1] : 0; }
+    else if (path && line && !text.startsWith('-') && !text.startsWith('\\')) { hits = want.get(`${path}:${line}`) || []; line += 1; }
+    return { text, hits };
+  });
+}
+
+function diffView(id, findings = []) {
   const box = h('div');
   const d = h('details', null, h('summary', null, 'Diff'), box);
   d.addEventListener('toggle', async () => {
@@ -502,7 +521,9 @@ function diffView(id) {
       const r = await api('GET', `/api/outbox/${id}/diff`);
       const cls = (l) => (l.startsWith('+++') || l.startsWith('---') || l.startsWith('diff ') ? 'meta' : l.startsWith('@@') ? 'hunk'
         : l.startsWith('+') ? 'add' : l.startsWith('-') ? 'del' : '');
-      box.replaceChildren(h('pre', { class: 'diff' }, r.diff.split('\n').map((l) => h('span', { class: cls(l) }, `${l}\n`))),
+      const rows = annotateDiff(r.diff, findings).flatMap(({ text, hits }) => [h('span', { class: cls(text) }, `${text}\n`),
+        ...hits.map((f) => h('span', { class: `note ${String(f.severity).toLowerCase()}` }, `  ▶ ${f.severity}: ${f.message}\n`))]);
+      box.replaceChildren(h('pre', { class: 'diff' }, rows),
         r.truncated && h('p', { class: 'muted' }, 'Diff truncated.'));
     } catch (e) {
       box.replaceChildren(h('p', { class: 'muted' }, e.message));
@@ -587,7 +608,7 @@ async function outboxDetail(id, reload) {
         full.body = r.body;
         if (r.body_regenerated) ta.value = r.body; else toast('Finding dismissed; the edited text was left as is', 'info');
         return off;
-      }), d.dismissed || []), compareView(id), diffView(id)]
+      }), d.dismissed || []), compareView(id), diffView(id, d.findings || [])]
     : [h('h3', null, 'Triage'),
       d.summary && h('p', { class: 'summary' }, d.summary),
       d.reasoning && h('details', null, h('summary', null, 'Reasoning'), h('p', { class: 'summary' }, d.reasoning)),

@@ -394,3 +394,7 @@ On the review queue, "Save this filter" stores the current status, project and s
 ## Browser notifications
 
 Under Security, "Desktop notification…" asks the browser for permission and, once granted, shows a notification when the pending count rises while the tab is in the background (clicking it opens the queue). It rides on the live update stream, so it works only while the page is open in some tab; there is no push service. The setting is stored per browser (localStorage). Not covered by automated tests (browsers refuse the permission prompt in headless mode); `app.js` loads and renders in the existing browser test.
+
+## Findings inline on the diff
+
+In a PR review's detail the "Diff" section shows each finding as a note directly under the line it points at (new-file side; the same lines that inline forge comments can target). Findings without a file or line, or outside the diff, appear only in the findings table. Rendering is client-side from the stored findings and diff.
