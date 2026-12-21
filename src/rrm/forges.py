@@ -464,6 +464,9 @@ class ForgejoForgeAdapter(ForgeAdapter):
     def fetch_submission(self, pr_id: str, classifier: TopicClassifier) -> Submission:
         # If REST repo + token/host explicitly given and CLI disabled, use REST API directly
         if self._has_cli() and not (self.repo and not self.cwd and not self.remote):
+            # shortcut: `fj --style minimal` output carries no dates/URLs, so created_at
+            # falls back to now and url/base_ref/head_ref stay empty; parse richer output
+            # here if the CLI gains those fields.
             base = ["fj", *self._fj_global_flags(), "pr", *self._fj_pr_flags(), "view", str(pr_id)]
             body_out = _run_cli([*base, "body"], cwd=self.cwd)
             diff_text = _run_cli([*base, "diff"], cwd=self.cwd)
