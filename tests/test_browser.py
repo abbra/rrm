@@ -116,7 +116,7 @@ def test_every_page_renders_without_script_errors(web: Harness, chrome: CDP) -> 
     chrome.call("Log.enable")
     name, value = web.cookie.split("=", 1)
     assert chrome.call("Network.setCookie", name=name, value=value, url=web.base)["success"], web.cookie
-    for route in ("dashboard", "queue", "projects", "jobs", "users", "audit", "channels", f"jobs/{item['id']}"):
+    for route in ("dashboard", "workflow", "queue", "projects", "jobs", "users", "audit", "channels", f"jobs/{item['id']}"):
         chrome.call("Page.navigate", url=f"{web.base}/#/{route}")
         chrome.eval("location.reload()")
         chrome.wait_for("document.querySelector('main h1') !== null && !document.querySelector('main').textContent.includes('Loading…')")
@@ -137,3 +137,36 @@ def test_every_page_renders_without_script_errors(web: Harness, chrome: CDP) -> 
            or (e.get("method") == "Log.entryAdded" and e["params"]["entry"]["level"] == "error"
                and not e["params"]["entry"].get("url", "").endswith("/favicon.ico"))]
     assert not bad, bad
+
+
+def test_new_project_wizard_reveals_steps_and_creates_the_project(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/projects/new")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('form.wizard') !== null")
+    step = "document.querySelector('.wizard-step:not([hidden])')"
+    visible = lambda sel: f"[...{step}.querySelectorAll({json.dumps(sel)})].some((e) => !e.closest('[hidden]'))"  # noqa: E731
+    fill = lambda sel, v: chrome.eval(f"(() => {{ const e = document.querySelector({json.dumps(sel)}); e.value = {json.dumps(v)}; "  # noqa: E731
+                                      "e.dispatchEvent(new Event('input', {bubbles: true})); })()")
+    assert chrome.eval("document.querySelector('form.wizard button[type=submit]').disabled")  # nothing entered yet
+    assert not chrome.eval(visible("input[placeholder='forge access token']"))  # revealed only once a repository is named
+    fill("input[placeholder='owner/name or group/project']", "acme/Widgets Core")
+    assert chrome.eval(visible("input[placeholder='forge access token']"))
+    assert chrome.eval("[...document.querySelectorAll('.wizard-step input')].some((e) => e.value === 'widgets-core')")  # slug from the repo
+    chrome.eval("document.querySelector('form.wizard button[type=submit]').click()")
+    chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'What it does'")
+    assert chrome.eval(visible("input[placeholder='ann, bob']"))  # manual: assignment is asked for
+    chrome.eval(f"{step}.querySelector('select').value = 'auto'; {step}.querySelector('select').dispatchEvent(new Event('change', {{bubbles: true}}))")
+    assert not chrome.eval(visible("input[placeholder='ann, bob']"))  # automatic: assignment is irrelevant
+    assert chrome.eval(visible("input[type=number]"))  # but a confidence threshold is asked for
+    chrome.eval("document.querySelector('form.wizard button[type=submit]').click()")
+    chrome.eval("document.querySelector('form.wizard button[type=submit]').click()")
+    chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'Connect'")
+    chrome.eval("document.querySelector('form.wizard button[type=submit]').click()")
+    chrome.wait_for("location.hash.startsWith('#/projects/') && location.hash !== '#/projects/new'")
+    made = next(x for x in web.req("GET", "/api/projects")[1]["items"] if x["slug"] == "widgets-core")
+    pol = web.req("GET", f"/api/projects/{made['id']}")[1]["policy"]
+    assert made["repo"] == "acme/Widgets Core" and pol["publish"] == {"pr_review": "auto", "issue_triage": "auto"}
