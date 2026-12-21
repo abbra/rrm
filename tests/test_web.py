@@ -3357,3 +3357,22 @@ def test_closing_needs_the_closing_quorum(web: Harness) -> None:
     plain = web.db.add_outbox(p["id"], None, "issue_triage", "10", title="plain", body="x", close=False)
     assert web.req("POST", f"/api/outbox/{closing}/approve")[1]["status"] == "pending"  # closing needs two
     assert web.req("POST", f"/api/outbox/{plain}/approve")[1]["status"] == "approved"  # ordinary items need one
+
+
+def test_digest_is_sent_once_per_period_and_summarises_the_project(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    p = make_project(web, digest="daily", llm_price_in=1.0, llm_price_out=2.0)
+    web.hook(p, "pull_request", pr_payload(7), "g1")
+    web.drain()
+    web.db.usage_add(p["id"], 1_000_000, 500_000)
+    sent: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(web.worker.notifier, "emit", lambda event, project, subject, text, data=None: sent.append((event, subject, text)))
+    assert web.worker.send_digests() == 1 and web.worker.send_digests() == 0  # once per day
+    event, subject, text = sent[0]
+    assert event == "digest" and "daily digest" in subject
+    assert "waiting for a decision: 1" in text and "1000000 tokens in" in text and "about 2.00" in text
+    web.db.x("UPDATE audit SET at=? WHERE action='digest'", (_ago(2),))
+    assert web.worker.send_digests() == 1  # a day has passed
+    web.req("PUT", f"/api/projects/{p['id']}", {"policy": {"digest": "off"}})
+    web.db.x("UPDATE audit SET at=? WHERE action='digest'", (_ago(9),))
+    assert web.worker.send_digests() == 0
+    assert web.req("PUT", f"/api/projects/{p['id']}", {"policy": {"digest": "hourly"}})[0] == 400
