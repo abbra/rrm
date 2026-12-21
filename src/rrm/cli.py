@@ -283,9 +283,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--backup-dir", default="", help="Write timestamped backups here (outside --data-dir; created 0700, archives hold secret.key)")
     p_ws.add_argument("--backup-hours", type=float, default=24.0, help="Minimum hours between scheduled backups (default 24; checked hourly)")
     p_ws.add_argument("--backup-keep", type=int, default=7, help="Scheduled backups to keep (default 7)")
+    p_ws.add_argument("--backup-command", default="", help="Run after each scheduled backup to copy it off-site; {file} is the archive (e.g. 'rclone copy {file} remote:rrm'); no shell")
     p_ws.add_argument("--admin-user", default="", help="Create this admin on first start with the password from $RRM_ADMIN_PASSWORD")
     p_wb = web_sub.add_parser("backup", help="Write a consistent .tar.gz of the data dir (includes secret.key; keep it private)")
     p_wb.add_argument("out", help="Archive to create (must not exist)")
+    p_wv = web_sub.add_parser("verify-backup", help="Check a backup archive (members, web.db, SQLite integrity) without restoring it")
+    p_wv.add_argument("archive")
     p_we = web_sub.add_parser("eval", help="Score the duplicate detector against labelled issues (see rrm.web.evaluate)")
     p_we.add_argument("dataset", help="JSON file with issues and labels")
     p_we.add_argument("--threshold", type=float, default=0.6, help="duplicate_threshold to report (default 0.6, the policy default)")
@@ -334,11 +337,13 @@ def _run(args: argparse.Namespace) -> int:
             print(f"re-encrypted {n} secrets; new key in {args.data_dir}/secret.key, old one kept as secret.key.prev (delete it once verified)")
         return 0
 
-    if args.command == "web" and args.web_cmd in ("backup", "restore"):
+    if args.command == "web" and args.web_cmd in ("backup", "restore", "verify-backup"):
         from .web import backup  # noqa: PLC0415
 
         if args.web_cmd == "backup":
             print(f"backed up {backup.backup(args.data_dir, args.out)} files to {args.out}")
+        elif args.web_cmd == "verify-backup":
+            print(f"ok: {backup.verify(args.archive)} files")
         else:
             print(f"restored {backup.restore(args.archive, args.data_dir, force=args.force)} files into {args.data_dir}")
         return 0
@@ -351,7 +356,7 @@ def _run(args: argparse.Namespace) -> int:
                      metrics_token=args.metrics_token, retention_days=args.retention_days,
                      audit_retention_days=args.audit_retention_days,
                      tls_cert=args.tls_cert, tls_key=args.tls_key, trusted_proxies=tuple(args.trusted_proxy), log_format=args.log_format,
-                     backup_dir=args.backup_dir, backup_hours=args.backup_hours, backup_keep=args.backup_keep,
+                     backup_dir=args.backup_dir, backup_hours=args.backup_hours, backup_keep=args.backup_keep, backup_command=args.backup_command,
                      oidc_issuer=args.oidc_issuer, oidc_client_id=args.oidc_client_id,
                      oidc_default_role=args.oidc_default_role, oidc_allowed_domain=args.oidc_allowed_domain,
                      oidc_role_claim=args.oidc_role_claim, oidc_role_map=args.oidc_role_map)

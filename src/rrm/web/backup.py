@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import shlex
 import sqlite3
+import subprocess
 import tarfile
 import tempfile
 import time
@@ -50,8 +52,45 @@ def scheduled(data_dir: str | Path, dest: str | Path, *, every_hours: float, kee
     return out
 
 
+def verify(archive: str | Path) -> int:
+    """Check that an archive is a usable backup: safe members, web.db present, every SQLite file passes
+    `PRAGMA integrity_check`. Returns the number of files; raises ValueError otherwise."""
+    n, names = 0, set()
+    with tarfile.open(archive, "r:gz") as tar, tempfile.TemporaryDirectory() as tmp:
+        for m in tar.getmembers():
+            if not m.isfile() or m.name.startswith(("/", "..")) or ".." in Path(m.name).parts:
+                raise ValueError(f"unsafe entry in archive: {m.name!r}")
+            names.add(m.name)
+            n += 1
+            if m.name.endswith(".db"):
+                path = Path(tmp) / f"{n}.db"
+                data = tar.extractfile(m)
+                assert data is not None
+                path.write_bytes(data.read())
+                try:
+                    with sqlite3.connect(path) as db:
+                        result = db.execute("PRAGMA integrity_check").fetchone()[0]
+                except sqlite3.DatabaseError as exc:
+                    raise ValueError(f"{m.name} is not a readable database: {exc}") from None
+                if result != "ok":
+                    raise ValueError(f"{m.name} failed the integrity check: {result}")
+    if "web.db" not in names:  # secret.key may legitimately be absent when the key comes from $RRM_SECRET_KEY
+        raise ValueError("archive has no web.db")
+    return n
+
+
+def upload(archive: str | Path, command: str, timeout: float = 600) -> None:
+    """Run the operator's off-site copy command (`{file}` is replaced by the archive path), e.g.
+    `rclone copy {file} remote:rrm` or `aws s3 cp {file} s3://bucket/`. No shell is involved."""
+    argv = [a.replace("{file}", str(archive)) for a in shlex.split(command)]
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)  # noqa: S603
+    if done.returncode:
+        raise RuntimeError(f"upload command exited {done.returncode}: {(done.stderr or done.stdout).strip()[-300:]}")
+
+
 def restore(archive: str | Path, data_dir: str | Path, *, force: bool = False) -> int:
     """Unpack a backup into `data_dir`. Refuses a directory that already holds a web.db unless `force`."""
+    verify(archive)  # never start overwriting from a damaged archive
     root = Path(data_dir)
     if (root / "web.db").exists() and not force:
         raise ValueError(f"{root}/web.db already exists; stop the server and pass --force to overwrite")

@@ -183,7 +183,7 @@ Stop the server, then `rrm --data-dir D web rotate-key`. It generates a new key 
 
 ### Scheduled backups
 
-`--backup-dir DIR` makes the hourly maintenance tick write `rrm-backup-<UTC timestamp>.tar.gz` (same content as `web backup`) when the newest one is older than `--backup-hours` (24), keeping the newest `--backup-keep` (7). The directory must be outside `--data-dir`; it is created 0700 and the archives hold `secret.key`. Each run, and each failure, is in the audit log. Copy the directory off the host yourself; this does not do remote storage.
+`--backup-dir DIR` makes the hourly maintenance tick write `rrm-backup-<UTC timestamp>.tar.gz` (same content as `web backup`) when the newest one is older than `--backup-hours` (24), keeping the newest `--backup-keep` (7). The directory must be outside `--data-dir`; it is created 0700 and the archives hold `secret.key`. Each run, and each failure, is in the audit log. For an off-site copy give `--backup-command`, run after each new archive with `{file}` replaced by its path and no shell (for example `rclone copy {file} remote:rrm` or `aws s3 cp {file} s3://bucket/`); success and failure are audited (`backup_upload`, `backup_upload_failed`). The archive is not encrypted: choose an encrypted destination. `rrm web verify-backup FILE` checks an archive (safe members, `web.db`, SQLite integrity of every database) and `web restore` runs the same check before it writes anything.
 
 ### Notification retries
 

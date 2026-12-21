@@ -113,12 +113,13 @@ class Worker:
 
     def __init__(self, db: WebDB, root: Path, *, poll_interval: float = 2.0, retention_days: int = 0,
                  audit_retention_days: int = 0, cleanup_interval: float = 3600.0,
-                 backup_dir: str = "", backup_hours: float = 24.0, backup_keep: int = 7) -> None:
+                 backup_dir: str = "", backup_hours: float = 24.0, backup_keep: int = 7, backup_command: str = "") -> None:
         self.db, self.root, self.poll_interval = db, Path(root), poll_interval
         self.retention_days, self.audit_retention_days = retention_days, audit_retention_days
         self.cleanup_interval, self._next_cleanup = cleanup_interval, 0.0
         self._next_poll: dict[int, float] = {}
         self.backup_dir, self.backup_hours, self.backup_keep = backup_dir, backup_hours, backup_keep
+        self.backup_command = backup_command
         self._cleanup_lock = threading.Lock()
         self._next_beat = 0.0
         self.notifier = Notifier(db)
@@ -167,6 +168,13 @@ class Worker:
         if out:
             log.info("wrote backup %s", out)
             self.db.audit("system", "backup", out.name)
+            if self.backup_command:
+                try:
+                    backup.upload(out, self.backup_command)
+                    self.db.audit("system", "backup_upload", out.name)
+                except Exception as exc:  # the local copy exists; report the failed off-site copy loudly
+                    log.exception("backup upload failed")
+                    self.db.audit("system", "backup_upload_failed", f"{out.name}: {type(exc).__name__}: {exc}")
 
     def schedule_syncs(self) -> int:
         """Queue sync_issues for projects whose last sync (any outcome) is older than their sync_hours."""
