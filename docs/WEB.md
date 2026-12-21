@@ -416,3 +416,7 @@ Keyboard: skip link, focus moves to the page heading area on navigation, visible
 ## Repository context
 
 With the policy switch `repo_context`, the review prompt also carries the changed files as they are at the PR head and, when they exist, conventional test files (`test_x.py`, `x_test.go`, `x.test.ts`, `x.spec.ts`, `tests/test_x.py`), up to `repo_context_bytes` characters (default 24 000), at most 8 changed files and 24 requests per review. Supported over REST on GitHub, GitLab and Forgejo/Gitea; other forges and mail submissions review the diff only. Unreadable, missing or binary files are skipped. The text is marked as untrusted in the prompt. Callers of changed functions are not searched for: only the files named in the diff and their likely tests.
+
+## Per-path review rules
+
+`path_rules` holds one rule per line, `glob: guideline` (for example `src/auth/*: check session fixation`). A rule's text is added to the reviewer prompt, after the project-wide guidelines, when at least one changed file matches its glob. Globs use `fnmatch`, so `*` also crosses `/`. Lines without a glob and a text are rejected when the policy is saved.

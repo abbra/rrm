@@ -20,6 +20,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "ignore_authors": [],
     "ignore_labels": [],
     "suggest_reviewers": 0,  # 0: off; else name up to this many past contributors on matching topics in the review
+    "path_rules": "",  # one rule per line, `glob: guideline`: extra reviewer instructions for PRs touching matching files
     "review_guidelines": "",  # free text added to the reviewer's prompt: house style, things to focus on
     "ignore_patterns": [],  # finding pattern keys (e.g. "missing-tests") that are never reported for this project
     "min_severity": "info",  # findings below this severity are dropped
@@ -153,6 +154,12 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(out["review_guidelines"], str) or len(out["review_guidelines"]) > 4000:
         raise ValueError("policy.review_guidelines must be text of at most 4000 characters")
     out["review_guidelines"] = out["review_guidelines"].strip()
+    if not isinstance(out["path_rules"], str) or len(out["path_rules"]) > 4000:
+        raise ValueError("policy.path_rules must be text of at most 4000 characters")
+    out["path_rules"] = out["path_rules"].strip()
+    for line in out["path_rules"].splitlines():
+        if line.strip() and not (":" in line and line.split(":", 1)[0].strip() and line.split(":", 1)[1].strip()):
+            raise ValueError(f"policy.path_rules line needs the form `glob: guideline`: {line.strip()[:60]}")
     out["ignore_authors"] = [a.lower() for a in out["ignore_authors"]]
     out["ignore_labels"] = [a.lower() for a in out["ignore_labels"]]
     pub = out["publish"]
@@ -197,6 +204,16 @@ def dismissed_patterns(rows: list[dict[str, Any]], threshold: int) -> dict[str, 
         for key in {f["pattern_key"] for f in detail.get("findings") or [] if f.get("finding_id") in gone and f.get("pattern_key")}:
             counts[key] = counts.get(key, 0) + 1
     return {k: n for k, n in counts.items() if threshold > 0 and n >= threshold}
+
+
+def path_guidelines(rules: str, paths: list[str]) -> str:
+    """The `glob: guideline` lines of `rules` whose glob matches a changed file, as prompt text."""
+    out = []
+    for line in rules.splitlines():
+        glob, _, text = line.partition(":")
+        if text.strip() and any(fnmatch.fnmatchcase(p, glob.strip()) for p in paths):
+            out.append(f"- For changes under {glob.strip()}: {text.strip()}")
+    return "\n".join(out)
 
 
 def matches_any(path: str, globs: list[str]) -> bool:

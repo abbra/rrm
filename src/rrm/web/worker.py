@@ -27,7 +27,7 @@ from .notify import Notifier
 from .inline import inline_comments
 from .routing import check_linked_issues, linked_issues, memory_note, reviewers_note, similar_prs, suggest_reviewers
 from .. import injection
-from .policy import dismissed_patterns, effective_verdict, filter_findings, matches_any, should_auto_publish
+from .policy import dismissed_patterns, effective_verdict, filter_findings, matches_any, path_guidelines, should_auto_publish
 from .budget import BudgetExceeded
 from .github_app import installation_token
 from .triage import issue_to_forum_item, looks_like_spam, priority_label, triage_comment, triage_issue
@@ -473,6 +473,9 @@ class Worker:
             raise JobSkipped("every changed file matches policy.skip_paths")
         ci: list[dict[str, str]] = []
         guidelines = policy["review_guidelines"]
+        scoped = path_guidelines(policy["path_rules"], files)
+        if scoped:
+            guidelines = (guidelines + "\n\n" if guidelines else "") + scoped
         if policy["ci_context"] and not mail_in:
             try:
                 ci = project_adapter(project).fetch_ci(job["ref"])
