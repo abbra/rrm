@@ -29,7 +29,7 @@ from .policy import effective_verdict, filter_findings, matches_any, should_auto
 from .budget import BudgetExceeded
 from .github_app import installation_token
 from .triage import issue_to_forum_item, triage_comment, triage_issue
-from . import incremental
+from . import hygiene, incremental
 from .intake import _process
 from .webhooks import WebhookEvent
 
@@ -390,6 +390,7 @@ class Worker:
             raise JobSkipped(f"diff larger than max_diff_bytes ({policy['max_diff_bytes']})")
         files = list(submission.files_changed)
         carried: list[dict[str, Any]] = []
+        full_diff = submission.diff_text
         file_hashes = incremental.file_hashes(submission.diff_text)
         if policy["incremental_review"] and not job["payload"].get("full"):
             prev = self.db.one("SELECT detail_json FROM outbox WHERE project_id=? AND kind='pr_review' AND target_ref=? "
@@ -424,14 +425,15 @@ class Worker:
         elif len(submission.files_changed) < len(files):
             summary = f"Incremental review of {len(submission.files_changed)} changed file(s). {summary}"
         record = dataclasses.replace(record, verdict=verdict, findings=kept, summary=summary)
-        notes = memory_note(issues, related) + reviewers_note(suggested)
+        problems = hygiene.run(project_adapter(project), job["ref"], full_diff, policy) if policy["patch_hygiene"] else []
+        notes = memory_note(issues, related) + reviewers_note(suggested) + hygiene.note(problems)
         self._queue(
             project, job, "pr_review", job["ref"], verdict=verdict, body=format_review_markdown(record) + notes,
             title=submission.title, url=submission.url,
             detail={"review_id": record.review_id, "summary": record.summary, "file_hashes": file_hashes, "carried_over": len(carried),
                     "findings": [dataclasses.asdict(f) for f in record.findings], "inline": inline_comments(record.findings, submission.diff_text) if policy["inline_comments"] else [],
                     "model": record.model, "mode": record.mode, "notes": notes, "dismissed": [],
-                    "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related},
+                    "hygiene": problems, "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related},
             auto=should_auto_publish(policy, "pr_review", verdict=verdict, findings=len(record.findings), paths=files),
         )
         return ""

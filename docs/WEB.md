@@ -308,3 +308,7 @@ For a server the forge cannot reach (no public webhook URL), set the policy `pol
 ## Incremental re-review
 
 With the policy `incremental_review` on, a re-review after a push compares each file's diff with the one the last review recorded (`file_hashes` in the queue item). Only files whose diff changed go to the model; findings on unchanged files are carried over (and keep the verdict from becoming `approve`), and the summary says so. A push that changes nothing is skipped ("no file changed since the last review"). The first review of a PR, and every `/rrm review` comment, cover the whole diff. A rebase onto a moved base alters the diffs of otherwise untouched files, so those are reviewed again, which costs more but is never wrong.
+
+## Patch hygiene
+
+Policy `patch_hygiene` adds a "Patch hygiene" note to the review (and `hygiene` to the queue item's detail) without using the model: commit subjects over 72 characters, empty messages, `fixup!`/`squash!`/WIP subjects, a missing blank line before the body, and, in the diff, added lines with trailing whitespace, conflict markers and mixed tab/space indentation. With `require_signoff`, commits without a `Signed-off-by:` trailer are flagged too. Commit data comes from the forge REST API (GitHub, GitLab, Forgejo/Gitea, Bitbucket); where it is unavailable only the diff checks run. Notes never change the verdict. With incremental review the diff checks cover the whole PR.

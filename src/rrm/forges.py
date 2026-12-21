@@ -168,6 +168,10 @@ class ForgeAdapter:
     def fetch_submission(self, pr_id: str, classifier: TopicClassifier) -> Submission:
         raise NotImplementedError
 
+    def fetch_commits(self, pr_id: str) -> list[dict[str, str]]:
+        """Commits of a pull/merge request over REST: `{sha, message}`, oldest first."""
+        raise NotImplementedError
+
     def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
         """Open pull/merge requests over REST: `{ref, version (head commit), title, author, labels, draft}`."""
         raise NotImplementedError
@@ -313,6 +317,11 @@ class GitHubForgeAdapter(ForgeAdapter):
             head_ref=str((pr.get("head") or {}).get("ref") or ""),
             metadata={"forge": "github", "labels": labels, "number": pr.get("number", pr_id)},
         )
+
+    def fetch_commits(self, pr_id: str) -> list[dict[str, str]]:
+        rows = _http_paged(lambda n: f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/commits?per_page=100&page={n}",
+                           self._api_headers(), 1000, 100)
+        return [{"sha": str(r.get("sha") or ""), "message": str((r.get("commit") or {}).get("message") or "")} for r in rows]
 
     def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
         per_page = min(limit, 100)
@@ -521,6 +530,12 @@ class GitLabForgeAdapter(ForgeAdapter):
             head_ref=str(mr.get("source_branch") or ""),
             metadata={"forge": "gitlab", "labels": labels, "iid": iid},
         )
+
+    def fetch_commits(self, pr_id: str) -> list[dict[str, str]]:
+        proj = urllib.parse.quote(self.repo, safe="")
+        rows = _http_paged(lambda n: f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}/commits?per_page=100&page={n}",
+                           self._api_headers(), 1000, 100)
+        return [{"sha": str(r.get("id") or ""), "message": str(r.get("message") or "")} for r in reversed(rows)]  # GitLab lists newest first
 
     def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
         proj = urllib.parse.quote(self.repo, safe="")
@@ -761,6 +776,11 @@ class ForgejoForgeAdapter(ForgeAdapter):
             metadata={"forge": "forgejo", "via": "rest", "labels": labels, "number": pr.get("number", pr_id)},
         )
 
+    def fetch_commits(self, pr_id: str) -> list[dict[str, str]]:
+        rows = _http_paged(lambda n: f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/commits?limit=50&page={n}",
+                           self._api_headers(), 1000, 50)
+        return [{"sha": str(r.get("sha") or ""), "message": str((r.get("commit") or {}).get("message") or "")} for r in rows]
+
     def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
         per_page = min(limit, 50)
         rows = _http_paged(lambda n: f"{self._api_base()}/repos/{self.repo}/pulls?state=open&limit={per_page}&page={n}",
@@ -949,6 +969,12 @@ class BitbucketForgeAdapter(ForgeAdapter):
             head_ref=str(((pr.get("source") or {}).get("branch") or {}).get("name") or ""),
             metadata={"forge": "bitbucket", "via": "rest", "labels": [], "number": pr.get("id", pr_id)},
         )
+
+    def fetch_commits(self, pr_id: str) -> list[dict[str, str]]:
+        self._need_repo()
+        rows = _http_paged(lambda n: f"{self._api_base()}/repositories/{self.repo}/pullrequests/{pr_id}/commits?pagelen=50&page={n}",
+                           self._api_headers(), 1000, 50, unwrap="values")
+        return [{"sha": str(r.get("hash") or ""), "message": str(r.get("message") or "")} for r in reversed(rows)]  # newest first
 
     def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
         self._need_repo()
