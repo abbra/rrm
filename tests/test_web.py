@@ -2450,3 +2450,21 @@ def test_patterns_dismissed_repeatedly_are_left_out_of_new_reviews(web: Harness)
     assert "Left out because admins keep dismissing" in d3["notes"]
     dismiss(o2, next(f["finding_id"] for f in d2["findings"] if f["pattern_key"] == key), False)  # a restored finding lowers the count
     assert review(4)[1]["suppressed_patterns"] == {}
+
+
+def test_backtest_shows_what_a_stricter_policy_would_have_done(web: Harness) -> None:
+    p = make_project(web, publish={"pr_review": "auto", "issue_triage": "manual"}, auto_publish_verdicts=["comment", "request_changes", "approve"])
+    web.hook(p, "pull_request", pr_payload(7), "d1")
+    web.drain()
+    row = web.db.q("SELECT id, auto, status, detail_json FROM outbox ORDER BY id DESC LIMIT 1")[0]
+    assert row["auto"] == 1
+    n = len(json.loads(row["detail_json"])["findings"])
+    assert n > 0
+    s, r = web.req("POST", f"/api/projects/{p['id']}/backtest", {"policy": {"auto_publish_max_findings": 0, "min_severity": "critical"}})
+    assert s == 200 and r["items"] == 1 and r["auto_before"] == 1
+    assert r["findings_removed"] >= 0
+    s, r = web.req("POST", f"/api/projects/{p['id']}/backtest", {"policy": {"publish": {"pr_review": "manual", "issue_triage": "manual"}}})
+    assert r["no_longer_auto"] == 1 and r["auto_after"] == 0 and r["examples"][0]["change"] == "would need approval"
+    s, r = web.req("POST", f"/api/projects/{p['id']}/backtest", {"policy": {"min_severity": "bogus"}})
+    assert s == 400 and "min_severity" in r["error"]
+    assert web.req("GET", "/api/projects")[0] == 200 and web.db.get_project(p["id"])["policy"]["publish"]["pr_review"] == "auto"  # nothing was saved
