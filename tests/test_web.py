@@ -1252,3 +1252,19 @@ def test_metrics_job_and_llm_durations(web: Harness) -> None:
     _, m, _ = scrape(web)
     assert m['rrm_llm_call_duration_seconds_count{project="demo",outcome="ok"}'] >= 1
     assert m['rrm_llm_call_duration_seconds_count{project="demo",outcome="error"}'] == 1
+
+
+def test_json_log_format_is_one_object_per_line() -> None:
+    import logging
+
+    from rrm.web.serve import JsonFormatter
+
+    try:
+        raise ValueError("bad\nthing")
+    except ValueError:
+        rec = logging.LogRecord("rrm.web", logging.ERROR, __file__, 1, "job %s failed", (7,), logging.sys.exc_info())
+    line = JsonFormatter().format(rec)
+    assert "\n" not in line  # newlines in messages and tracebacks are escaped, so one record = one line
+    out = json.loads(line)
+    assert (out["level"], out["logger"], out["msg"]) == ("ERROR", "rrm.web", "job 7 failed") and "ValueError" in out["exc"]
+    assert out["ts"].endswith("+00:00")
