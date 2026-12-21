@@ -479,3 +479,7 @@ Admins create teams under **Users → Teams** (`/api/teams`). A project joins a 
 - `daily_llm_tokens`: tokens (in + out) across all the team's projects per UTC day. Once used up, jobs are deferred until midnight like the per-project budget.
 
 Deleting a team keeps its projects, without a team.
+
+## Event log API
+
+`GET /api/audit/feed?after=<id>&limit=<n≤1000>&action=<name>` (admin role or API token) returns the audit log oldest-first as `{"items": [...], "next": <id>}`. Poll with `after=<next>` to consume it exactly once. Signing is not applied to responses; use TLS and the token, or the HMAC-signed outbound `channels` for push.

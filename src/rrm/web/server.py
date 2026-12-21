@@ -325,6 +325,7 @@ class App:
         r("POST", "/api/password", self.password)
         r("GET", "/api/audit", self.audit_list)
         r("GET", "/api/audit/export", self.audit_export)
+        r("GET", "/api/audit/feed", self.event_feed)
         r("POST", "/api/maintenance/cleanup", self.cleanup_now)
         r("POST", r"/hooks/([a-z0-9-]+)", self.webhook, auth=False)
         r("POST", r"/hooks/([a-z0-9-]+)/sarif", self.sarif_upload, auth=False)
@@ -922,6 +923,20 @@ class App:
     def audit_list(self, c: "Request") -> dict[str, Any]:
         where, params = _search(c.query.get("q", ""), ("x.actor", "x.action", "x.detail"))
         return self._page("audit", where, params, c, "x.*", "x.id DESC")
+
+    def event_feed(self, c: "Request") -> dict[str, Any]:
+        """Cursor feed of the audit log for other systems: oldest first, resume with `next` as `after`."""
+        try:
+            after, limit = int(c.query.get("after", 0)), min(int(c.query.get("limit", 100)), 1000)
+        except ValueError:
+            raise ApiError(400, "after and limit must be numbers") from None
+        where, params = ["x.id > ?"], [after]
+        if c.query.get("action"):
+            where.append("x.action = ?")
+            params.append(c.query["action"])
+        rows = self.db.q(f"SELECT x.id, x.at, x.actor, x.action, x.detail FROM audit x WHERE {' AND '.join(where)} ORDER BY x.id LIMIT ?",
+                         [*params, max(limit, 1)])
+        return {"items": rows, "next": rows[-1]["id"] if rows else after}
 
     EXPORT_MAX = 100_000
 
