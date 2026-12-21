@@ -946,6 +946,54 @@ const HOWTO = {
   gitlab: ['Project → Settings → Webhooks → Add new webhook.', 'URL: the URL above (GitLab always sends JSON).', 'Secret token: the webhook secret above.', 'Triggers: Merge request events and Issues events.'],
 };
 
+// Step-by-step forms: one panel at a time, blocks revealed once what they depend on has been answered.
+function revealer() {
+  const blocks = [];
+  return { blocks, when_: (cond, ...kids) => { const el = h('div', { class: 'reveal' }, ...kids); blocks.push([el, cond]); return el; } };
+}
+// steps: [{ title, ok(), body: [nodes] }]; onRefresh(cur) runs before every repaint, submit() on the last step.
+function wizard(steps, rv, { createLabel, onRefresh, submit }) {
+  let cur = 0;
+  let reached = 0;
+  const panels = steps.map((s) => h('section', { class: 'wizard-step', hidden: true }, h('h2', null, s.title), ...s.body));
+  const nav = h('ol', { class: 'stepper' });
+  const back = btn('Back', () => show(cur - 1));
+  const next = h('button', { type: 'submit', class: 'btn primary' });
+  const refresh = () => {
+    onRefresh?.(cur);
+    for (const [el, cond] of rv.blocks) el.hidden = !cond();
+    next.textContent = cur === steps.length - 1 ? createLabel : 'Next';
+    next.disabled = !steps[cur].ok();
+    back.hidden = cur === 0;
+    nav.replaceChildren(...steps.map((s, i) => h('li', { class: i === cur ? 'current' : i <= reached ? 'done' : '' },
+      i <= reached && i !== cur ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); show(i); } }, s.title) : h('span', null, s.title))));
+  };
+  const show = (i) => {
+    cur = i;
+    reached = Math.max(reached, i);
+    panels.forEach((p, k) => { p.hidden = k !== i; });
+    refresh();
+  };
+  const form = h('form', { class: 'wizard', onsubmit: guard(async () => {
+    if (cur < steps.length - 1) { show(cur + 1); return; }
+    await submit();
+  }) }, nav, ...panels, h('div', { class: 'row' }, back, next));
+  form.addEventListener('input', refresh);
+  form.addEventListener('change', refresh);
+  show(0);
+  return form;
+}
+
+// A collapsed "add" panel: the wizard inside only appears when asked for.
+function addPanel(label, make) {
+  const body = h('div', { hidden: true });
+  const open = btn(label, () => {
+    body.hidden = !body.hidden;
+    if (!body.hidden) body.replaceChildren(make(() => { body.hidden = true; }));
+  }, 'primary');
+  return h('section', { class: 'panel add' }, open, body);
+}
+
 // A new project is set up step by step: each step shows only what its earlier answers make relevant.
 function projectWizard(teams) {
   const base = (state.session.public_url || location.origin).replace(/\/+$/, '');
@@ -979,9 +1027,8 @@ function projectWizard(teams) {
   c.name.addEventListener('input', () => { nameTouched = true; });
   const slugOf = (repo) => (repo.split('/').filter(Boolean).pop() || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
 
-  // each block is revealed once what it depends on has been answered
-  const blocks = [];
-  const when_ = (cond, ...kids) => { const el = h('div', { class: 'reveal' }, ...kids); blocks.push([el, cond]); return el; };
+  const rv = revealer();
+  const { when_ } = rv;
   const hasRepo = () => c.repo.value.trim().length > 0;
   const urlOut = h('code');
   const howto = h('ol');
@@ -1037,30 +1084,6 @@ function projectWizard(teams) {
     howto.replaceChildren(...HOWTO[c.forge.value].map((l) => h('li', null, l)));
   };
 
-  let cur = 0;
-  let reached = 0;
-  const panels = steps.map((s) => h('section', { class: 'wizard-step', hidden: true }, h('h2', null, s.title), ...s.body));
-  const nav = h('ol', { class: 'stepper' });
-  const back = btn('Back', () => show(cur - 1));
-  const next = h('button', { type: 'submit', class: 'btn primary' });
-  const refresh = () => {
-    if (!nameTouched) c.name.value = slugOf(c.repo.value);
-    if (!slugTouched) c.slug.value = slugOf(c.repo.value);
-    for (const [el, cond] of blocks) el.hidden = !cond();
-    next.textContent = cur === steps.length - 1 ? 'Create project' : 'Next';
-    next.disabled = !steps[cur].ok();
-    back.hidden = cur === 0;
-    if (cur === steps.length - 1) paintSummary();
-    nav.replaceChildren(...steps.map((s, i) => h('li', { class: i === cur ? 'current' : i <= reached ? 'done' : '' },
-      i <= reached && i !== cur ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); show(i); } }, s.title) : h('span', null, s.title))));
-  };
-  const show = (i) => {
-    cur = i;
-    reached = Math.max(reached, i);
-    panels.forEach((p, k) => { p.hidden = k !== i; });
-    refresh();
-  };
-
   const collect = () => {
     const mode = c.mode.value;
     const body = {
@@ -1077,15 +1100,19 @@ function projectWizard(teams) {
     return body;
   };
 
-  const form = h('form', { class: 'wizard', onsubmit: guard(async () => {
-    if (cur < steps.length - 1) { show(cur + 1); return; }
-    const saved = await api('POST', '/api/projects', collect());
-    toast('Project created', 'ok');
-    location.hash = `#/projects/${saved.id}`;
-  }) }, nav, ...panels, h('div', { class: 'row' }, back, next));
-  form.addEventListener('input', refresh);
-  form.addEventListener('change', refresh);
-  show(0);
+  const form = wizard(steps, rv, {
+    createLabel: 'Create project',
+    onRefresh: (cur) => {
+      if (!nameTouched) c.name.value = slugOf(c.repo.value);
+      if (!slugTouched) c.slug.value = slugOf(c.repo.value);
+      if (cur === steps.length - 1) paintSummary();
+    },
+    submit: async () => {
+      const saved = await api('POST', '/api/projects', collect());
+      toast('Project created', 'ok');
+      location.hash = `#/projects/${saved.id}`;
+    },
+  });
   return h('div', null, h('p', null, h('a', { href: '#/projects' }, '← Projects')), h('h1', null, 'New project'), form,
     h('p', { class: 'muted' }, 'Every other option (paths, labels, notifications, limits and more) is on the project page once it exists.'));
 }
@@ -1527,14 +1554,54 @@ async function viewJobs(q) {
 }
 
 // ---------------------------------------------------------------- users
+const ROLE_INFO = {
+  viewer: 'Can look at everything but change nothing.',
+  approver: 'Can also approve, drop and edit results in the review queue.',
+  admin: 'Can do everything, including projects, users and notifications.',
+};
+function userWizard(roles, teams) {
+  const rv = revealer();
+  const { when_ } = rv;
+  const user = inp('text', '', { autocomplete: 'off', maxlength: '64' });
+  const pass = inp('password', '', { autocomplete: 'new-password' });
+  const role = sel(roles, 'viewer');
+  const team = sel([['', 'No team'], ...teams.map((t) => [t.id, t.name])], '');
+  const teamRole = sel(roles, 'viewer');
+  const hint = h('small', { class: 'help' });
+  const roleInfo = h('p', { class: 'muted' });
+  const steps = [
+    { title: 'Account', ok: () => user.value.trim() && pass.value.length >= 8, body: [
+      field('Username', user),
+      when_(() => user.value.trim().length > 0, h('div', null, field('Password', pass, 'At least 8 characters.'),
+        btn('Generate', () => { pass.type = 'text'; pass.value = randHex().slice(0, 16); pass.dispatchEvent(new Event('input', { bubbles: true })); }, 'small'), hint))] },
+    { title: 'Access', ok: () => true, body: [
+      field('Role', role), roleInfo,
+      teams.length > 0 && when_(() => role.value !== 'admin', h('div', null,
+        field('Team', team, 'Optional. Gives a role on all of the team\'s projects.'),
+        when_(() => team.value !== '', field('Role in the team', teamRole, 'The higher of this and the account role applies on the team\'s projects.'))))] },
+  ];
+  return wizard(steps, rv, {
+    createLabel: 'Add user',
+    onRefresh: () => {
+      hint.textContent = pass.value && pass.value.length < 8 ? `${8 - pass.value.length} more characters` : '';
+      roleInfo.textContent = ROLE_INFO[role.value] || '';
+    },
+    submit: async () => {
+      const name = user.value.trim();
+      await api('POST', '/api/users', { username: name, password: pass.value, role: role.value });
+      if (team.value && role.value !== 'admin') await api('PUT', `/api/teams/${team.value}/members`, { username: name, role: teamRole.value });
+      toast('User added', 'ok');
+      await route();
+    },
+  });
+}
+
 async function viewUsers() {
   const d = await api('GET', '/api/users');
-  const user = inp('text', '', { required: true, autocomplete: 'off' });
-  const pass = inp('password', '', { required: true, autocomplete: 'new-password' });
   const cur = inp('password', '', { required: true, autocomplete: 'current-password' });
   const next = inp('password', '', { required: true, autocomplete: 'new-password' });
-  const role = sel(d.roles, 'viewer', { 'aria-label': 'Role' });
   const admin = d.role === 'admin';
+  const teams = admin ? (await api('GET', '/api/teams')).items : [];
   const sec = await securityPanel();
   const own = [sec,
     h('form', {
@@ -1563,15 +1630,7 @@ async function viewUsers() {
         await route();
       }, 'small danger'),
     ])),
-    h('form', {
-      class: 'panel',
-      onsubmit: guard(async () => {
-        await api('POST', '/api/users', { username: user.value.trim(), password: pass.value, role: role.value });
-        toast('User added', 'ok');
-        await route();
-      }),
-    }, h('h2', null, 'Add user'), h('div', { class: 'fields' }, field('Username', user), field('Password', pass), field('Role', role)),
-    h('button', { type: 'submit', class: 'btn primary' }, 'Add user')),
+    addPanel('Add user…', () => userWizard(d.roles, teams)),
     own);
 }
 
@@ -1669,12 +1728,6 @@ async function securityPanel() {
 // ---------------------------------------------------------------- notification channels
 async function viewChannels() {
   const [d, projects] = await Promise.all([api('GET', '/api/channels'), api('GET', '/api/projects')]);
-  const name = inp('text', '', { required: true });
-  const kind = sel(d.kinds, d.kinds[0]);
-  const target = inp('text', '', { required: true, autocomplete: 'off', placeholder: 'webhook URL or email address(es)' });
-  const secret = inp('text', '', { autocomplete: 'off', placeholder: 'webhook signing secret (16+ characters)' });
-  const proj = sel([['', 'All projects'], ...projects.items.map((p) => [p.id, p.slug])], '');
-  const events = d.events.map((e) => [e, cbox(e === 'outbox_pending')]);
   return h('div', null, h('h1', null, 'Notifications'),
     table(['Name', 'Kind', 'Target', 'Events', 'Last result', ''], d.items.map((c) => [
       c.name + (c.enabled ? '' : ' (off)'), c.kind, c.target_hint, chips(c.events),
@@ -1691,21 +1744,77 @@ async function viewChannels() {
           await route();
         }, 'danger')),
     ]), 'No channels yet.'),
-    h('form', {
-      class: 'panel',
-      onsubmit: guard(async () => {
-        await api('POST', '/api/channels', {
-          name: name.value.trim(), kind: kind.value, target: target.value, secret: secret.value, project_id: proj.value ? +proj.value : null,
-          events: events.filter(([, cb]) => cb.checked).map(([e]) => e),
-        });
-        toast('Channel added', 'ok');
-        await route();
-      }),
-    }, h('h2', null, 'Add channel'),
-    h('p', { class: 'muted' }, 'Slack: incoming-webhook URL. Webhook: any URL, receives signed JSON. Email needs RRM_SMTP_HOST (and optionally _PORT, _FROM, _USER, _PASSWORD, _SECURITY) in the server environment.'),
-    h('div', { class: 'fields' }, field('Name', name), field('Kind', kind), field('Target', target), field('Signing secret', secret, 'Webhook: each POST carries X-RRM-Signature: sha256=<hmac of the body>. Jira: email:api-token (target https://site.atlassian.net/KEY, creates a Task per event). Linear: API key (target is the team id, creates an issue per event).'), field('Project', proj)),
-    h('fieldset', null, h('legend', null, 'Events'), events.map(([e, cb]) => checkField(e, cb))),
-    h('button', { type: 'submit', class: 'btn primary' }, 'Add channel')));
+    addPanel('Add channel…', () => channelWizard(d, projects.items)));
+}
+
+const KIND_INFO = {
+  slack: { about: 'Posts a message to a Slack channel.', target: 'Incoming-webhook URL', place: 'https://hooks.slack.com/services/…', help: 'Create one under Slack → Apps → Incoming Webhooks.' },
+  email: { about: 'Sends an e-mail. The server needs RRM_SMTP_HOST (and optionally _PORT, _FROM, _USER, _PASSWORD, _SECURITY) set.', target: 'Address(es)', place: 'ops@example.org, lead@example.org', help: 'Comma separated.' },
+  webhook: { about: 'Sends signed JSON to any URL, for your own tooling.', target: 'URL', place: 'https://example.org/rrm-hook', help: 'Each POST carries X-RRM-Signature: sha256=<hmac of the body>.',
+    secret: 'Signing secret', secretHelp: 'At least 16 characters; the receiver uses it to verify the signature.', gen: true },
+  jira: { about: 'Opens a Jira task per event.', target: 'Project URL', place: 'https://example.atlassian.net/KEY', help: 'The site followed by the project key.',
+    secret: 'Email and API token', secretHelp: 'Written as email:api-token (Jira Cloud basic auth).' },
+  linear: { about: 'Opens a Linear issue per event.', target: 'Team id', place: 'team id', help: 'The id of the team that receives the issues.',
+    secret: 'API key', secretHelp: 'A personal Linear API key.' },
+};
+const EVENT_INFO = {
+  outbox_pending: 'A result waits for a decision', published: 'A result was posted to the forge', publish_failed: 'Posting a result failed',
+  job_failed: 'A job failed', sla_breach: 'A result waited longer than its deadline', escalated: 'A result was handed to someone else', digest: 'The scheduled summary',
+};
+function channelWizard(d, projects) {
+  const rv = revealer();
+  const { when_ } = rv;
+  let nameTouched = false;
+  const kind = sel(d.kinds, d.kinds[0]);
+  const about = h('p', { class: 'muted' });
+  const targetLabel = h('label');
+  const target = inp('text', '', { autocomplete: 'off' });
+  const targetHelp = h('small', { class: 'help' });
+  const secretLabel = h('label');
+  const secret = inp('text', '', { autocomplete: 'off' });
+  const secretHelp = h('small', { class: 'help' });
+  const gen = btn('Generate', () => { secret.value = randHex(); secret.dispatchEvent(new Event('input', { bubbles: true })); }, 'small');
+  const proj = sel([['', 'All projects'], ...projects.map((p) => [p.id, p.slug])], '');
+  const events = d.events.map((e) => [e, cbox(e === 'outbox_pending')]);
+  const name = inp('text', '', { maxlength: '60' });
+  name.addEventListener('input', () => { nameTouched = true; });
+  const info = () => KIND_INFO[kind.value] || {};
+  const needsSecret = () => !!info().secret;
+  const secretOk = () => !needsSecret() || (kind.value === 'webhook' ? secret.value.length >= 16 : secret.value.trim().length > 0);
+  const steps = [
+    { title: 'Kind', ok: () => true, body: [field('Where should notifications go?', kind), about] },
+    { title: 'Destination', ok: () => target.value.trim() && secretOk(), body: [
+      h('div', { class: 'field' }, targetLabel, target, targetHelp),
+      when_(needsSecret, h('div', { class: 'field' }, secretLabel, secret, secretHelp, when_(() => !!info().gen, h('div', null, gen))))] },
+    { title: 'When', ok: () => name.value.trim() && events.some(([, cb]) => cb.checked), body: [
+      field('Project', proj, 'Only events of this project, or of all projects.'),
+      h('fieldset', null, h('legend', null, 'Notify when'), events.map(([e, cb]) => checkField(EVENT_INFO[e] || e, cb))),
+      field('Name', name, 'Shown in the list of channels.')] },
+  ];
+  // the labels and hints follow the chosen kind
+  const bind = (label, id) => { label.setAttribute('for', id); };
+  target.id = 'ch-target'; secret.id = 'ch-secret'; bind(targetLabel, 'ch-target'); bind(secretLabel, 'ch-secret');
+  return wizard(steps, rv, {
+    createLabel: 'Add channel',
+    onRefresh: () => {
+      const i = info();
+      about.textContent = i.about || '';
+      targetLabel.textContent = i.target || 'Target';
+      target.placeholder = i.place || '';
+      targetHelp.textContent = i.help || '';
+      secretLabel.textContent = i.secret || '';
+      secretHelp.textContent = i.secretHelp || '';
+      if (!nameTouched) name.value = `${kind.value} · ${proj.value ? projects.find((p) => String(p.id) === proj.value)?.slug : 'all projects'}`;
+    },
+    submit: async () => {
+      await api('POST', '/api/channels', {
+        name: name.value.trim(), kind: kind.value, target: target.value, secret: needsSecret() ? secret.value : '',
+        project_id: proj.value ? +proj.value : null, events: events.filter(([, cb]) => cb.checked).map(([e]) => e),
+      });
+      toast('Channel added', 'ok');
+      await route();
+    },
+  });
 }
 
 // ---------------------------------------------------------------- audit

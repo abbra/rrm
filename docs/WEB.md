@@ -517,3 +517,7 @@ Both already posted line comments. Now `suggestion` blocks (which they cannot ap
 ## New project wizard
 
 `#/projects/new` is a four-step wizard (repository, what it does, model, connect). Each step shows only what the earlier answers make relevant: the host only for self-hosted forges, name and slug (filled from the repository) once a repository is named, the GitHub App fields after choosing an app, a confidence threshold for automatic publishing, or assignment, approvals and SLA when people decide, model, URL and key only for a real provider. The last step summarises the choices and shows the webhook URL, secret and the forge's setup instructions. All other options stay on the project page, which is also where existing projects are edited.
+
+## Adding users and channels
+
+Both open from an "Add user…" / "Add channel…" button and use the same step-by-step form as the project wizard. Users: account (the password field appears once there is a username; "Generate" makes one), then access (role with a one-line description; an optional team and team role, hidden for admins). Channels: kind, then a destination whose labels and hints follow the kind (the signing secret or API token only for webhook, Jira and Linear), then which project and events, in plain words, and a name suggested from the choices.
