@@ -259,3 +259,9 @@ Besides the global role, a user can hold a role on one project (project page, "P
 ## Policy import and export
 
 Project page → "Export settings" downloads `<slug>.rrm.json` (`GET /api/projects/<id>/export`): name, forge, repo, host, bot login, LLM provider/model/URL and the full policy. The forge token, LLM key and webhook secret are never included. "Import settings…" on the project page replaces that project's name, LLM choice, bot login and policy with the file (absent policy keys return to their defaults; repo, forge and credentials stay). "Import project…" on the project list creates a new project from a file under a new slug; add its token afterwards. API: `POST /api/projects/import {settings, slug}` or `{settings, project_id}`. Admin only; both are audited.
+
+## Deleting a project and erasing a person
+
+**Delete** (project page, type the slug to confirm) removes the project, its jobs, queue, events, stored webhook deliveries and its whole memory folder (`projects/<slug>/`). Backups already taken keep their copy.
+
+**Erase a person** (project page → "Erase a person…", `POST /api/projects/<id>/erase {identifier, delete_content?}`) takes a login, name or e-mail address (case-insensitive, exact, at least 3 characters). In the project's memory it removes the matching contributor profiles, aliases and notes, and replaces the author on pull requests, issues, commits and mailing-list messages with `erased` (their mentions inside issue threads are redacted too). With `delete_content` those rows are deleted instead. In the web database it deletes stored webhook deliveries that mention them and redacts them from queued reviews and job payloads. The audit log records only a hash of the identifier. Other projects, backups and anything already published on the forge are untouched.

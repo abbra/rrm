@@ -812,7 +812,7 @@ async function viewProject(id) {
   h('div', { class: 'row' },
     h('button', { type: 'submit', class: 'btn primary' }, isNew ? 'Create project' : 'Save'),
     !isNew && btn('Delete', async () => {
-      if (!confirm(`Delete project "${p.slug}" and its queued items?`)) return;
+      if (prompt(`This permanently deletes the project, its queue, history and review memory.\nType "${p.slug}" to confirm.`) !== p.slug) return;
       await api('DELETE', `/api/projects/${p.id}`);
       toast('Project deleted', 'ok');
       location.hash = '#/projects';
@@ -851,6 +851,13 @@ function projectActions(p) {
         toast('Settings imported', 'ok');
         await route();
       }),
+      btn('Erase a person…', async () => {
+        const who = prompt('Login, name or e-mail address to erase from this project:');
+        if (!who) return;
+        const content = confirm('Also delete the pull requests, issues, commits and messages they wrote?\nOK = delete them, Cancel = keep them with the author removed.');
+        const r = await api('POST', path('erase'), { identifier: who, delete_content: content });
+        toast(`Erased: ${Object.entries({ ...r.memory, ...r.web }).filter(([, v]) => v).map(([k, v]) => `${v} ${k}`).join(', ') || 'nothing found'}`, 'ok');
+      }, 'danger'),
       btn('Test connection', async () => {
         const r = await api('POST', path('test'));
         toast(r.message || (r.ok ? 'OK' : 'Failed'), r.ok ? 'ok' : 'error');

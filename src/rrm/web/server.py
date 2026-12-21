@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import hmac
 import io
+import hashlib
 import ipaddress
 import ssl
 import json
@@ -32,6 +33,7 @@ from .intake import handle_webhook, replay_webhook
 from .metrics import CONTENT_TYPE, WebhookCounters, render as render_metrics
 from .webhooks import WebhookError, delivery_meta, replay_headers
 from .notify import EVENTS, KINDS, validate_target
+from .erase import erase_in_memory, erase_in_web
 from .policy import DEFAULT_POLICY
 from .triage import TriageResult, triage_comment
 from .tuning import tune
@@ -205,6 +207,7 @@ class App:
         r("POST", "/api/projects", self.project_create)
         r("POST", "/api/projects/import", self.project_import)
         r("GET", r"/api/projects/(\d+)/export", self.project_export)
+        r("POST", r"/api/projects/(\d+)/erase", self.project_erase)
         r("GET", r"/api/projects/(\d+)", lambda c, pid: self.project_public(self._project(pid), reveal=self._can(c, int(pid), "admin")))
         r("PUT", r"/api/projects/(\d+)", self.project_update)
         r("DELETE", r"/api/projects/(\d+)", self.project_delete)
@@ -667,6 +670,19 @@ class App:
 
     def project_create(self, c: "Request") -> dict[str, Any]:
         return self._write_project(c, None)
+
+    def project_erase(self, c: "Request", pid: str) -> dict[str, Any]:
+        """{"identifier": login|name|email, "delete_content"?: bool}. Audited by hash, never by the identifier."""
+        p, b = self._project(pid), c.json()
+        ident = str(b.get("identifier", "")).strip()
+        if len(ident) < 3:
+            raise ApiError(400, "identifier must be at least 3 characters")
+        with StoreBundle(project_config(self.root, p)) as bundle:
+            memory = erase_in_memory(bundle, ident, bool(b.get("delete_content")))
+        web = erase_in_web(self.db, p["id"], ident)
+        self.db.audit(c.user["username"], "contributor_erase",
+                      f"{p['slug']} sha256:{hashlib.sha256(ident.lower().encode()).hexdigest()[:12]}")
+        return {"memory": memory, "web": web}
 
     EXPORT_FORMAT = "rrm-project/1"
 
