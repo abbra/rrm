@@ -2550,3 +2550,36 @@ def test_spam_is_proposed_for_labelling_and_priority_rules_label_issues(web: Har
     assert items["2"]["labels"] == ["priority-high"]
     assert web.req("POST", "/api/projects", {"slug": "bad", "name": "B", "forge": "github", "repo": "a/b",
                                               "policy": {"priority_rules": ["nolabel"]}})[0] == 400
+
+
+def _patch_mail(diff: str, *, reply: bool = False, mid: str = "m1") -> bytes:
+    hdr = f"From: Ann <ann@example.org>\nSubject: [PATCH] fix session\nMessage-ID: <{mid}@example.org>\n"
+    hdr += "In-Reply-To: <m0@example.org>\n" if reply else ""
+    return (hdr + "Content-Type: text/plain\n\nPlease take a look.\n\n" + diff).encode()
+
+
+def test_patch_mail_is_reviewed_and_the_review_mailed_back(web: Harness, monkeypatch) -> None:
+    from rrm.web import mail
+
+    sent: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(mail, "send", lambda to, subj, text, **kw: sent.append((to, subj, text, kw)))
+    p = make_project(web, mail_reply_cc=["list@example.org"])
+
+    def post(body: bytes, sig: str | None = None):
+        sig = sig or hmac.new(p["webhook_secret"].encode(), body, hashlib.sha256).hexdigest()
+        return web.req("POST", f"/hooks/{p['slug']}/mail", raw=body, csrf=False, headers={"X-RRM-Signature": f"sha256={sig}"})
+
+    assert post(_patch_mail(BAD_DIFF), "0" * 64)[0] == 401
+    assert post(_patch_mail("", mid="m2"))[1]["reason"] == "no patch in the message"
+    assert post(_patch_mail(BAD_DIFF, reply=True, mid="m3"))[1]["reason"] == "reply"
+    assert post(_patch_mail(BAD_DIFF))[1]["status"] == "queued"
+    assert post(_patch_mail(BAD_DIFF))[1]["status"] == "duplicate"
+    web.drain()
+    item = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
+    assert web.req("GET", f"/api/outbox/{item['id']}")[1]["detail"]["mail"]["from"] == "ann@example.org"
+    web.req("POST", f"/api/outbox/{item['id']}/approve")
+    web.drain()
+    assert web.adapter.calls == []  # nothing goes to a forge
+    assert sent[0][0] == ["ann@example.org", "list@example.org"] and sent[0][1] == "Re: [PATCH] fix session"
+    assert sent[0][3] == {"in_reply_to": "m1@example.org"}
+    assert web.req("GET", f"/api/outbox/{item['id']}")[1]["status"] == "published"
