@@ -602,3 +602,44 @@ def test_deliveries_table_migrates_old_db(tmp_path: Path) -> None:
     db = WebDB(path)
     assert {r["name"] for r in db.conn.execute("PRAGMA table_info(deliveries)")} >= {"headers_json", "payload"}
     db.close()
+
+
+def test_redeliver_ignored_replays_only_eligible_deliveries(web: Harness) -> None:
+    p = make_project(web, review_prs=False)
+    web.hook(p, "ping", {"zen": "hi"}, "ping1")
+    web.hook(p, "pull_request", pr_payload(), "a")
+    web.hook(p, "pull_request", pr_payload(), "bad", secret="wrong-secret-value")
+    web.hook(p, "push", {"ref": "refs/heads/main"}, "push1")
+    url = f"/api/projects/{p['id']}/redeliver-ignored"
+    # policy unchanged: PR and push are replayed but stay ignored; the ping is skipped
+    status, out = web.req("POST", url)
+    assert status == 200 and (out["replayed"], out["queued"], out["ignored"], out["more"]) == (2, 0, 2, False)
+    web.req("PUT", f"/api/projects/{p['id']}", {"policy": {"review_prs": True}})
+    out = web.req("POST", url)[1]
+    assert (out["queued"], out["ignored"]) == (1, 1)  # the PR now becomes a job; replays of replays are skipped
+    assert web.req("GET", "/api/jobs")[1]["total"] == 1
+    out = web.req("POST", url)[1]  # the PR is already in a job, so only the still-ignored push is retried
+    assert (out["replayed"], out["queued"]) == (1, 0)
+    assert web.req("GET", "/api/jobs")[1]["total"] == 1
+    assert "webhook_redeliver_ignored" in [a["action"] for a in web.req("GET", "/api/audit")[1]["items"]]
+
+
+def test_redeliver_ignored_is_capped_and_guarded(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm.web import server
+
+    monkeypatch.setattr(server, "BULK_REDELIVER_MAX", 2)
+    p = make_project(web, review_prs=False)
+    for i in range(3):
+        web.hook(p, "pull_request", pr_payload(), f"d{i}")
+    web.req("PUT", f"/api/projects/{p['id']}", {"policy": {"review_prs": True}})
+    url = f"/api/projects/{p['id']}/redeliver-ignored"
+    assert web.req("POST", url, csrf=False)[0] == 403
+    out = web.req("POST", url)[1]
+    assert (out["replayed"], out["queued"], out["more"]) == (2, 2, True)
+    out = web.req("POST", url)[1]  # the remainder, oldest-first order means d0 and d1 are done
+    assert (out["replayed"], out["queued"], out["more"]) == (1, 1, False)
+    assert web.req("POST", "/api/projects/999/redeliver-ignored")[0] == 404
+    web.req("PUT", f"/api/projects/{p['id']}", {"enabled": False})
+    assert web.req("POST", url)[0] == 409
+    web.cookie = ""
+    assert web.req("POST", url)[0] == 401
