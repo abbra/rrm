@@ -29,6 +29,7 @@ from .inline import inline_comments
 from .routing import check_linked_issues, issue_prs_note, linked_issues, prs_for_issue, memory_note, reviewers_note, similar_prs, suggest_reviewers
 from .. import injection
 from .policy import dismissed_patterns, effective_verdict, filter_findings, matches_any, path_guidelines, pr_labels, should_auto_publish
+from . import budget
 from .budget import BudgetExceeded
 from .github_app import installation_token
 from .triage import issue_to_forum_item, looks_like_spam, priority_label, triage_comment, triage_issue
@@ -252,6 +253,41 @@ class Worker:
             self.db.record_event(pid, "poll:start", "other", "other", "", "ignored", "polling started")
         return made
 
+    def send_digests(self) -> int:
+        """Send each project's daily or weekly summary once its period has passed since the last one."""
+        sent = 0
+        for project in self.db.list_projects():
+            mode = project["policy"]["digest"]
+            if not project["enabled"] or mode == "off":
+                continue
+            days = 1 if mode == "daily" else 7
+            now = datetime.now(timezone.utc)
+            last = self.db.one("SELECT MAX(at) AS at FROM audit WHERE action='digest' AND detail=?", (project["slug"],))["at"]  # type: ignore[index]
+            if last and datetime.fromisoformat(last) > now - timedelta(days=days) + timedelta(minutes=5):
+                continue  # the 5 minutes absorb the maintenance interval so a daily digest does not drift later each day
+            text = self._digest_text(project, days, now)
+            self.notifier.emit("digest", project, f"[{project['slug']}] {mode} digest", text, {"days": days})
+            self.db.audit("system", "digest", project["slug"])
+            sent += 1
+        return sent
+
+    def _digest_text(self, project: dict[str, Any], days: int, now: datetime) -> str:
+        pid, since = project["id"], (now - timedelta(days=days)).replace(microsecond=0).isoformat()
+        count = lambda where, *a: self.db.one(f"SELECT COUNT(*) AS n FROM outbox WHERE project_id=? AND {where}", (pid, *a))["n"]  # noqa: E731
+        oldest = self.db.one("SELECT MIN(created_at) AS at FROM outbox WHERE project_id=? AND status='pending'", (pid,))["at"]  # type: ignore[index]
+        use = self.db.one("SELECT COALESCE(SUM(calls),0) AS calls, COALESCE(SUM(tokens_in),0) AS i, COALESCE(SUM(tokens_out),0) AS o FROM llm_usage "
+                          "WHERE project_id=? AND day >= ?", (pid, since[:10]))
+        failed = self.db.one("SELECT COUNT(*) AS n FROM jobs WHERE project_id=? AND status='failed' AND finished_at >= ?", (pid, since))["n"]  # type: ignore[index]
+        lines = [f"Last {days} day(s) for {project['name'] or project['slug']}:",
+                 f"- waiting for a decision: {count('status=?', 'pending')}" + (f" (oldest since {oldest})" if oldest else ""),
+                 f"- published: {count('status=? AND published_at >= ?', 'published', since)}",
+                 f"- dropped: {count('status=? AND decided_at >= ?', 'dropped', since)}",
+                 f"- SLA breaches raised: {count('json_extract(detail_json, ?) >= ?', '$.sla_alerted', since)}",
+                 f"- failed jobs: {failed}",
+                 f"- LLM: {use['calls']} calls, {use['i']} tokens in, {use['o']} tokens out"
+                 + (f", about {budget.cost(project['policy'], use['i'], use['o']):.2f}" if project["policy"]["llm_price_in"] or project["policy"]["llm_price_out"] else "")]
+        return "\n".join(lines)
+
     def _least_loaded(self, users: list[str]) -> str:
         """The listed user with the fewest pending items; ties go to the first listed. Unknown or inactive users are skipped."""
         load = {u: self.db.one("SELECT COUNT(*) AS n FROM outbox WHERE assignee=? AND status='pending'", (u,))["n"]  # type: ignore[index]
@@ -369,6 +405,7 @@ class Worker:
                 self.close_stale()
                 self.check_sla()
                 self.escalate()
+                self.send_digests()
                 self.schedule_syncs()
                 self.scheduled_backup()
         finally:

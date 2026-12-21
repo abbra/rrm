@@ -50,6 +50,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "daily_llm_calls": None,  # None: unlimited; else LLM calls per UTC day, then jobs wait for midnight
     "daily_llm_tokens": None,
     "sla_hours": 0,
+    "digest": "off",  # off | daily | weekly: a summary of queue, decisions, SLA and cost sent to the digest channels
     "approvals_required": 1,  # distinct approvers needed before a pending result is published
     "close_approvals_required": 1,  # the same for results that close an issue (four-eyes); above 1 they are never auto-published
     "assign_to": [],  # usernames; a new pending result goes to the one with the fewest pending items
@@ -95,6 +96,7 @@ _ENUMS = {
     "duplicate_action": ("comment", "comment_label", "comment_close"),
     "min_severity": SEVERITIES,
     "spam_action": ("off", "label", "close"),
+    "digest": ("off", "daily", "weekly"),
 }
 
 

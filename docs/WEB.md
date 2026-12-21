@@ -466,3 +466,7 @@ With `track_replies` (off by default), a comment by the pull request's own autho
 ## Approval quorum
 
 `approvals_required` (1–5, default 1) is the number of distinct approvers a pending result needs. Each Approve (single or bulk) is a vote, recorded in the item's detail and audited as `outbox_approve_vote`; the same person cannot vote twice (409), and the last vote publishes. Editing the body, labels or close flag clears the votes. `close_approvals_required` raises the number for results that close an issue (four-eyes) — the larger of the two applies — and above 1 such results are never auto-published. Drop needs one person; "requeue" of a failed item and auto-published items skip the quorum. Roles still apply: only approvers and admins can vote.
+
+## Scheduled digests
+
+`digest` = `daily` or `weekly` (default `off`) sends the project's summary through every channel subscribed to the `digest` event: items waiting (and the oldest), published and dropped in the period, SLA breaches raised, failed jobs, and LLM calls, tokens and cost (cost only when prices are set). It is produced by the maintenance pass, so it goes out within one cleanup interval of becoming due; the time of the last digest is the `digest` audit entry for the project, so audit retention shorter than the period would resend it. One digest per project, not combined across projects; no fixed hour of day.
