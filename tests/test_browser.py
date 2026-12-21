@@ -170,3 +170,54 @@ def test_new_project_wizard_reveals_steps_and_creates_the_project(web: Harness, 
     made = next(x for x in web.req("GET", "/api/projects")[1]["items"] if x["slug"] == "widgets-core")
     pol = web.req("GET", f"/api/projects/{made['id']}")[1]["policy"]
     assert made["repo"] == "acme/Widgets Core" and pol["publish"] == {"pr_review": "auto", "issue_triage": "auto"}
+
+
+def test_add_user_and_channel_wizards(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    step = "document.querySelector('.panel.add .wizard-step:not([hidden])')"
+    submit = "document.querySelector('.panel.add button[type=submit]')"
+
+    def open_panel(route: str, label: str) -> None:
+        chrome.call("Page.navigate", url=f"{web.base}/#/{route}")
+        chrome.eval("location.reload()")
+        chrome.wait_for(f"[...document.querySelectorAll('.panel.add button')].some((b) => b.textContent.startsWith('{label}'))")
+        chrome.eval(f"[...document.querySelectorAll('.panel.add button')].find((b) => b.textContent.startsWith('{label}')).click()")
+        chrome.wait_for("document.querySelector('.panel.add form.wizard') !== null")
+
+    def set_(sel: str, v: str, ev: str = "input") -> None:
+        chrome.eval(f"(() => {{ const e = document.querySelector({json.dumps(sel)}); e.value = {json.dumps(v)}; e.dispatchEvent(new Event({json.dumps(ev)}, {{bubbles: true}})); }})()")
+
+    # user: the password field appears once there is a username; two steps; created with the chosen role
+    open_panel("users", "Add user")
+    assert chrome.eval(f"{step}.innerText.includes('Password')") is False
+    set_(".panel.add input[type=text]", "newbie")
+    assert chrome.eval(f"{step}.innerText.includes('Password') && {submit}.disabled")
+    set_(".panel.add input[type=password]", "long enough pw")
+    chrome.eval(f"{submit}.click()")
+    chrome.wait_for(f"{step}.querySelector('h2').textContent === 'Access'")
+    set_(".panel.add select", "approver", "change")
+    assert chrome.eval(f"{step}.innerText.includes('approve, drop')")
+    chrome.eval(f"{submit}.click()")
+    chrome.wait_for("document.body.innerText.includes('newbie')")
+    assert [u["role"] for u in web.req("GET", "/api/users")[1]["items"] if u["username"] == "newbie"] == ["approver"]
+
+    # channel: the secret is asked for only by kinds that sign or authenticate
+    open_panel("channels", "Add channel")
+    chrome.eval(f"{submit}.click()")  # slack
+    assert chrome.eval(f"!{step}.innerText.includes('Signing secret')")
+    chrome.eval("document.querySelector('.panel.add .stepper a').click()")
+    set_(".panel.add select", "webhook", "change")
+    chrome.eval(f"{submit}.click()")
+    assert chrome.eval(f"{step}.innerText.includes('Signing secret')")
+    set_("#ch-target", "https://example.org/hook")
+    assert chrome.eval(f"{submit}.disabled")  # secret too short
+    set_("#ch-secret", "s" * 16)
+    chrome.eval(f"{submit}.click()")
+    chrome.wait_for(f"{step}.querySelector('h2').textContent === 'When'")
+    chrome.eval(f"{submit}.click()")
+    chrome.wait_for("document.body.innerText.includes('webhook')")
+    ch = web.req("GET", "/api/channels")[1]["items"]
+    assert [(c["kind"], c["events"]) for c in ch] == [("webhook", ["outbox_pending"])]
