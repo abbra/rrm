@@ -115,3 +115,24 @@ def test_trends_context_and_stateful_contributor_loop(tmp_path: Path) -> None:
         assert prof2.total_submissions == 2
         eval_note = next(n for n in prof2.notes if n.pattern_key == "unsafe-eval-exec")
         assert eval_note.occurrences == 2
+
+
+def test_re_review_of_same_submission_is_idempotent_for_totals(tmp_path: Path) -> None:
+    cfg = RRMConfig(data_dir=tmp_path / "rrm", project_id="demo-proj")
+    sub = parse_diff_submission(
+        BAD_DIFF,
+        TopicClassifier(),
+        title="auth: add session loader",
+        author_name="Alice",
+        author_email="alice@example.com",
+        submission_id="pr-same",
+    )
+    with StoreBundle(cfg) as bundle:
+        engine = ReviewEngine(bundle, HeuristicClient())
+        engine.review(sub, mode="hybrid")
+        first = bundle.contributors.get_profile("alice@example.com")
+        engine.review(sub, mode="hybrid")
+        again = bundle.contributors.get_profile("alice@example.com")
+        assert first is not None and again is not None
+        assert again.total_submissions == first.total_submissions == 1
+        assert again.total_findings == first.total_findings
