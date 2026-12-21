@@ -359,7 +359,7 @@ class App:
     def _channel_public(ch: dict[str, Any]) -> dict[str, Any]:
         t = ch["target"]  # a webhook URL is a credential: show only where it points
         hint = t if ch["kind"] == "email" else re.sub(r"^(https?://[^/]+).*$", r"\1/…", t)
-        return {k: v for k, v in ch.items() if k not in ("target", "secret")} | {"target_hint": hint}
+        return {k: v for k, v in ch.items() if k not in ("target", "secret")} | {"target_hint": hint, "has_secret": bool(ch["secret"])}
 
     def channel_save(self, c: "Request", cid: str = "") -> dict[str, Any]:
         b = c.json()
@@ -381,7 +381,10 @@ class App:
             raise ApiError(400, "unknown project")
         try:
             target = validate_target(kind, str(b.get("target") or old.get("target", "")))
-            saved = self.db.save_channel({"name": name, "kind": kind, "target": target, "events": events,
+            secret = str(b.get("secret") or old.get("secret", "")) if kind == "webhook" else ""
+            if kind == "webhook" and len(secret) < 16:
+                raise ValueError("a webhook channel needs a signing secret of at least 16 characters")
+            saved = self.db.save_channel({"name": name, "kind": kind, "target": target, "events": events, "secret": secret,
                                           "project_id": project_id, "enabled": bool(b.get("enabled", old.get("enabled", True)))},
                                          int(cid) if cid else None)
         except ValueError as exc:

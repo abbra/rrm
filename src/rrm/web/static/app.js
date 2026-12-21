@@ -930,6 +930,7 @@ async function viewChannels() {
   const name = inp('text', '', { required: true });
   const kind = sel(d.kinds, d.kinds[0]);
   const target = inp('text', '', { required: true, autocomplete: 'off', placeholder: 'webhook URL or email address(es)' });
+  const secret = inp('text', '', { autocomplete: 'off', placeholder: 'webhook signing secret (16+ characters)' });
   const proj = sel([['', 'All projects'], ...projects.items.map((p) => [p.id, p.slug])], '');
   const events = d.events.map((e) => [e, cbox(e === 'outbox_pending')]);
   return h('div', null, h('h1', null, 'Notifications'),
@@ -952,15 +953,15 @@ async function viewChannels() {
       class: 'panel',
       onsubmit: guard(async () => {
         await api('POST', '/api/channels', {
-          name: name.value.trim(), kind: kind.value, target: target.value, project_id: proj.value ? +proj.value : null,
+          name: name.value.trim(), kind: kind.value, target: target.value, secret: secret.value, project_id: proj.value ? +proj.value : null,
           events: events.filter(([, cb]) => cb.checked).map(([e]) => e),
         });
         toast('Channel added', 'ok');
         await route();
       }),
     }, h('h2', null, 'Add channel'),
-    h('p', { class: 'muted' }, 'Slack: incoming-webhook URL. Email needs RRM_SMTP_HOST (and optionally _PORT, _FROM, _USER, _PASSWORD, _SECURITY) in the server environment.'),
-    h('div', { class: 'fields' }, field('Name', name), field('Kind', kind), field('Target', target), field('Project', proj)),
+    h('p', { class: 'muted' }, 'Slack: incoming-webhook URL. Webhook: any URL, receives signed JSON. Email needs RRM_SMTP_HOST (and optionally _PORT, _FROM, _USER, _PASSWORD, _SECURITY) in the server environment.'),
+    h('div', { class: 'fields' }, field('Name', name), field('Kind', kind), field('Target', target), field('Signing secret', secret, 'Webhook kind only: each POST carries X-RRM-Signature: sha256=<hmac of the body>.'), field('Project', proj)),
     h('fieldset', null, h('legend', null, 'Events'), events.map(([e, cb]) => checkField(e, cb))),
     h('button', { type: 'submit', class: 'btn primary' }, 'Add channel')));
 }

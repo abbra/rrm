@@ -72,7 +72,7 @@ CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, id);
 CREATE TABLE IF NOT EXISTS channels (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, target TEXT NOT NULL,
     events_json TEXT NOT NULL, project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
-    enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, secret TEXT NOT NULL DEFAULT '',
     last_at TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY, at TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '');
@@ -126,6 +126,8 @@ class WebDB:
                 self.conn.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
         if "edited" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(outbox)")}:
             self.conn.execute("ALTER TABLE outbox ADD COLUMN edited INTEGER NOT NULL DEFAULT 0")
+        if "secret" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(channels)")}:
+            self.conn.execute("ALTER TABLE channels ADD COLUMN secret TEXT NOT NULL DEFAULT ''")
         if "job_id" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(events)")}:  # pre-redeliver-failed DBs
             self.conn.execute("ALTER TABLE events ADD COLUMN job_id INTEGER")
         if "payload" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(deliveries)")}:  # pre-redeliver DBs
@@ -238,7 +240,7 @@ class WebDB:
 
     # ---- notification channels ----------------------------------------------------
     def _channel_row(self, r: dict[str, Any]) -> dict[str, Any]:
-        r["target"] = self._open(r["target"])
+        r["target"], r["secret"] = self._open(r["target"]), self._open(r["secret"])
         r["events"] = json.loads(r.pop("events_json"))
         r["enabled"] = bool(r["enabled"])
         return r
@@ -257,11 +259,11 @@ class WebDB:
 
     def save_channel(self, data: dict[str, Any], channel_id: int | None = None) -> int:
         row = (data["name"], data["kind"], self._seal(data["target"]), json.dumps(data["events"]),
-               data["project_id"], int(data["enabled"]))
+               data["project_id"], int(data["enabled"]), self._seal(data["secret"]))
         if channel_id is None:
-            return self.x("INSERT INTO channels(name, kind, target, events_json, project_id, enabled, created_at) "
-                          "VALUES (?,?,?,?,?,?,?)", (*row, now_iso())).lastrowid  # type: ignore[return-value]
-        self.x("UPDATE channels SET name=?, kind=?, target=?, events_json=?, project_id=?, enabled=? WHERE id=?",
+            return self.x("INSERT INTO channels(name, kind, target, events_json, project_id, enabled, secret, created_at) "
+                          "VALUES (?,?,?,?,?,?,?,?)", (*row, now_iso())).lastrowid  # type: ignore[return-value]
+        self.x("UPDATE channels SET name=?, kind=?, target=?, events_json=?, project_id=?, enabled=?, secret=? WHERE id=?",
                (*row, channel_id))
         return channel_id
 
