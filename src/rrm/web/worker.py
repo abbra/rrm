@@ -565,6 +565,13 @@ class Worker:
                         else:
                             result["review"] = adapter.post_review_body(ref, item["body"], item["verdict"])
                         done.append("review")
+                    who = [s["handle"] for s in (item["detail"] or {}).get("suggested_reviewers", [])]
+                    if project["policy"]["assign_reviewers"] and who and "reviewers" not in done:
+                        try:
+                            result["reviewers"] = adapter.request_reviewers(ref, who)
+                        except Exception as exc:  # the review is out; an unassignable user is not worth a retry loop
+                            result["reviewers_error"] = f"{type(exc).__name__}: {exc}"
+                        done.append("reviewers")
                 else:  # each step is recorded so a retry after a partial failure never double-comments
                     if item["body"].strip() and "comment" not in done:
                         result["comment"] = adapter.post_issue_comment(ref, item["body"])

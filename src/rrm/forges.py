@@ -203,6 +203,9 @@ class ForgeAdapter:
     def close_issue(self, issue_id: str) -> dict[str, Any]:
         raise NotImplementedError
 
+    def request_reviewers(self, pr_id: str, handles: list[str]) -> dict[str, Any]:
+        raise ForgeUnsupported(f"{type(self).__name__} cannot request reviewers")
+
     # Webhook registration (REST only). Subclasses give the endpoint, the request body and the update verb.
     hook_update_method = "PATCH"
 
@@ -468,6 +471,11 @@ class GitHubForgeAdapter(ForgeAdapter):
         _http_json(self._issue_api(issue_id, "/labels"), self._api_headers(), method="POST", payload={"labels": labels})
         return {"forge": "github", "via": "rest", "issue_id": issue_id, "labels": labels}
 
+    def request_reviewers(self, pr_id: str, handles: list[str]) -> dict[str, Any]:
+        _http_json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/requested_reviewers", self._api_headers(),
+                   method="POST", payload={"reviewers": handles})
+        return {"forge": "github", "via": "rest", "reviewers": handles}
+
     def close_issue(self, issue_id: str) -> dict[str, Any]:
         _http_json(self._issue_api(issue_id), self._api_headers(), method="PATCH", payload={"state": "closed"})
         return {"forge": "github", "via": "rest", "issue_id": issue_id, "state": "closed"}
@@ -677,6 +685,18 @@ class GitLabForgeAdapter(ForgeAdapter):
     def add_issue_labels(self, issue_id: str, labels: list[str]) -> dict[str, Any]:
         _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"add_labels": ",".join(labels)})
         return {"forge": "gitlab", "via": "rest", "issue_id": issue_id, "labels": labels}
+
+    def request_reviewers(self, pr_id: str, handles: list[str]) -> dict[str, Any]:
+        proj = urllib.parse.quote(self.repo, safe="")
+        ids = []
+        for h in handles:  # GitLab wants numeric user ids
+            found = _http_json(f"{self._api_base()}/users?username={urllib.parse.quote(h)}", self._api_headers())
+            if found:
+                ids.append(found[0]["id"])
+        if not ids:
+            raise ForgeUnsupported("none of the suggested reviewers is a GitLab user")
+        _http_json(f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}", self._api_headers(), method="PUT", payload={"reviewer_ids": ids})
+        return {"forge": "gitlab", "via": "rest", "reviewers": handles}
 
     def close_issue(self, issue_id: str) -> dict[str, Any]:
         _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"state_event": "close"})
@@ -924,6 +944,11 @@ class ForgejoForgeAdapter(ForgeAdapter):
     def add_issue_labels(self, issue_id: str, labels: list[str]) -> dict[str, Any]:
         _http_json(self._issue_api(issue_id, "/labels"), self._api_headers(), method="POST", payload={"labels": labels})
         return {"forge": "forgejo", "via": "rest", "issue_id": issue_id, "labels": labels}
+
+    def request_reviewers(self, pr_id: str, handles: list[str]) -> dict[str, Any]:
+        _http_json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/requested_reviewers", self._api_headers(),
+                   method="POST", payload={"reviewers": handles})
+        return {"forge": "forgejo", "via": "rest", "reviewers": handles}
 
     def close_issue(self, issue_id: str) -> dict[str, Any]:
         _http_json(self._issue_api(issue_id), self._api_headers(), method="PATCH", payload={"state": "closed"})

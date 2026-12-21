@@ -25,6 +25,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "min_severity": "info",  # findings below this severity are dropped
     "chunk_large_diffs": True,  # review diffs larger than one prompt file by file instead of truncating them
     "review_commands": True,  # a maintainer comment `/rrm review` on a PR queues a fresh review
+    "assign_reviewers": False,  # when a review is published, also request the suggested reviewers (needs suggest_reviewers)
     "cross_project_duplicates": [],  # slugs of other projects whose issues also count as duplicate candidates
     "suppress_after_dismissals": 0,  # 0 = off; a pattern admins dismissed in this many reviews is left out of new ones
     "check_linked_issues": False,  # flag linked issues that are already closed or look unrelated to the PR
@@ -65,7 +66,7 @@ DEFAULT_POLICY: dict[str, Any] = {
 }
 
 _BOOLS = ("review_prs", "review_on_update", "triage_issues", "skip_draft_prs", "triage_labels", "labels_from_history",
-          "comment_on_non_duplicates", "dry_run", "pr_memory", "check_linked_issues", "require_linked_issue", "ci_context", "patch_hygiene", "require_signoff", "incremental_review", "inline_comments", "chunk_large_diffs", "review_commands", "ask_missing_info")
+          "comment_on_non_duplicates", "dry_run", "pr_memory", "assign_reviewers", "check_linked_issues", "require_linked_issue", "ci_context", "patch_hygiene", "require_signoff", "incremental_review", "inline_comments", "chunk_large_diffs", "review_commands", "ask_missing_info")
 _ENUMS = {
     "review_mode": ("context", "tools", "hybrid"),
     "duplicate_action": ("comment", "comment_label", "comment_close"),

@@ -332,3 +332,7 @@ Policy `suppress_after_dismissals` (0 = off) learns from dismissed findings: onc
 ## Cross-project duplicates
 
 Policy `cross_project_duplicates` lists project slugs whose synced issues are also searched for duplicates of a new issue. Matches from another project are named `slug#N` (for example "duplicate of other#12") in the candidates, the comment and the queue item's `duplicate_of`; unknown slugs and the project itself are ignored, and an unreadable store is skipped with a warning. Any admin of a project can name any other project here, so it exposes titles of those issues in comments: list only projects that are public anyway. With `comment_close`, a cross-project duplicate closes the issue the same way a local one does.
+
+## Reviewer assignment
+
+With `suggest_reviewers` above 0 and `assign_reviewers` on, publishing a PR review also asks the suggested reviewers to review (GitHub and Forgejo `requested_reviewers`; GitLab after looking up user ids). It is one step of the publish, so a retry never asks twice. A refusal (not a collaborator, unknown user, Bitbucket) is recorded as `reviewers_error` on the queue item and does not fail the publish. Suggested handles come from contributor aliases, so they are forge logins only when the project's history recorded them.
