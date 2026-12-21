@@ -2609,3 +2609,41 @@ def test_gerrit_and_azure_webhooks_need_the_token_and_match_the_repository(web: 
     assert post(az, pr, {"Authorization": basic})[1]["status"] == "queued"
     done = {**pr, "id": "e2", "eventType": "git.pullrequest.updated", "resource": {**pr["resource"], "status": "completed"}}
     assert post(az, done, {"Authorization": basic})[1]["status"] == "ignored"
+
+
+def test_backups_are_verified_before_restore_and_copied_off_site(web: Harness, tmp_path_factory: pytest.TempPathFactory) -> None:
+    import sys
+    import tarfile
+
+    from rrm.web import backup
+
+    out = tmp_path_factory.mktemp("bk")
+    good = out / "good.tar.gz"
+    backup.backup(web.worker.root, good)
+    assert backup.verify(good) >= 1
+
+    bad = out / "bad.tar.gz"  # a web.db that is not a database
+    with tarfile.open(bad, "w:gz") as tar:
+        for name, data in (("web.db", b"not sqlite" * 50),):
+            f = out / name
+            f.write_bytes(data)
+            tar.add(f, arcname=name)
+    with pytest.raises(ValueError, match="web.db"):
+        backup.verify(bad)
+    target = out / "target"
+    with pytest.raises(ValueError):
+        backup.restore(bad, target)
+    assert not (target / "web.db").exists()  # nothing was written from the damaged archive
+
+    web.worker.backup_dir, web.worker.backup_hours = str(out / "sched"), 24
+    web.worker.backup_command = f"{sys.executable} -c \"import sys,shutil; shutil.copy(sys.argv[1], sys.argv[1] + '.copy')\" {{file}}"
+    web.worker.scheduled_backup()
+    made = next((out / "sched").glob("rrm-backup-*.tar.gz"))
+    assert made.with_name(made.name + ".copy").exists()
+    assert web.db.one("SELECT COUNT(*) n FROM audit WHERE action='backup_upload'")["n"] == 1
+
+    web.worker.backup_command = f"{sys.executable} -c \"raise SystemExit(3)\""
+    (out / "sched" / made.name).unlink()
+    web.worker.scheduled_backup()
+    row = web.db.one("SELECT detail FROM audit WHERE action='backup_upload_failed'")
+    assert row and "exited 3" in row["detail"]
