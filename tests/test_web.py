@@ -1400,3 +1400,18 @@ def test_unsupported_forge_feature_skips_the_job_without_retries(web: Harness) -
     web.drain()
     job = web.db.one("SELECT status, attempts, error FROM jobs WHERE id = ?", (jid,))
     assert (job["status"], job["attempts"]) == ("done", 1) and "retired" in job["error"]
+
+
+def test_auto_publish_rules_for_closing_and_large_reviews() -> None:
+    from rrm.web.policy import normalize_policy, should_auto_publish
+
+    pol = normalize_policy({"publish": {"issue_triage": "auto", "pr_review": "auto"}, "duplicate_action": "comment_close",
+                            "auto_publish_max_findings": 2})
+    assert not should_auto_publish(pol, "issue_triage", confidence=0.95, is_duplicate=True)  # 0.9 is enough to comment, not to close
+    assert should_auto_publish(pol, "issue_triage", confidence=0.98, is_duplicate=True)
+    pol["duplicate_action"] = "comment"
+    assert should_auto_publish(pol, "issue_triage", confidence=0.95, is_duplicate=True)
+    assert should_auto_publish(pol, "pr_review", verdict="comment", findings=2)
+    assert not should_auto_publish(pol, "pr_review", verdict="comment", findings=3)
+    with pytest.raises(ValueError, match="auto_publish_max_findings"):
+        normalize_policy({"auto_publish_max_findings": -1})
