@@ -22,6 +22,7 @@ class MockForge:
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
         self.responses: dict[tuple[str, str], Any] = {}
+        self.failures: list[tuple[int, dict[str, str]]] = []  # consumed first, one per request
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -33,6 +34,14 @@ class MockForge:
                 raw = self.rfile.read(n) if n else b""
                 outer.requests.append({"method": self.command, "path": self.path, "headers": dict(self.headers),
                                        "json": json.loads(raw) if raw else None})
+                if outer.failures:
+                    code, hdrs = outer.failures.pop(0)
+                    self.send_response(code)
+                    for k, v in hdrs.items():
+                        self.send_header(k, v)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 key = (self.command, self.path.split("?")[0])
                 if key not in outer.responses:
                     self.send_response(404)
@@ -189,3 +198,73 @@ def test_forgejo_issue_listing_paginates_with_server_page_cap(mock: MockForge) -
     got = adapter("forgejo", mock, "o/r").fetch_issues(TopicClassifier(), state="open", limit=500)
     assert len(got) == 120 and got[-1].external_id == "120"  # ends on the short third page
     assert len(mock.requests) == 3 and "limit=50&page=3" in mock.requests[-1]["path"]
+
+
+@pytest.fixture
+def sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    from rrm import forges
+
+    recorded: list[float] = []
+    monkeypatch.setattr(forges, "_sleep", recorded.append)
+    return recorded
+
+
+def test_rate_limited_get_honours_retry_after_then_succeeds(mock: MockForge, sleeps: list[float]) -> None:
+    mock.responses[("GET", "/api/v3/repos/o/r/issues")] = []
+    mock.failures = [(429, {"Retry-After": "7"}), (429, {})]
+    assert adapter("github", mock, "o/r").fetch_issues(TopicClassifier(), state="open", limit=5) == []
+    assert sleeps == [7.0, 2.0]  # Retry-After wins; without it, exponential backoff (2**attempt)
+    assert len(mock.requests) == 3
+
+
+def test_github_secondary_limit_403_waits_for_reset(mock: MockForge, sleeps: list[float]) -> None:
+    import time
+
+    mock.responses[("POST", "/api/v3/repos/o/r/issues/1/comments")] = {"id": 3}
+    mock.failures = [(403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(time.time()) + 20)})]
+    assert adapter("github", mock, "o/r").post_issue_comment("1", "x")["id"] == 3
+    assert 18 <= sleeps[0] <= 20
+    assert [r["method"] for r in mock.requests] == ["POST", "POST"]  # a rate-limited POST was not processed: safe to resend
+
+
+def test_plain_403_and_4xx_are_not_retried(mock: MockForge, sleeps: list[float]) -> None:
+    import urllib.error
+
+    for code in (403, 401, 404):
+        mock.requests.clear()
+        mock.failures = [(code, {})]
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            adapter("github", mock, "o/r").close_issue("1")
+        assert exc.value.code == code and len(mock.requests) == 1
+    assert sleeps == []
+
+
+def test_server_errors_retry_get_but_never_post(mock: MockForge, sleeps: list[float]) -> None:
+    import urllib.error
+
+    mock.responses[("GET", "/api/v4/projects/g%2Fp/issues")] = []
+    mock.failures = [(503, {})]
+    adapter("gitlab", mock, "g/p").fetch_issues(TopicClassifier(), limit=5)
+    assert sleeps == [1.0]
+
+    mock.requests.clear()
+    mock.failures = [(503, {})]
+    with pytest.raises(urllib.error.HTTPError):  # may have been processed; resending could double-post
+        adapter("gitlab", mock, "g/p").post_issue_comment("1", "x")
+    assert len(mock.requests) == 1
+
+
+def test_gives_up_after_max_attempts_and_on_long_waits(mock: MockForge, sleeps: list[float]) -> None:
+    import urllib.error
+
+    mock.failures = [(429, {})] * 10
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        adapter("forgejo", mock, "o/r").close_issue("1")
+    assert exc.value.code == 429 and len(mock.requests) == 4 and sleeps == [1.0, 2.0, 4.0]
+
+    mock.requests.clear()
+    sleeps.clear()
+    mock.failures = [(429, {"Retry-After": "3600"})]  # an hour: fail fast instead of parking the worker
+    with pytest.raises(urllib.error.HTTPError):
+        adapter("forgejo", mock, "o/r").close_issue("1")
+    assert len(mock.requests) == 1 and sleeps == []
