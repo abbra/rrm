@@ -1268,3 +1268,30 @@ def test_json_log_format_is_one_object_per_line() -> None:
     out = json.loads(line)
     assert (out["level"], out["logger"], out["msg"]) == ("ERROR", "rrm.web", "job 7 failed") and "ValueError" in out["exc"]
     assert out["ts"].endswith("+00:00")
+
+
+def test_job_detail_has_log_lines_and_failure_traceback(web: Harness) -> None:
+    p = make_project(web)
+    web.hook(p, "pull_request", pr_payload(), "d1")
+    web.drain()
+    jid = web.req("GET", "/api/jobs")[1]["items"][0]["id"]
+    s, j = web.req("GET", f"/api/jobs/{jid}")
+    assert s == 200 and j["project_slug"] == "demo" and [o["kind"] for o in j["outbox"]] == ["pr_review"]
+    msgs = [l["msg"] for l in j["logs"]]
+    assert msgs[0].startswith("started review_pr 7 (attempt 1)") and msgs[-1].startswith("finished: done")
+    assert any(m.startswith("fetched PR 7") for m in msgs)
+
+    def boom(*a: Any, **k: Any):
+        raise RuntimeError("forge down")
+
+    web.adapter.fetch_submission = boom  # type: ignore[attr-defined]
+    web.hook(p, "pull_request", pr_payload(8), "d2")
+    web.drain()
+    bad = web.db.one("SELECT id FROM jobs WHERE ref='8'")["id"]
+    logs = web.req("GET", f"/api/jobs/{bad}")[1]["logs"]
+    assert any("forge down" in l["msg"] and "Traceback" in l["msg"] and l["level"] == "WARNING" for l in logs)
+    assert web.req("GET", "/api/jobs/999999")[0] == 404
+    # logs go with their job when old jobs are purged
+    web.db.x("UPDATE jobs SET finished_at='2000-01-01T00:00:00+00:00' WHERE id=?", (jid,))
+    web.db.purge(30, 0)
+    assert web.db.job_logs(jid) == []
