@@ -123,7 +123,7 @@ class WebDB:
         fresh = not self.path.exists()
         self.instance = secrets.token_hex(6)
         self._lock = threading.RLock()
-        self._changed, self._version = threading.Condition(), 0
+        self._changed, self._version, self._data_version = threading.Condition(), 0, -1
         self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         if fresh:  # the file stores forge tokens and API keys in clear text
@@ -227,6 +227,11 @@ class WebDB:
         with self._changed:
             if self._version == seen:
                 self._changed.wait(timeout)
+        with self._lock:  # data_version moves only when *another* connection (instance) committed
+            dv = self.conn.execute("PRAGMA data_version").fetchone()[0]
+        with self._changed:
+            if dv != self._data_version:
+                self._data_version, self._version = dv, self._version + 1
             return self._version
 
     # ---- audit -------------------------------------------------------------------
