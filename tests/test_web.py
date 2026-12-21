@@ -2167,3 +2167,32 @@ def test_github_app_jwt_is_a_valid_rs256_token(tmp_path: Path) -> None:
     ok = subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(pub), "-signature", str(tmp_path / "sig")],
                         input=f"{head}.{body}".encode(), capture_output=True)
     assert ok.returncode == 0
+
+
+def test_compare_shows_new_resolved_and_persisting_findings_between_reviews(web: Harness) -> None:
+    p = make_project(web, comment_on_non_duplicates=True)
+    web.hook(p, "pull_request", pr_payload(7), "d1")
+    web.drain()
+    first = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]["id"]
+    assert web.req("GET", f"/api/outbox/{first}/compare")[1] == {"previous": None}
+    web.hook(p, "pull_request", pr_payload(7, "synchronize"), "d2")
+    web.drain()
+    second = max(i["id"] for i in web.req("GET", "/api/outbox")[1]["items"])
+    assert second != first
+    # pretend the earlier review had one finding that is gone now and lacked one that is new
+    old = web.db.get_outbox(first)["detail"]
+    kept = old["findings"][0]
+    old["findings"] = [kept, {**kept, "pattern_key": "gone-pattern", "file_path": "x.c"}]
+    web.db.x("UPDATE outbox SET detail_json=? WHERE id=?", (json.dumps(old), first))
+    now = web.db.get_outbox(second)["detail"]
+    now["findings"] = [kept, {**kept, "pattern_key": "fresh-pattern", "file_path": "y.c"}]
+    web.db.x("UPDATE outbox SET detail_json=? WHERE id=?", (json.dumps(now), second))
+    s, c = web.req("GET", f"/api/outbox/{second}/compare")
+    assert s == 200 and c["previous"]["id"] == first
+    assert [f["pattern_key"] for f in c["new"]] == ["fresh-pattern"]
+    assert [f["pattern_key"] for f in c["resolved"]] == ["gone-pattern"]
+    assert [f["pattern_key"] for f in c["persisting"]] == [kept["pattern_key"]]
+    web.hook(p, "issues", issue_payload(3, "Crash", "Steps", "2026-12-01T10:00:00+00:00"), "i1")
+    web.drain()
+    triage = [i for i in web.req("GET", "/api/outbox?status=pending")[1]["items"] if i["kind"] == "issue_triage"][0]
+    assert web.req("GET", f"/api/outbox/{triage['id']}/compare")[0] == 409

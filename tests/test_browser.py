@@ -129,7 +129,8 @@ def test_every_page_renders_without_script_errors(web: Harness, chrome: CDP) -> 
     assert chrome.eval("document.querySelector('article.card.focus') !== null")
     chrome.eval("document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter'}))")
     chrome.wait_for("document.querySelector('article.card details summary') !== null")
-    chrome.eval("document.querySelector('article.card details').open = true")
+    chrome.eval("[...document.querySelectorAll('article.card details')].forEach((d) => { d.open = true; })")
+    chrome.wait_for("document.body.textContent.includes('first review of this pull request')")
     chrome.wait_for("document.querySelector('pre.diff .add') !== null")
     assert BAD_DIFF.splitlines()[0][:10] in chrome.eval("document.querySelector('pre.diff').textContent")
     bad = [e for e in chrome.events if e.get("method") == "Runtime.exceptionThrown"
