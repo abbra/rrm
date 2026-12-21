@@ -333,7 +333,7 @@ def test_delivery_log_records_accepted_replayed_and_rejected(web: Harness) -> No
     assert web.req("GET", "/api/deliveries")[0] == 401
 
 
-def test_delivery_log_is_bounded_and_never_stores_payload(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_delivery_log_is_bounded_and_never_exposes_payload(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
     from rrm.web import db as dbmod
 
     monkeypatch.setattr(dbmod, "DELIVERY_KEEP", 3)
@@ -343,7 +343,7 @@ def test_delivery_log_is_bounded_and_never_stores_payload(web: Harness, monkeypa
     page = web.req("GET", "/api/deliveries")[1]
     assert [r["delivery_id"] for r in page["items"]] == ["d5", "d4", "d3"]
     assert set(page["items"][0]) == {"id", "project_id", "delivery_id", "event", "outcome", "http_status", "reason",
-                                     "ip", "size", "received_at", "project_slug"}
+                                     "ip", "size", "received_at", "project_slug", "has_payload"}
 
 
 def test_oversized_webhook_is_logged_as_rejected(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -538,3 +538,67 @@ def test_cleanup_now_endpoint(web: Harness) -> None:
     assert web.req("POST", "/api/maintenance/cleanup")[0] == 409
     web.cookie = ""
     assert web.req("POST", "/api/maintenance/cleanup")[0] == 401
+
+
+def test_redeliver_replays_stored_payload_under_current_policy(web: Harness) -> None:
+    p = make_project(web, review_prs=False)
+    assert web.hook(p, "pull_request", pr_payload(), "d1")[1]["status"] == "ignored"
+    row = web.req("GET", "/api/deliveries")[1]["items"][0]
+    assert row["has_payload"]
+    web.req("PUT", f"/api/projects/{p['id']}", {"policy": {"review_prs": True}})
+    status, out = web.req("POST", f"/api/deliveries/{row['id']}/redeliver")
+    assert status == 200 and out["status"] == "queued" and out["job_id"]
+    assert web.req("GET", "/api/jobs")[1]["total"] == 1
+    # logged as its own delivery, replayable again; the original is not touched
+    page = web.req("GET", "/api/deliveries")[1]
+    assert page["total"] == 2 and page["items"][0]["reason"] == f"redelivered #{row['id']}"
+    assert page["items"][0]["delivery_id"].startswith("d1~replay-")
+    assert web.req("POST", f"/api/deliveries/{page['items'][0]['id']}/redeliver")[1]["status"] == "queued"
+    actions = [a["action"] for a in web.req("GET", "/api/audit")[1]["items"]]
+    assert actions.count("webhook_redeliver") == 2
+
+
+def test_redeliver_refuses_unreplayable_deliveries(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm.web import server
+
+    p = make_project(web)
+    web.hook(p, "pull_request", pr_payload(), "ok")
+    web.hook(p, "pull_request", pr_payload(), "ok")  # duplicate
+    web.hook(p, "pull_request", pr_payload(), "bad", secret="wrong-secret-value")  # rejected: unauthenticated body
+    monkeypatch.setattr(server, "MAX_STORED_PAYLOAD", 5)
+    web.hook(p, "pull_request", pr_payload(), "big")
+    items = web.req("GET", "/api/deliveries")[1]["items"]
+    assert [(r["delivery_id"], r["outcome"], r["has_payload"]) for r in items] == [
+        ("big", "queued", False), ("bad", "rejected", False), ("ok", "duplicate", False), ("ok", "queued", True)]
+    for r in items[:3]:
+        assert web.req("POST", f"/api/deliveries/{r['id']}/redeliver")[0] == 409
+    assert web.req("POST", "/api/deliveries/9999/redeliver")[0] == 404
+    ok = items[3]["id"]
+    assert web.req("POST", f"/api/deliveries/{ok}/redeliver", csrf=False)[0] == 403
+    web.req("PUT", f"/api/projects/{p['id']}", {"enabled": False})
+    assert web.req("POST", f"/api/deliveries/{ok}/redeliver")[0] == 409
+    web.cookie = ""
+    assert web.req("POST", f"/api/deliveries/{ok}/redeliver")[0] == 401
+
+
+def test_stored_replay_headers_carry_no_credentials(web: Harness) -> None:
+    p = make_project(web)
+    web.hook(p, "pull_request", pr_payload(), "d1")
+    stored = web.db.get_delivery(web.req("GET", "/api/deliveries")[1]["items"][0]["id"])["headers"]
+    assert stored["x-github-event"] == "pull_request"
+    assert not any("signature" in k or "token" in k for k in stored)
+
+
+def test_deliveries_table_migrates_old_db(tmp_path: Path) -> None:
+    import sqlite3
+
+    path = tmp_path / "web.db"
+    conn = sqlite3.connect(path)
+    conn.executescript("CREATE TABLE deliveries (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, "
+                       "delivery_id TEXT, event TEXT, outcome TEXT, http_status INTEGER, reason TEXT, ip TEXT, "
+                       "size INTEGER, received_at TEXT NOT NULL);")
+    conn.commit()
+    conn.close()
+    db = WebDB(path)
+    assert {r["name"] for r in db.conn.execute("PRAGMA table_info(deliveries)")} >= {"headers_json", "payload"}
+    db.close()
