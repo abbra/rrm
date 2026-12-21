@@ -280,7 +280,8 @@ def test_team_and_project_edit_wizards(web: Harness, chrome: CDP) -> None:  # no
     assert after["name"] == "Renamed" and {**after, "name": ""} == {**before, "name": ""}
 
 
-def test_users_table_fits_a_phone(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_tables_fit_a_phone(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    make_project(web)
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
     name, value = web.cookie.split("=", 1)
@@ -292,3 +293,9 @@ def test_users_table_fits_a_phone(web: Harness, chrome: CDP) -> None:  # noqa: F
     # every Delete button lies inside the viewport, with no sideways scrolling of the table or the page
     assert chrome.eval("[...document.querySelectorAll('.stack button')].filter((b) => b.textContent === 'Delete').every((b) => b.getBoundingClientRect().right <= innerWidth)")
     assert chrome.eval("document.documentElement.scrollWidth <= innerWidth")
+    for route in ("projects", "audit", "channels", "dashboard"):  # tables of other pages stack as well and never widen the page
+        chrome.call("Page.navigate", url=f"{web.base}/#/{route}")
+        chrome.eval("location.reload()")
+        chrome.wait_for("document.querySelector('main h1') !== null && !document.querySelector('main').textContent.includes('Loading…')")
+        assert chrome.eval("document.documentElement.scrollWidth <= innerWidth"), route
+        assert chrome.eval("[...document.querySelectorAll('.table-wrap')].every((t) => t.classList.contains('stack'))"), route
