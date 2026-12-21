@@ -1073,3 +1073,19 @@ def test_maintainer_corrects_duplicate_decision(web: Harness) -> None:
     assert out["duplicate_of"] == "1" and out["close"] is True and out["labels"][0] == "duplicate" and "#1" in out["body"]
     web.req("POST", f"/api/outbox/{item['id']}/approve")
     assert web.req("POST", url, {"duplicate_of": ""})[0] == 409  # decided items are frozen
+
+
+def test_labels_from_author_history_only_when_issue_has_no_topic(web: Harness) -> None:
+    from rrm.storage.sync import StoreBundle
+    from rrm.web.worker import project_config
+
+    p = make_project(web, labels_from_history=True)
+    with StoreBundle(project_config(web.worker.root, web.db.get_project(p["id"]))) as b:
+        cid = b.contributors.ensure_contributor(name="reporter")
+        b.contributors.conn.execute("UPDATE contributors SET expertise_topics_json = ? WHERE contributor_id = ?",
+                                    ('["storage","network","ui"]', cid))
+        b.contributors.conn.commit()
+    web.hook(p, "issues", issue_payload(1, "Something odd happens", "No idea what.", "2026-12-01T10:00:00+00:00"), "i1")
+    web.drain()
+    item = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
+    assert item["labels"] == ["topic:storage", "topic:network"]  # top two, nothing else guessed
