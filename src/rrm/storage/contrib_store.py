@@ -208,6 +208,8 @@ class ContributorStore(SQLiteBaseStore):
         else:
             first = note.first_seen or now
             last = note.last_seen or now
+            # shortcut: evidence is capped at the 20 most recent entries per note;
+            # raise the cap if long-lived contributors accumulate more distinct findings.
             self.conn.execute(
                 """
                 INSERT INTO contributor_notes(
@@ -254,8 +256,10 @@ class ContributorStore(SQLiteBaseStore):
         ).fetchone()
         existing_topics = set(json.loads(row["expertise_topics_json"])) if row else set()
         merged_topics = sorted(existing_topics | set(topics))
-        total_sub = (int(row["total_submissions"]) if row else 0) + 1
-        total_find = (int(row["total_findings"]) if row else 0) + len(findings)
+        # A re-review of the same submission must not inflate per-contributor totals;
+        # notes below still merge so recurring patterns keep accumulating.
+        total_sub = (int(row["total_submissions"]) if row else 0) + (0 if already_reviewed else 1)
+        total_find = (int(row["total_findings"]) if row else 0) + (0 if already_reviewed else len(findings))
         self.conn.execute(
             """
             UPDATE contributors SET

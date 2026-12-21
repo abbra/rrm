@@ -96,10 +96,6 @@ class SQLiteBaseStore:
                 (utc_now_iso(),),
             )
 
-    def get_meta(self) -> dict[str, str]:
-        rows = self.conn.execute("SELECT key, value FROM meta").fetchall()
-        return {r["key"]: r["value"] for r in rows}
-
     def close(self) -> None:
         self.conn.close()
 
