@@ -216,6 +216,7 @@ class App:
         r("POST", "/api/outbox/bulk", self.outbox_bulk)
         r("GET", r"/api/outbox/(\d+)", lambda c, i: self._outbox_public(self._outbox(i), True))
         r("PUT", r"/api/outbox/(\d+)", self.outbox_edit)
+        r("GET", r"/api/outbox/(\d+)/diff", self.outbox_diff)
         r("POST", r"/api/outbox/(\d+)/(approve|drop|requeue)", self.outbox_decide)
         r("POST", r"/api/outbox/(\d+)/duplicate", self.outbox_duplicate)
         r("GET", "/api/jobs", self.jobs_list)
@@ -703,6 +704,23 @@ class App:
         page = self._page("outbox", where, params, c, "x.*", "x.id DESC")
         page["items"] = [self._outbox_public(self.db.outbox_row(r)) for r in page["items"]]
         return page
+
+    DIFF_MAX = 300_000  # characters sent to the browser
+
+    def outbox_diff(self, c: "Request", oid: str) -> dict[str, Any]:
+        """The PR diff a review was written against, from the project's review memory."""
+        item = self._outbox(oid)
+        review_id = (item.get("detail") or {}).get("review_id")
+        if item["kind"] != "pr_review" or not review_id:
+            raise ApiError(404, "this item has no stored diff")
+        with StoreBundle(project_config(self.root, self.db.get_project(item["project_id"]))) as bundle:  # type: ignore[arg-type]
+            row = bundle.reviews.conn.execute(
+                "SELECT s.diff_text FROM reviews r JOIN submissions s ON s.submission_id = r.submission_id WHERE r.review_id = ?",
+                (review_id,)).fetchone()
+        if not row:
+            raise ApiError(404, "the diff is no longer in the review memory")
+        diff = row["diff_text"]
+        return {"diff": diff[:self.DIFF_MAX], "truncated": len(diff) > self.DIFF_MAX}
 
     def outbox_edit(self, c: "Request", oid: str) -> dict[str, Any]:
         item, b = self._outbox(oid), c.json()

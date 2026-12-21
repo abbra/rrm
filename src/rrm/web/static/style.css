@@ -120,3 +120,9 @@ td.msg { overflow-wrap: anywhere; }
   .topbar { position: static; }
   main { padding: .8rem .6rem 3rem; }
 }
+
+pre.diff { overflow: auto; max-height: 28rem; font-size: .85rem; }
+pre.diff .add { color: var(--ok); background: var(--ok-bg); }
+pre.diff .del { color: var(--bad); background: var(--bad-bg); }
+pre.diff .hunk { color: var(--info); }
+pre.diff .meta { font-weight: 600; }

@@ -200,3 +200,7 @@ Settings → Security lists your signed-in sessions (start time, address, browse
 ### Recovery codes
 
 Enabling two-factor shows ten single-use recovery codes once (`xxxxxx-xxxxxx`). At login a recovery code goes in the same "code" field as an authenticator code and is consumed; failures count towards the same lockout. "New recovery codes" (password required) replaces the whole set; disabling two-factor deletes it. Only hashes are stored.
+
+### Diff in the queue
+
+A PR review item has a collapsible "Diff" section showing the diff the review was written against (from the project's review memory, first 300,000 characters), coloured by added/removed lines. It is loaded on demand from `GET /api/outbox/<id>/diff`.

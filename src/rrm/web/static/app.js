@@ -386,6 +386,24 @@ function outboxCard(item, reload) {
     body);
 }
 
+function diffView(id) {
+  const box = h('div');
+  const d = h('details', null, h('summary', null, 'Diff'), box);
+  d.addEventListener('toggle', async () => {
+    if (!d.open || box.childNodes.length) return;
+    try {
+      const r = await api('GET', `/api/outbox/${id}/diff`);
+      const cls = (l) => (l.startsWith('+++') || l.startsWith('---') || l.startsWith('diff ') ? 'meta' : l.startsWith('@@') ? 'hunk'
+        : l.startsWith('+') ? 'add' : l.startsWith('-') ? 'del' : '');
+      box.replaceChildren(h('pre', { class: 'diff' }, r.diff.split('\n').map((l) => h('span', { class: cls(l) }, `${l}\n`))),
+        r.truncated && h('p', { class: 'muted' }, 'Diff truncated.'));
+    } catch (e) {
+      box.replaceChildren(h('p', { class: 'muted' }, e.message));
+    }
+  });
+  return d;
+}
+
 function findingsTable(findings) {
   return table(['Severity', 'Pattern', 'Location', 'Message'], findings.map((f) => [
     badge(f.severity || '?', SEV_CLS[String(f.severity).toLowerCase()] || ''),
@@ -427,7 +445,7 @@ async function outboxDetail(id, reload) {
   };
 
   const detail = full.kind === 'pr_review'
-    ? [h('h3', null, 'Review'), d.summary && h('p', { class: 'summary' }, d.summary), findingsTable(d.findings || [])]
+    ? [h('h3', null, 'Review'), d.summary && h('p', { class: 'summary' }, d.summary), findingsTable(d.findings || []), diffView(id)]
     : [h('h3', null, 'Triage'),
       d.summary && h('p', { class: 'summary' }, d.summary),
       d.reasoning && h('details', null, h('summary', null, 'Reasoning'), h('p', { class: 'summary' }, d.reasoning)),
