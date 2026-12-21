@@ -277,3 +277,37 @@ def test_policy_validation_and_secret_masking(web: Harness) -> None:
     assert upd["has_token"] and upd["name"] == "Renamed"
     with pytest.raises(ValueError):
         normalize_policy({"nope": 1})
+
+
+def test_publish_through_real_github_adapter_against_mock_forge(tmp_path: Path) -> None:
+    """Approve a duplicate-triage item and check the actual REST calls the worker makes."""
+    from test_forges_rest import MockForge
+
+    mock = MockForge()
+    h = Harness(tmp_path)
+    try:
+        h.login()
+        for suffix in ("comments", "labels"):
+            mock.responses[("POST", f"/api/v3/repos/acme/demo/issues/2/{suffix}")] = {"id": 5}
+        mock.responses[("PATCH", "/api/v3/repos/acme/demo/issues/2")] = {}
+        _, p = h.req("POST", "/api/projects", {"slug": "demo", "forge": "github", "repo": "acme/demo", "host": mock.url,
+                                               "token": "tok-9", "policy": {"duplicate_action": "comment_close",
+                                                                           "duplicate_threshold": 0.5}})
+        for n, day in ((1, "01"), (2, "02")):
+            h.hook(p, "issues", issue_payload(n, "Crash parsing empty config", "KeyError when config.toml is empty",
+                                              f"2026-12-{day}T10:00:00+00:00"), f"i{n}")
+            h.drain()
+        item = h.req("GET", "/api/outbox?status=pending")[1]["items"][0]
+        h.req("POST", f"/api/outbox/{item['id']}/approve")
+        h.drain()
+        assert h.req("GET", f"/api/outbox/{item['id']}")[1]["status"] == "published"
+        assert [(r["method"], r["path"]) for r in mock.requests] == [
+            ("POST", "/api/v3/repos/acme/demo/issues/2/comments"),
+            ("POST", "/api/v3/repos/acme/demo/issues/2/labels"),
+            ("PATCH", "/api/v3/repos/acme/demo/issues/2"),
+        ]
+        assert "#1" in mock.requests[0]["json"]["body"] and mock.requests[1]["json"] == {"labels": ["duplicate"]}
+        assert mock.requests[0]["headers"]["Authorization"] == "Bearer tok-9"
+    finally:
+        h.close()
+        mock.srv.shutdown()
