@@ -9,11 +9,12 @@ services:
     image: rrm-web
     restart: unless-stopped
     ports: ["127.0.0.1:8080:8080"]
-    volumes: [rrmdata:/data]
+    volumes: [rrmdata:/data, rrmbackups:/backups]
     environment:
       RRM_ADMIN_PASSWORD: "${RRM_ADMIN_PASSWORD:?set the first admin's password}"
     command: >
       rrm --data-dir /data web serve --host 0.0.0.0 --port 8080 --admin-user admin
-      --backup-dir /data/backups --backup-hours 24 --backup-keep 7
+      --backup-dir /backups --backup-hours 24 --backup-keep 7
 volumes:
   rrmdata:
+  rrmbackups:  # outside /data: the server refuses a backup directory inside the data directory

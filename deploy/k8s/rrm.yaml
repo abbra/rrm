@@ -1,0 +1,138 @@
+# kubectl apply -f deploy/k8s/rrm.yaml
+# Edit first: the image, the host name (Ingress and --public-url), the storage class and the admin password Secret.
+# One replica on purpose: the databases are SQLite files, which need a local (block) volume, not NFS/RWX.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: rrm
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: rrm-secrets
+  namespace: rrm
+type: Opaque
+stringData:
+  RRM_ADMIN_PASSWORD: change-me-before-applying   # first admin only; ignored once a user exists
+  # RRM_SECRET_KEY: ""         # optional: keep the encryption key outside the volume (see docs/WEB.md)
+  # RRM_METRICS_TOKEN: ""      # optional: protects /metrics
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rrm-data
+  namespace: rrm
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rrm-backups
+  namespace: rrm
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rrm-web
+  namespace: rrm
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate          # never two pods on the same SQLite files during a rollout
+  selector:
+    matchLabels: {app: rrm-web}
+  template:
+    metadata:
+      labels: {app: rrm-web}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      terminationGracePeriodSeconds: 30   # SIGTERM drains the worker and releases claimed jobs
+      containers:
+        - name: rrm-web
+          image: rrm-web:latest             # build with deploy/Containerfile and push to your registry
+          args:
+            - rrm
+            - --data-dir=/data
+            - web
+            - serve
+            - --host=0.0.0.0
+            - --port=8080
+            - --admin-user=admin
+            - --public-url=https://rrm.example.org
+            - --secure-cookies
+            - --trusted-proxy=10.0.0.0/8      # the ingress controller's pod network
+            - --backup-dir=/backups
+            - --backup-hours=24
+            - --backup-keep=7
+          envFrom:
+            - secretRef: {name: rrm-secrets}
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 1Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: backups, mountPath: /backups}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: rrm-data}
+        - name: backups
+          persistentVolumeClaim: {claimName: rrm-backups}   # use a different disk than the data when you can
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rrm-web
+  namespace: rrm
+spec:
+  selector: {app: rrm-web}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: rrm-web
+  namespace: rrm
+spec:
+  # ingressClassName: nginx
+  tls:
+    - hosts: [rrm.example.org]
+      secretName: rrm-tls
+  rules:
+    - host: rrm.example.org
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: {name: rrm-web, port: {name: http}}

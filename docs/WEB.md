@@ -217,6 +217,8 @@ On the queue page: `j`/`k` move between items, `x` selects, `Enter` opens detail
 
 ### Compose and CI
 
+`deploy/k8s/rrm.yaml` is a Kubernetes starting point: namespace, Secret, two PVCs (data and backups), a single-replica Deployment (`Recreate`, non-root, read-only root filesystem, `/healthz` probes), Service and Ingress. Edit the image, host name, `--public-url`, `--trusted-proxy` and the Secret before applying. It stays at one replica because the databases are SQLite files that need a block volume; the manifest was validated as YAML and the container flags were exercised with podman (`--read-only`, all capabilities dropped), but it was not applied to a cluster. The backup directory must be a separate volume from `/data` (the server refuses one inside it).
+
 `deploy/compose.yaml` builds the image and runs it with a named volume, daily backups (7 kept) and the first admin taken from `$RRM_ADMIN_PASSWORD`: `RRM_ADMIN_PASSWORD=… docker compose -f deploy/compose.yaml up -d`. `.github/workflows/test.yml` runs the suite on Python 3.11–3.13 plus a syntax check of `app.js`.
 
 ## Inline review comments

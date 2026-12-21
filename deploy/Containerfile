@@ -3,7 +3,7 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src ./src
 RUN pip install --no-cache-dir .
-RUN useradd -r -u 10001 rrm && mkdir /data && chown rrm /data
+RUN useradd -r -u 10001 rrm && mkdir /data /backups && chown rrm /data /backups
 USER rrm
 VOLUME /data
 EXPOSE 8080
