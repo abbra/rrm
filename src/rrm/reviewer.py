@@ -144,6 +144,14 @@ class ReviewEngine:
             final_text = resp.content
             break
 
+        # If the model exhausted tool rounds without a final text response,
+        # fall back to the last assistant content so the review is not empty.
+        if not final_text.strip():
+            for msg in reversed(messages):
+                if msg.get("role") == "assistant" and str(msg.get("content", "")).strip():
+                    final_text = str(msg["content"])
+                    break
+
         parsed = extract_review_json(final_text)
         review_id = f"rev-{uuid.uuid4().hex[:12]}"
         now = utc_now_iso()
@@ -198,6 +206,7 @@ class ReviewEngine:
                 topics=submission.topics,
                 findings=findings,
                 observations=record.contributor_observations,
+                already_reviewed=already_reviewed,
             )
 
         return record
