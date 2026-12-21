@@ -70,9 +70,11 @@ function when(iso) {
   return h('time', { datetime: iso, title: iso }, a < 10 ? 'just now' : s < 0 ? `in ${n}${u}` : `${n}${u} ago`);
 }
 
-// stack: on narrow screens each row becomes a card with the column names as labels (CSS, .stack).
-function table(head, rows, empty = 'Nothing to show.', stack = false) {
+// On narrow screens each row becomes a card with the column names as labels (CSS, .stack); a header that is not
+// plain text (a select-all checkbox) keeps the table scrolling sideways instead, so that control stays reachable.
+function table(head, rows, empty = 'Nothing to show.') {
   if (!rows.length) return h('p', { class: 'muted' }, empty);
+  const stack = head.every((x) => typeof x === 'string');
   return h('div', { class: stack ? 'table-wrap stack' : 'table-wrap' }, h('table', null,
     h('thead', null, h('tr', null, head.map((x) => h('th', { scope: 'col' }, x)))),
     h('tbody', null, rows.map((r) => h('tr', null, r.map((c, i) => h('td', stack ? { 'data-label': head[i] } : null, c)))))));
@@ -1386,7 +1388,7 @@ async function teamsPanel() {
           if (!confirm(`Delete team "${t.name}"? Its projects stay, without a team.`)) return;
           await api('DELETE', `/api/teams/${t.id}`);
           await route();
-        }, 'danger small'))]), 'No teams.', true),
+        }, 'danger small'))]), 'No teams.'),
     editor,
     addPanel('Add team…', () => teamWizard(d.roles, users)));
 }
@@ -1675,7 +1677,7 @@ async function viewUsers() {
         toast('User deleted', 'ok');
         await route();
       }, 'small danger'),
-    ]), 'Nothing to show.', true),
+    ])),
     addPanel('Add user…', () => userWizard(d.roles, teams)),
     own);
 }

@@ -313,4 +313,7 @@ h3 { font-size: .95rem; font-weight: 650; margin: 1.25rem 0 .6rem; }
   .stack td { display: grid; grid-template-columns: 6.5rem 1fr; gap: .75rem; border: 0; padding: .4rem .9rem; overflow-wrap: anywhere; }
   .stack td::before { content: attr(data-label); font-size: .72rem; font-weight: 650; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); padding-top: .15rem; }
   .stack td:empty { display: none; }
+  .stack td[data-label=""] { grid-template-columns: 1fr; }
+  .stack td[data-label=""]::before { display: none; }
+  .table-wrap.inner.stack tr { background: var(--bg); }
 }
