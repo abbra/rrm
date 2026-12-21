@@ -213,6 +213,33 @@ function showAuth() {
   user.focus();
 }
 
+// Desktop notifications: only when the user turned them on, permission was granted and the tab is in the background.
+const notifyOn = () => localStorage.getItem('rrm-notify') === '1' && window.Notification && Notification.permission === 'granted';
+let lastPending = null;
+async function notifyPending() {
+  if (!notifyOn() || !document.hidden) return;
+  const n = (await api('GET', '/api/dashboard')).outbox_pending;
+  if (lastPending !== null && n > lastPending) {
+    const note = new Notification('rrm', { body: t(`${n - lastPending} new result(s) waiting for approval`), tag: 'rrm-pending' });
+    note.onclick = () => { window.focus(); location.hash = '#/queue?status=pending'; note.close(); };
+  }
+  lastPending = n;
+}
+function notifyToggle() {
+  if (!window.Notification) return h('p', { class: 'muted' }, 'This browser does not support desktop notifications.');
+  const box = cbox(notifyOn(), {
+    onchange: guard(async () => {
+      if (box.checked && Notification.permission !== 'granted' && (await Notification.requestPermission()) !== 'granted') {
+        box.checked = false;
+        throw new Error('Notifications are blocked for this site in the browser settings');
+      }
+      localStorage.setItem('rrm-notify', box.checked ? '1' : '0');
+      lastPending = box.checked ? (await api('GET', '/api/dashboard')).outbox_pending : null;
+    }),
+  });
+  return h('p', null, h('label', null, box, ' Desktop notification when new results wait for approval and this tab is in the background'));
+}
+
 let live = null;
 function startLive() {
   if (live || !window.EventSource) return;
@@ -223,7 +250,7 @@ function startLive() {
   const busy = () => main.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
   live.onmessage = () => {
     clearTimeout(timer);
-    timer = setTimeout(() => { if (!busy()) state.refresh?.().catch(() => {}); }, 500);
+    timer = setTimeout(() => { notifyPending().catch(() => {}); if (!busy()) state.refresh?.().catch(() => {}); }, 500);
   };
 }
 function stopLive() { live?.close(); live = null; }
@@ -1282,7 +1309,7 @@ async function passkeyAdd(name) {
 
 async function securityPanel() {
   const [tf, tk, ss] = await Promise.all([api('GET', '/api/me/totp'), api('GET', '/api/me/tokens'), api('GET', '/api/me/sessions')]);
-  const parts = [h('h2', null, 'Security')];
+  const parts = [h('h2', null, 'Security'), notifyToggle()];
   if (tf.enabled) {
     const pw = inp('password', '', { autocomplete: 'current-password' });
     parts.push(h('p', null, 'Two-factor authentication is ', badge('on', 'ok'), ` · ${tf.recovery_left} recovery codes left`), field('Password', pw),

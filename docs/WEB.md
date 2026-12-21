@@ -390,3 +390,7 @@ The dashboard's "Review process" table shows, per project over 30 days, the medi
 ## Saved queue filters
 
 On the review queue, "Save this filter" stores the current status, project and search under a name; the "Saved filters" menu applies one and the second menu deletes one. Filters are private to the signed-in user (`GET/POST /api/me/filters`, `DELETE /api/me/filters/<id>`; saving a name again replaces it; 50 per user).
+
+## Browser notifications
+
+Under Security, "Desktop notification…" asks the browser for permission and, once granted, shows a notification when the pending count rises while the tab is in the background (clicking it opens the queue). It rides on the live update stream, so it works only while the page is open in some tab; there is no push service. The setting is stored per browser (localStorage). Not covered by automated tests (browsers refuse the permission prompt in headless mode); `app.js` loads and renders in the existing browser test.
