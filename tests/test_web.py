@@ -1490,3 +1490,19 @@ def test_pr_memory_links_issues_and_finds_similar_prs() -> None:
     assert [p["id"] for p in prs] == ["1"]  # itself (same id) and the unrelated PR are excluded
     note = memory_note(["12"], prs)
     assert "#12" in note and "http://x/1" in note and memory_note([], []) == ""
+
+
+def test_jobs_can_be_prioritised_cancelled_and_retried(web: Harness) -> None:
+    p = make_project(web)
+    first = web.db.enqueue_job(p["id"], "review_pr", "1")
+    second = web.db.enqueue_job(p["id"], "review_pr", "2")
+    assert web.req("POST", f"/api/jobs/{second}/priority", {"priority": 5})[0] == 200
+    assert web.req("POST", f"/api/jobs/{second}/priority", {"priority": 500})[0] == 400
+    assert web.db.claim_job()["id"] == second  # jumps the queue
+    assert web.req("POST", f"/api/jobs/{second}/cancel")[0] == 409  # already running
+    assert web.req("POST", f"/api/jobs/{first}/cancel")[0] == 200
+    assert web.db.claim_job() is None
+    assert web.req("GET", f"/api/jobs?status=cancelled")[1]["total"] == 1
+    assert web.req("POST", f"/api/jobs/{first}/priority", {"priority": 1})[0] == 409
+    assert web.req("POST", f"/api/jobs/{first}/retry")[0] == 200
+    assert web.db.claim_job()["id"] == first
