@@ -28,6 +28,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "triage_labels": False,
     "comment_on_non_duplicates": False,
     "dry_run": False,
+    "retention_days": None,  # None: server default (--retention-days); 0: keep forever
 }
 
 _BOOLS = ("review_prs", "review_on_update", "triage_issues", "skip_draft_prs", "triage_labels",
@@ -65,6 +66,9 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     for key, lo, hi in (("window_days", 1, 3650), ("max_diff_bytes", 1_000, 10_000_000)):
         if isinstance(out[key], bool) or not isinstance(out[key], int) or not lo <= out[key] <= hi:
             raise ValueError(f"policy.{key} must be an integer between {lo} and {hi}")
+    rd = out["retention_days"]
+    if rd is not None and (isinstance(rd, bool) or not isinstance(rd, int) or not 0 <= rd <= 36500):
+        raise ValueError("policy.retention_days must be null or an integer between 0 and 36500")
     for key in ("duplicate_threshold", "auto_publish_min_confidence"):
         v = out[key]
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:

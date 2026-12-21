@@ -34,6 +34,8 @@ Then add a webhook on the forge pointing to `<public-url>/hooks/<slug>` with the
 
 An hourly cleanup in the worker deletes finished data older than `--retention-days` (default 90): finished and failed jobs, published and dropped outbox items, events and webhook deliveries. Audit entries go after `--audit-retention-days` (default 365). `0` keeps that class forever. Pending, approved and failed outbox items and queued or running jobs are never deleted, and expired sessions are removed on each run. Deleting an old event means a redelivery of that very old webhook would be processed again. A cleanup that removed rows leaves a `retention_cleanup` audit entry. Per-project memory under `projects/<slug>/` is not affected.
 
+A project can override the age for its own events, deliveries, jobs and queue items with `policy.retention_days` (blank = server default, `0` = keep forever); audit retention stays global. *Audit log → Run cleanup now* applies the current settings immediately.
+
 ## Flow
 
 ```
@@ -58,6 +60,7 @@ webhook -> verify -> policy filter -> job queue -> worker (review / triage)
 | `duplicate_threshold`, `duplicate_action`, `duplicate_label` | duplicate handling (`comment`, `comment_label`, `comment_close`) |
 | `triage_labels`, `comment_on_non_duplicates` | extra triage output |
 | `dry_run` | do everything except write to the forge |
+| `retention_days` | per-project cleanup age (null = server default, 0 = keep) |
 
 ## Security notes
 

@@ -286,22 +286,28 @@ class WebDB:
     def purge(self, retention_days: int, audit_retention_days: int) -> dict[str, int]:
         """Delete finished data older than the given ages (0 keeps that class forever); returns row counts.
 
+        `retention_days` is the server default; a project's policy.retention_days overrides it (0 = keep).
         Only terminal rows go: finished jobs, published/dropped outbox items, events, deliveries, and
         expired sessions. Pending/approved/failed outbox items and queued/running jobs are never touched.
+        The audit log is global, so only the server-level audit age applies to it.
         """
         def cutoff(days: int) -> str:
             return (datetime.now(timezone.utc) - timedelta(days=days)).replace(microsecond=0).isoformat()
 
-        n: dict[str, int] = {}
-        if retention_days > 0:
-            c = cutoff(retention_days)
-            n["events"] = self.x("DELETE FROM events WHERE received_at < ?", (c,)).rowcount
-            n["deliveries"] = self.x("DELETE FROM deliveries WHERE received_at < ?", (c,)).rowcount
-            n["jobs"] = self.x("DELETE FROM jobs WHERE status IN ('done','failed') AND finished_at != '' AND finished_at < ?",
-                               (c,)).rowcount
-            n["outbox"] = self.x(
-                "DELETE FROM outbox WHERE (status='published' AND published_at < ?) OR (status='dropped' AND decided_at < ?)",
-                (c, c)).rowcount
+        n = {"events": 0, "deliveries": 0, "jobs": 0, "outbox": 0}
+        for p in self.list_projects():
+            days = p["policy"]["retention_days"]
+            days = retention_days if days is None else days
+            if days <= 0:
+                continue
+            c, pid = cutoff(days), p["id"]
+            n["events"] += self.x("DELETE FROM events WHERE project_id=? AND received_at < ?", (pid, c)).rowcount
+            n["deliveries"] += self.x("DELETE FROM deliveries WHERE project_id=? AND received_at < ?", (pid, c)).rowcount
+            n["jobs"] += self.x("DELETE FROM jobs WHERE project_id=? AND status IN ('done','failed') "
+                                "AND finished_at != '' AND finished_at < ?", (pid, c)).rowcount
+            n["outbox"] += self.x(
+                "DELETE FROM outbox WHERE project_id=? AND ((status='published' AND published_at < ?) "
+                "OR (status='dropped' AND decided_at < ?))", (pid, c, c)).rowcount
         if audit_retention_days > 0:
             n["audit"] = self.x("DELETE FROM audit WHERE at < ?", (cutoff(audit_retention_days),)).rowcount
         n["sessions"] = self.x("DELETE FROM sessions WHERE expires_at < ?", (now_iso(),)).rowcount

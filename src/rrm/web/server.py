@@ -145,6 +145,7 @@ class App:
         r("DELETE", r"/api/users/(\d+)", self.user_delete)
         r("POST", "/api/password", self.password)
         r("GET", "/api/audit", self.audit_list)
+        r("POST", "/api/maintenance/cleanup", self.cleanup_now)
         r("POST", r"/hooks/([a-z0-9-]+)", self.webhook, auth=False)
 
     def metrics(self, c: "Request") -> Text:
@@ -287,6 +288,13 @@ class App:
 
     def audit_list(self, c: "Request") -> dict[str, Any]:
         return self._page("audit", [], [], c, "x.*", "x.id DESC")
+
+    def cleanup_now(self, c: "Request") -> dict[str, Any]:
+        if not self.worker:
+            raise ApiError(409, "background worker is not running")
+        counts = self.worker.cleanup()
+        self.db.audit(c.user["username"], "cleanup_now", ", ".join(f"{k}={v}" for k, v in sorted(counts.items()) if v))
+        return {"removed": counts}
 
     # ---- projects ---------------------------------------------------------------------
     def _write_project(self, c: "Request", pid: int | None) -> dict[str, Any]:

@@ -435,6 +435,7 @@ const DEFAULT_POLICY = {
   duplicate_threshold: 0.85, auto_publish_min_confidence: 0.8,
   duplicate_action: 'comment', duplicate_label: 'duplicate',
   triage_labels: true, comment_on_non_duplicates: false, dry_run: false,
+  retention_days: null,
 };
 // [path, type, label, help]; type: bool | int | float | list | text | verdicts | enum:a,b,c
 const POLICY_SECTIONS = [
@@ -465,6 +466,9 @@ const POLICY_SECTIONS = [
     ['duplicate_label', 'text', 'Duplicate label', 'Label added when the action includes labelling.'],
     ['triage_labels', 'bool', 'Apply suggested labels', 'Apply topic labels suggested by triage.'],
     ['comment_on_non_duplicates', 'bool', 'Comment on non-duplicates', 'Also post a triage comment when no duplicate was found.'],
+  ]],
+  ['Retention', [
+    ['retention_days', 'optint', 'Keep finished data (days)', 'Finished jobs, published/dropped queue items, events and deliveries older than this are deleted. Blank: server default; 0: keep forever.'],
   ]],
 ];
 const getp = (o, path) => path.split('.').reduce((x, k) => x?.[k], o);
@@ -502,6 +506,9 @@ function policyEditor(policy) {
       const int = type === 'int';
       c = inp('number', v, int ? { min: 0, step: 1 } : { min: 0, max: 1, step: 0.01 });
       readers.push([path, () => num(c, label, int)]);
+    } else if (type === 'optint') {
+      c = inp('number', v ?? '', { min: 0, step: 1, placeholder: 'server default' });
+      readers.push([path, () => (c.value.trim() === '' ? null : num(c, label, true))]);
     } else if (type === 'list') {
       c = inp('text', (v || []).join(', '));
       readers.push([path, () => parseList(c.value)]);
@@ -762,7 +769,14 @@ async function viewAudit(q) {
   const offset = +q.get('offset') || 0;
   const d = await api('GET', `/api/audit${qs({ limit: LIMIT, offset })}`);
   const text = (x) => (typeof x === 'string' ? x : JSON.stringify(x));
-  return h('div', null, h('h1', null, 'Audit log'),
+  const cleanup = btn('Run cleanup now', async () => {
+    if (!confirm('Delete finished data older than the retention settings now? This cannot be undone.')) return;
+    const { removed } = await api('POST', '/api/maintenance/cleanup');
+    const parts = Object.entries(removed).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`);
+    toast(parts.length ? `Removed ${parts.join(', ')}` : 'Nothing to remove', 'ok');
+    await route();
+  });
+  return h('div', null, h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Audit log'), cleanup),
     table(['When', 'Actor', 'Action', 'Detail'], d.items.map((a) => [when(a.at), a.actor, a.action, h('span', { class: 'msg' }, text(a.detail ?? ''))]), 'No audit entries.'),
     pager(d.total, offset, (o) => go('audit', { offset: o })));
 }
