@@ -2939,3 +2939,13 @@ def test_saved_queue_filters_are_private_validated_and_upserted(web: Harness) ->
     assert web.req("DELETE", f"/api/me/filters/{fid}")[0] == 404
     web.cookie = admin
     assert web.req("DELETE", f"/api/me/filters/{fid}")[1]["items"] == []
+
+
+def test_projects_saved_before_a_policy_key_existed_get_its_default(web: Harness) -> None:
+    p = make_project(web)
+    old = json.loads(web.db.one("SELECT policy_json FROM projects WHERE id = ?", (p["id"],))["policy_json"])
+    del old["poll_minutes"], old["sla_hours"]
+    web.db.x("UPDATE projects SET policy_json = ? WHERE id = ?", (json.dumps(old), p["id"]))
+    loaded = web.db.get_project(p["id"])["policy"]
+    assert loaded["poll_minutes"] == 0 and loaded["sla_hours"] == 0
+    assert web.worker.poll_due() == 0 and web.worker.check_sla() == 0
