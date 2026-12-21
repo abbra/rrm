@@ -1865,3 +1865,9 @@ def test_label_vocabulary_restricts_model_suggestions() -> None:
     assert res.suggested_labels == ["bug", "docs"] and "bug, docs" in stub.system
     free = triage_issue(Bundle(), stub, item("2", "crash on start"), threshold=0.9, use_topic_labels=False)  # type: ignore[arg-type]
     assert free.suggested_labels == ["Bug", "wontfix", "docs"]
+
+
+def test_threshold_endpoint_reports_samples_for_the_project(web: Harness) -> None:
+    p = make_project(web)
+    s, out = web.req("GET", f"/api/projects/{p['id']}/threshold")
+    assert s == 200 and out["samples"] == 0 and out["suggested"] is None and out["current"] == p["policy"]["duplicate_threshold"]
