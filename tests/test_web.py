@@ -8,6 +8,7 @@ import http.server
 import json
 import threading
 import time
+import logging
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -2647,3 +2648,33 @@ def test_backups_are_verified_before_restore_and_copied_off_site(web: Harness, t
     web.worker.scheduled_backup()
     row = web.db.one("SELECT detail FROM audit WHERE action='backup_upload_failed'")
     assert row and "exited 3" in row["detail"]
+
+
+def test_request_id_is_echoed_and_follows_a_webhook_into_its_job(web: Harness) -> None:
+    from rrm.web import trace
+
+    def hit(rid: str | None) -> str:
+        h = {"X-Request-Id": rid} if rid else {}
+        return urllib.request.urlopen(urllib.request.Request(web.base + "/healthz", headers=h)).headers["X-Request-Id"]
+
+    assert hit("req-abc.1") == "req-abc.1"
+    assert hit("bad id\twith junk") not in ("bad id\twith junk", "") and hit(None) != hit(None)
+
+    p = make_project(web)
+    body = json.dumps(pr_payload()).encode()
+    sig = hmac.new(p["webhook_secret"].encode(), body, hashlib.sha256).hexdigest()
+    web.req("POST", f"/hooks/{p['slug']}", raw=body, csrf=False, headers={
+        "X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "t1", "X-Hub-Signature-256": f"sha256={sig}", "X-Request-Id": "trace-42"})
+    assert web.db.one("SELECT payload_json FROM jobs")["payload_json"].count("trace-42") == 1
+    root = logging.getLogger()
+    flt = trace.Filter()
+    seen: list[str] = []
+    h = logging.Handler()
+    h.addFilter(flt)
+    h.emit = lambda rec: seen.append(f"{rec.trace_id} {rec.getMessage()}")  # type: ignore[method-assign]
+    root.addHandler(h)
+    try:
+        web.drain()
+    finally:
+        root.removeHandler(h)
+    assert any(s.startswith("trace-42 started review_pr") for s in seen)
