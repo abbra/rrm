@@ -27,7 +27,11 @@ ROLES = ('viewer', 'approver', 'admin')  # ascending privilege
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, pw_hash TEXT NOT NULL, created_at TEXT NOT NULL,
-    role TEXT NOT NULL DEFAULT 'admin');
+    role TEXT NOT NULL DEFAULT 'admin', totp_secret TEXT NOT NULL DEFAULT '', totp_pending TEXT NOT NULL DEFAULT '',
+    totp_last INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS api_tokens (
+    id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, last_used_at TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     created_at TEXT NOT NULL, expires_at TEXT NOT NULL);
@@ -111,6 +115,10 @@ class WebDB:
         self.conn.executescript(SCHEMA)
         if "role" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(users)")}:  # pre-roles DBs: everyone was admin
             self.conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'")
+        if "totp_secret" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(users)")}:
+            for col, typ in (("totp_secret", "TEXT NOT NULL DEFAULT ''"), ("totp_pending", "TEXT NOT NULL DEFAULT ''"),
+                             ("totp_last", "INTEGER NOT NULL DEFAULT 0")):
+                self.conn.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
         if "job_id" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(events)")}:  # pre-redeliver-failed DBs
             self.conn.execute("ALTER TABLE events ADD COLUMN job_id INTEGER")
         if "payload" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(deliveries)")}:  # pre-redeliver DBs
@@ -220,6 +228,63 @@ class WebDB:
             "SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?",
             (_token_hash(token), datetime.now(timezone.utc).isoformat()),
         )
+
+    # ---- two-factor ----------------------------------------------------------------
+    def totp_secret(self, user: dict[str, Any]) -> str:
+        return self._open(user["totp_secret"])
+
+    def totp_begin(self, user_id: int, secret: str) -> None:
+        self.x("UPDATE users SET totp_pending = ? WHERE id = ?", (self._seal(secret), user_id))
+
+    def totp_finish(self, user_id: int, code: str) -> bool:
+        """Activate the pending secret if `code` proves the authenticator has it."""
+        from . import totp  # noqa: PLC0415
+
+        u = self.one("SELECT totp_pending FROM users WHERE id = ?", (user_id,))
+        if not u or not u["totp_pending"]:
+            return False
+        secret = self._open(u["totp_pending"])
+        step = totp.verify(secret, code)
+        if step is None:
+            return False
+        self.x("UPDATE users SET totp_secret = ?, totp_pending = '', totp_last = ? WHERE id = ?",
+               (self._seal(secret), step, user_id))
+        return True
+
+    def totp_check(self, user: dict[str, Any], code: str) -> bool:
+        """Verify a login code and burn its time step so it cannot be replayed."""
+        from . import totp  # noqa: PLC0415
+
+        with self._lock:
+            last = self.one("SELECT totp_last FROM users WHERE id = ?", (user["id"],))["totp_last"]
+            step = totp.verify(self.totp_secret(user), code, last)
+            if step is None:
+                return False
+            self.x("UPDATE users SET totp_last = ? WHERE id = ?", (step, user["id"]))
+            return True
+
+    def totp_disable(self, user_id: int) -> None:
+        self.x("UPDATE users SET totp_secret = '', totp_pending = '', totp_last = 0 WHERE id = ?", (user_id,))
+
+    # ---- API tokens ----------------------------------------------------------------
+    def create_api_token(self, user_id: int, name: str) -> tuple[int, str]:
+        token = "rrm_" + secrets.token_urlsafe(32)
+        tid = self.x("INSERT INTO api_tokens(user_id, name, token_hash, created_at) VALUES (?,?,?,?)",
+                     (user_id, name[:64], _token_hash(token), now_iso())).lastrowid
+        return tid, token  # type: ignore[return-value]
+
+    def list_api_tokens(self, user_id: int) -> list[dict[str, Any]]:
+        return self.q("SELECT id, name, created_at, last_used_at FROM api_tokens WHERE user_id = ? ORDER BY id", (user_id,))
+
+    def delete_api_token(self, user_id: int, token_id: int) -> bool:
+        return self.x("DELETE FROM api_tokens WHERE id = ? AND user_id = ?", (token_id, user_id)).rowcount > 0
+
+    def token_user(self, token: str) -> dict[str, Any] | None:
+        row = self.one("SELECT u.*, t.id AS token_id FROM api_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?",
+                       (_token_hash(token),))
+        if row:
+            self.x("UPDATE api_tokens SET last_used_at = ? WHERE id = ?", (now_iso(), row["token_id"]))
+        return row
 
     def end_session(self, token: str) -> None:
         self.x("DELETE FROM sessions WHERE token_hash = ?", (_token_hash(token),))

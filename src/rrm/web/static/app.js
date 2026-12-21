@@ -174,11 +174,21 @@ function showAuth() {
   const user = inp('text', '', { required: true, autocomplete: 'username' });
   const pass = inp('password', '', { required: true, autocomplete: setup ? 'new-password' : 'current-password' });
   const token = inp('text', '', { required: true, autocomplete: 'off', spellcheck: 'false' });
+  const code = inp('text', '', { autocomplete: 'one-time-code', inputmode: 'numeric', 'aria-label': 'Authentication code' });
+  const codeField = field('Authentication code', code);
+  codeField.hidden = true;
   const form = h('form', {
     class: 'panel login',
     onsubmit: guard(async () => {
       if (setup) await api('POST', '/api/setup', { token: token.value.trim(), username: user.value.trim(), password: pass.value });
-      else await api('POST', '/api/login', { username: user.value.trim(), password: pass.value });
+      else {
+        const r = await api('POST', '/api/login', { username: user.value.trim(), password: pass.value, code: code.value });
+        if (r.totp_required) {
+          codeField.hidden = false;
+          code.focus();
+          return;
+        }
+      }
       state.session = await api('GET', '/api/session');
       showApp();
     }),
@@ -188,6 +198,7 @@ function showAuth() {
   setup && field('Setup token', token),
   field('Username', user),
   field('Password', pass),
+  codeField,
   h('button', { type: 'submit', class: 'btn primary' }, setup ? 'Create administrator' : 'Sign in'));
   main.replaceChildren(form);
   user.focus();
@@ -810,7 +821,8 @@ async function viewUsers() {
   const next = inp('password', '', { required: true, autocomplete: 'new-password' });
   const role = sel(d.roles, 'viewer', { 'aria-label': 'Role' });
   const admin = d.role === 'admin';
-  const own = [
+  const sec = await securityPanel();
+  const own = [sec,
     h('form', {
       class: 'panel',
       onsubmit: guard(async (e) => {
@@ -847,6 +859,47 @@ async function viewUsers() {
     }, h('h2', null, 'Add user'), h('div', { class: 'fields' }, field('Username', user), field('Password', pass), field('Role', role)),
     h('button', { type: 'submit', class: 'btn primary' }, 'Add user')),
     own);
+}
+
+async function securityPanel() {
+  const [tf, tk] = await Promise.all([api('GET', '/api/me/totp'), api('GET', '/api/me/tokens')]);
+  const parts = [h('h2', null, 'Security')];
+  if (tf.enabled) {
+    const pw = inp('password', '', { autocomplete: 'current-password' });
+    parts.push(h('p', null, 'Two-factor authentication is ', badge('on', 'ok')), field('Password', pw),
+      btn('Disable two-factor', async () => {
+        await api('POST', '/api/me/totp/disable', { password: pw.value });
+        toast('Two-factor disabled', 'ok');
+        await route();
+      }, 'danger'));
+  } else {
+    parts.push(btn('Set up two-factor', async () => {
+      const t = await api('POST', '/api/me/totp/setup');
+      const code = inp('text', '', { inputmode: 'numeric', autocomplete: 'one-time-code' });
+      holder.replaceChildren(h('p', null, 'Add this key to your authenticator app, then enter the code it shows:'),
+        h('code', null, t.secret), h('p', { class: 'muted' }, t.uri), field('Code', code),
+        btn('Enable', async () => {
+          await api('POST', '/api/me/totp/enable', { code: code.value });
+          toast('Two-factor enabled', 'ok');
+          await route();
+        }, 'primary'));
+    }));
+  }
+  const holder = h('div');
+  parts.push(holder, h('h3', null, 'API tokens'),
+    h('p', { class: 'muted' }, 'Send as "Authorization: Bearer <token>". A token has your role.'),
+    table(['Name', 'Created', 'Last used', ''], tk.items.map((t) => [t.name, when(t.created_at), t.last_used_at ? when(t.last_used_at) : 'never',
+      btn('Revoke', async () => {
+        await api('DELETE', `/api/me/tokens/${t.id}`);
+        await route();
+      }, 'danger')])));
+  const name = inp('text', '', { placeholder: 'token name' });
+  parts.push(h('div', { class: 'fields' }, field('New token', name)), btn('Create token', async () => {
+    const r = await api('POST', '/api/me/tokens', { name: name.value });
+    holder.replaceChildren(h('p', null, 'Copy this token now; it is not shown again:'), h('code', null, r.token));
+    toast('Token created', 'ok');
+  }, 'primary'));
+  return h('div', { class: 'panel' }, parts);
 }
 
 // ---------------------------------------------------------------- audit

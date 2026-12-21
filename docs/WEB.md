@@ -80,3 +80,10 @@ webhook -> verify -> policy filter -> job queue -> worker (review / triage)
 * CSP `default-src 'self'`; the UI never renders data as HTML.
 * Forge tokens and LLM keys never leave the server (API returns only `has_token` / `has_api_key`). They are stored unencrypted in `web.db`; protect the data directory.
 * All admin actions are written to the audit log.
+
+## Roles, two-factor and API tokens
+
+- **Roles**: `viewer` (read-only; webhook secrets hidden), `approver` (also approve/drop/edit outbox items), `admin` (everything, incl. users, projects, audit log). Pre-existing users become admins. The last admin cannot be demoted or deleted.
+- **Login lockout**: 10 failures in 5 minutes lock the client address *and* the account name (HTTP 429).
+- **TOTP**: enable under Users/Account → Security (RFC 6238, any authenticator app). Secrets are sealed like other secrets; each code works once.
+- **API tokens**: create under Security, send `Authorization: Bearer rrm_…`. Tokens carry the owner's role, skip the CSRF header, and cannot manage 2FA or tokens. Only a hash is stored.

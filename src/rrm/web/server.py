@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlparse
 
 from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
+from . import totp
 from .db import OUTBOX_STATUSES, ROLES, WebDB, now_iso
 from .intake import handle_webhook, replay_webhook
 from .metrics import CONTENT_TYPE, WebhookCounters, render as render_metrics
@@ -173,6 +174,13 @@ class App:
             "items": self.db.q("SELECT id, username, role, created_at FROM users ORDER BY id") if _is_admin(c) else [],
             "me": c.user["username"], "role": c.user["role"], "roles": list(ROLES)})
         r("PUT", r"/api/users/(\d+)", self.user_update)
+        r("GET", "/api/me/totp", self.totp_status)
+        r("POST", "/api/me/totp/setup", self.totp_setup)
+        r("POST", "/api/me/totp/enable", self.totp_enable)
+        r("POST", "/api/me/totp/disable", self.totp_disable)
+        r("GET", "/api/me/tokens", self.tokens_list)
+        r("POST", "/api/me/tokens", self.token_create)
+        r("DELETE", r"/api/me/tokens/(\d+)", self.token_delete)
         r("POST", "/api/users", self.user_create)
         r("DELETE", r"/api/users/(\d+)", self.user_delete)
         r("POST", "/api/password", self.password)
@@ -214,16 +222,80 @@ class App:
         return self._login_response(c, {"id": uid, "username": b["username"].strip()})
 
     def login(self, c: "Request") -> dict[str, Any]:
-        if self._throttled(c.ip):
-            raise ApiError(429, "too many failed logins; try again later")
         b = c.json()
+        name = str(b.get("username", "")).strip().lower()[:64]
+        keys = (c.ip, f"user:{name}")  # per address and per account, so spreading guesses over many IPs does not help
+        if any(self._throttled(k) for k in keys):
+            raise ApiError(429, "too many failed logins; try again later")
         user = self.db.check_login(str(b.get("username", "")), str(b.get("password", "")))
         if not user:
-            self._fail(c.ip)
+            for k in keys:
+                self._fail(k)
             self.db.audit(str(b.get("username", ""))[:64], "login_failed", c.ip)
             raise ApiError(401, "invalid username or password")
+        if user["totp_secret"]:
+            code = str(b.get("code", ""))
+            if not code:
+                return {"totp_required": True}  # password was right; ask for the second factor
+            if not self.db.totp_check(user, code):
+                for k in keys:
+                    self._fail(k)
+                self.db.audit(user["username"], "login_failed", f"{c.ip} (bad 2FA code)")
+                raise ApiError(401, "invalid authentication code")
         self.db.audit(user["username"], "login", c.ip)
         return self._login_response(c, user)
+
+    # ---- own account: two-factor and API tokens (session only, never via a bearer token) ----
+    def _session_only(self, c: "Request") -> None:
+        if c.via_token:
+            raise ApiError(403, "manage your account in the web UI, not with an API token")
+
+    def totp_status(self, c: "Request") -> dict[str, Any]:
+        self._session_only(c)
+        return {"enabled": bool(c.user["totp_secret"])}
+
+    def totp_setup(self, c: "Request") -> dict[str, Any]:
+        self._session_only(c)
+        if c.user["totp_secret"]:
+            raise ApiError(409, "two-factor authentication is already enabled")
+        secret = totp.new_secret()
+        self.db.totp_begin(c.user["id"], secret)
+        return {"secret": secret, "uri": totp.uri(secret, c.user["username"])}
+
+    def totp_enable(self, c: "Request") -> dict[str, Any]:
+        self._session_only(c)
+        if not self.db.totp_finish(c.user["id"], str(c.json().get("code", ""))):
+            raise ApiError(400, "code does not match; check the authenticator and the clock")
+        self.db.audit(c.user["username"], "totp_enable")
+        return {"ok": True}
+
+    def totp_disable(self, c: "Request") -> dict[str, Any]:
+        self._session_only(c)
+        if not self.db.check_login(c.user["username"], str(c.json().get("password", ""))):
+            raise ApiError(403, "password is wrong")
+        self.db.totp_disable(c.user["id"])
+        self.db.audit(c.user["username"], "totp_disable")
+        return {"ok": True}
+
+    def tokens_list(self, c: "Request") -> dict[str, Any]:
+        self._session_only(c)
+        return {"items": self.db.list_api_tokens(c.user["id"])}
+
+    def token_create(self, c: "Request") -> dict[str, Any]:
+        self._session_only(c)
+        name = str(c.json().get("name", "")).strip()
+        if not name:
+            raise ApiError(400, "name is required")
+        tid, token = self.db.create_api_token(c.user["id"], name)
+        self.db.audit(c.user["username"], "token_create", name)
+        return {"id": tid, "name": name, "token": token}  # shown once; only its hash is stored
+
+    def token_delete(self, c: "Request", tid: str) -> dict[str, Any]:
+        self._session_only(c)
+        if not self.db.delete_api_token(c.user["id"], int(tid)):
+            raise ApiError(404, "token not found")
+        self.db.audit(c.user["username"], "token_delete", tid)
+        return {"ok": True}
 
     def logout(self, c: "Request") -> dict[str, Any]:
         self.db.end_session(c.cookie_token)
@@ -632,7 +704,7 @@ def _is_admin(c: "Request") -> bool:
 
 def required_role(method: str, path: str) -> str:
     """Least role allowed to call this endpoint: viewers read, approvers also decide on the outbox, admins do the rest."""
-    if path in ("/api/session", "/api/password", "/api/logout") or path.startswith("/api/me"):
+    if path in ("/api/session", "/api/password", "/api/logout") or path.startswith("/api/me/"):
         return "viewer"  # everyone manages their own account
     if path == "/api/audit":
         return "admin"
@@ -651,6 +723,7 @@ class Request:
         self.ip = handler.app.client_ip(handler.client_address[0], handler.headers.get("X-Forwarded-For", ""))
         self.user: dict[str, Any] | None = None
         self.set_cookie = ""
+        self.via_token = False  # authenticated with an API token instead of a session cookie
         self._body: bytes | None = None
         cookie = handler.headers.get("Cookie", "")
         self.cookie_token = next((p.split("=", 1)[1] for p in (x.strip() for x in cookie.split(";"))
@@ -716,8 +789,12 @@ class Handler(BaseHTTPRequestHandler):
                 allowed_methods.add(method)
                 if method != self.command:
                     continue
+                bearer = req.headers.get("Authorization", "")
                 if auth:
-                    req.user = self.app.db.session_user(req.cookie_token)
+                    if bearer.startswith("Bearer rrm_"):
+                        req.user, req.via_token = self.app.db.token_user(bearer[7:]), True
+                    else:
+                        req.user = self.app.db.session_user(req.cookie_token)
                     if not req.user:
                         raise ApiError(401, "authentication required")
                 else:
@@ -726,7 +803,7 @@ class Handler(BaseHTTPRequestHandler):
                     need = required_role(self.command, req.path)
                     if ROLES.index(req.user["role"]) < ROLES.index(need):
                         raise ApiError(403, f"requires the {need} role")
-                if self.command != "GET" and req.path.startswith("/api/") and req.headers.get("X-Requested-With") != "rrm":
+                if self.command != "GET" and req.path.startswith("/api/") and req.headers.get("X-Requested-With") != "rrm" and not req.via_token:
                     raise ApiError(403, "missing X-Requested-With header")  # CSRF guard; SameSite=Strict is the first layer
                 result = fn(req, *m.groups())
                 if isinstance(result, Text):
