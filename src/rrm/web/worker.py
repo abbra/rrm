@@ -25,7 +25,7 @@ from .metrics import TimedLLM, Timings
 from .notify import Notifier
 from .inline import inline_comments
 from .routing import check_linked_issues, linked_issues, memory_note, reviewers_note, similar_prs, suggest_reviewers
-from .policy import effective_verdict, filter_findings, matches_any, should_auto_publish
+from .policy import dismissed_patterns, effective_verdict, filter_findings, matches_any, should_auto_publish
 from .budget import BudgetExceeded
 from .github_app import installation_token
 from .triage import issue_to_forum_item, triage_comment, triage_issue
@@ -429,6 +429,13 @@ class Worker:
         if self._superseded(job):  # the review is of an outdated head; the queued job will redo it
             raise JobSkipped("superseded by a newer push while reviewing")
         kept = filter_findings(policy, record.findings)
+        muted: dict[str, int] = {}
+        if policy["suppress_after_dismissals"]:
+            past = [json.loads(r["detail_json"]) for r in self.db.q(
+                "SELECT detail_json FROM outbox WHERE project_id=? AND kind='pr_review' AND detail_json LIKE '%\"dismissed\": [\"%' "
+                "ORDER BY id DESC LIMIT 500", (project["id"],))]
+            muted = dismissed_patterns(past, policy["suppress_after_dismissals"])
+            kept = [f for f in kept if f.pattern_key not in muted]
         verdict = effective_verdict(policy, "approve" if record.findings and not kept else record.verdict)  # all of them were ignorable
         summary = record.summary
         if carried:
@@ -440,14 +447,15 @@ class Worker:
             summary = f"Incremental review of {len(submission.files_changed)} changed file(s). {summary}"
         record = dataclasses.replace(record, verdict=verdict, findings=kept, summary=summary)
         problems = hygiene.run(project_adapter(project), job["ref"], full_diff, policy) if policy["patch_hygiene"] else []
-        notes = memory_note(issues, related) + reviewers_note(suggested) + hygiene.note(problems) + hygiene.ci_note(ci) + hygiene.linked_note(link_problems)
+        notes = (memory_note(issues, related) + reviewers_note(suggested) + hygiene.note(problems) + hygiene.ci_note(ci) + hygiene.linked_note(link_problems)
+                 + (f"\n\n_Left out because admins keep dismissing them: {', '.join(sorted(muted))}._" if muted else ""))
         self._queue(
             project, job, "pr_review", job["ref"], verdict=verdict, body=format_review_markdown(record) + notes,
             title=submission.title, url=submission.url,
             detail={"review_id": record.review_id, "summary": record.summary, "file_hashes": file_hashes, "carried_over": len(carried),
                     "findings": [dataclasses.asdict(f) for f in record.findings], "inline": inline_comments(record.findings, submission.diff_text) if policy["inline_comments"] else [],
                     "model": record.model, "mode": record.mode, "notes": notes, "dismissed": [],
-                    "hygiene": problems, "ci": ci, "linked_problems": link_problems, "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related},
+                    "hygiene": problems, "ci": ci, "suppressed_patterns": muted, "linked_problems": link_problems, "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related},
             auto=should_auto_publish(policy, "pr_review", verdict=verdict, findings=len(record.findings), paths=files),
         )
         return ""

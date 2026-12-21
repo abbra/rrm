@@ -25,6 +25,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "min_severity": "info",  # findings below this severity are dropped
     "chunk_large_diffs": True,  # review diffs larger than one prompt file by file instead of truncating them
     "review_commands": True,  # a maintainer comment `/rrm review` on a PR queues a fresh review
+    "suppress_after_dismissals": 0,  # 0 = off; a pattern admins dismissed in this many reviews is left out of new ones
     "check_linked_issues": False,  # flag linked issues that are already closed or look unrelated to the PR
     "require_linked_issue": False,  # with check_linked_issues: also flag a PR that links no issue
     "ci_context": False,  # tell the model which CI checks fail and mention failing/pending checks in the review
@@ -105,6 +106,9 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
         v = out[key]
         if v is not None and (isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 10**10):
             raise ValueError(f"policy.{key} must be null or a non-negative integer")
+    sd = out["suppress_after_dismissals"]
+    if isinstance(sd, bool) or not isinstance(sd, int) or not 0 <= sd <= 1000:
+        raise ValueError("policy.suppress_after_dismissals must be an integer between 0 and 1000")
     mf = out["auto_publish_max_findings"]
     if mf is not None and (isinstance(mf, bool) or not isinstance(mf, int) or not 0 <= mf <= 1000):
         raise ValueError("policy.auto_publish_max_findings must be null or an integer between 0 and 1000")
@@ -154,6 +158,16 @@ def filter_findings(policy: dict[str, Any], findings: list[Any]) -> list[Any]:
     ignored = set(policy["ignore_patterns"])
     return [f for f in findings if f.pattern_key not in ignored
             and (str(f.severity).lower() not in SEVERITIES or SEVERITIES.index(str(f.severity).lower()) >= floor)]
+
+
+def dismissed_patterns(rows: list[dict[str, Any]], threshold: int) -> dict[str, int]:
+    """Pattern keys dismissed in at least `threshold` of the given review items (their `detail` dicts) -> count."""
+    counts: dict[str, int] = {}
+    for detail in rows:
+        gone = set(detail.get("dismissed") or [])
+        for key in {f["pattern_key"] for f in detail.get("findings") or [] if f.get("finding_id") in gone and f.get("pattern_key")}:
+            counts[key] = counts.get(key, 0) + 1
+    return {k: n for k, n in counts.items() if threshold > 0 and n >= threshold}
 
 
 def matches_any(path: str, globs: list[str]) -> bool:

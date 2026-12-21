@@ -320,3 +320,7 @@ Policy `ci_context` reads the PR's CI results from the forge REST API (GitHub ch
 ## Linked-issue check
 
 Policy `check_linked_issues` judges the issues a PR says it closes ("fixes #12") against the project's synced issues: one that is already closed, or whose wording shares almost nothing with the PR's title and description, is listed under "Linked issues" in the review. `require_linked_issue` also flags a PR that links none. Issues that were never synced are not judged.
+
+## Suppression from feedback
+
+Policy `suppress_after_dismissals` (0 = off) learns from dismissed findings: once admins have dismissed a finding pattern (`pattern_key`) in that many earlier PR reviews of the project (the latest 500 are examined), new reviews leave it out and say so. The patterns are recorded in the queue item as `suppressed_patterns`. Restoring a dismissed finding lowers the count again, and `ignore_patterns` still works as a fixed list.
