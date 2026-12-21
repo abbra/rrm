@@ -1,0 +1,5 @@
+.git
+.rrm-*
+__pycache__
+tests
+*.db

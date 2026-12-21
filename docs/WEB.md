@@ -141,3 +141,7 @@ The header's **Theme** button cycles auto (follow the OS) → light → dark and
 ### Redelivery preview and replay cap
 
 Every bulk redeliver endpoint (`redeliver-all|range|selected|failed|ignored`) accepts `"dry_run": true` and then only returns `{dry_run, would_replay, delivery_ids}`; nothing is replayed or audited. The UI asks this first and shows the count in its confirmation. A project accepts at most 1000 replays per rolling hour: bulk calls stop early with `capped: true`, a single redeliver returns 429.
+
+### Container image
+
+`podman build --format docker -f deploy/Containerfile -t rrm-web .` then e.g. `podman run -d -p 8080:8080 -v rrmdata:/data -e RRM_ADMIN_PASSWORD=… rrm-web rrm --data-dir /data web serve --host 0.0.0.0 --port 8080 --admin-user admin` (the default CMD omits `--admin-user`; create the first admin in the browser instead if you prefer). The image runs as a non-root user, reports `healthy` through `/healthz`, and stops cleanly on SIGTERM. `/data` holds the databases and `secret.key`; back both up together (`web backup`).
