@@ -782,3 +782,52 @@ def test_redeliver_all_guards(web: Harness) -> None:
     assert web.req("POST", url, {})[0] == 409
     web.cookie = ""
     assert web.req("POST", url, {})[0] == 401
+
+
+def _range_fixture(web: Harness) -> tuple[dict[str, Any], str]:
+    p = make_project(web)
+    for n, ts in ((1, "2026-03-01T23:59:59+00:00"), (2, "2026-03-02T00:00:00+00:00"),
+                  (3, "2026-03-02T23:59:59+00:00"), (4, "2026-03-03T00:00:00+00:00")):
+        web.hook(p, "pull_request", pr_payload(n), f"d{n}")
+        web.db.x("UPDATE deliveries SET received_at=? WHERE delivery_id=?", (ts, f"d{n}"))
+    for jid in [j["id"] for j in web.req("GET", "/api/jobs")[1]["items"]]:
+        web.db.finish_job(jid)
+    return p, f"/api/projects/{p['id']}/redeliver-range"
+
+
+def _replayed_refs(web: Harness) -> list[str]:
+    return sorted(j["ref"] for j in web.req("GET", "/api/jobs?status=queued")[1]["items"])
+
+
+def test_redeliver_range_selects_by_received_time(web: Harness) -> None:
+    _, url = _range_fixture(web)
+    # a date-only `until` covers that whole day; `since` is inclusive
+    out = web.req("POST", url, {"since": "2026-03-02", "until": "2026-03-02"})[1]
+    assert (out["replayed"], out["queued"]) == (2, 2) and _replayed_refs(web) == ["2", "3"]
+    # datetimes: until is exclusive, offsets are honoured (01:00+01:00 == 00:00Z)
+    out = web.req("POST", url, {"since": "2026-03-02T01:00:00+01:00", "until": "2026-03-03T00:00:00Z"})[1]
+    assert out["replayed"] == 2
+    assert web.req("POST", url, {"until": "2026-03-02"})[1]["replayed"] == 3  # open start: d1..d3
+    assert web.req("POST", url, {"since": "2026-03-03"})[1]["replayed"] == 1  # open end: d4
+    assert web.req("POST", url, {"since": "2027-01-01"})[1]["replayed"] == 0
+    assert "webhook_redeliver_range" in [a["action"] for a in web.req("GET", "/api/audit")[1]["items"]]
+
+
+def test_redeliver_range_pages_and_validates(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm.web import server
+
+    p, url = _range_fixture(web)
+    monkeypatch.setattr(server, "BULK_REDELIVER_MAX", 2)
+    body = {"since": "2026-03-01", "until": "2026-03-03"}
+    first = web.req("POST", url, body)[1]
+    assert first["replayed"] == 2 and first["next_after"]
+    assert web.req("POST", url, {**body, "after": first["next_after"]})[1]["replayed"] == 2
+    for bad in ({}, {"since": ""}, {"since": "yesterday"}, {"until": 5}, {"since": "2026-03-03", "until": "2026-03-02T00:00:00"},
+                {"since": "2026-03-01", "after": -1}):
+        assert web.req("POST", url, bad)[0] == 400, bad
+    assert web.req("POST", url, body, csrf=False)[0] == 403
+    assert web.req("POST", "/api/projects/999/redeliver-range", body)[0] == 404
+    web.req("PUT", f"/api/projects/{p['id']}", {"enabled": False})
+    assert web.req("POST", url, body)[0] == 409
+    web.cookie = ""
+    assert web.req("POST", url, body)[0] == 401
