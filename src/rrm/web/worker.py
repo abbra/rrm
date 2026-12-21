@@ -255,8 +255,15 @@ class Worker:
                                f"{title or ref}\nVerdict: {verdict or '-'}\n{url}", {"outbox_id": item_id, "ref": ref, "url": url})
         return item_id
 
+    def _superseded(self, job: dict[str, Any]) -> bool:
+        """A newer job for the same target is waiting, i.e. a push arrived while this one ran (or was retrying)."""
+        return bool(self.db.one("SELECT 1 FROM jobs WHERE project_id=? AND kind=? AND ref=? AND status='queued' AND id>?",
+                                (job["project_id"], job["kind"], job["ref"], job["id"])))
+
     def _review_pr(self, project: dict[str, Any], job: dict[str, Any]) -> str:
         policy = project["policy"]
+        if self._superseded(job):
+            raise JobSkipped("superseded by a newer push")
         cfg = project_config(self.root, project)
         classifier = TopicClassifier(cfg.topic_rules)
         submission = project_adapter(project).fetch_submission(job["ref"], classifier)
@@ -270,6 +277,8 @@ class Worker:
         with StoreBundle(cfg) as bundle:
             record = ReviewEngine(bundle, self._llm(project)).review(
                 submission, mode=policy["review_mode"], window_days=policy["window_days"])
+        if self._superseded(job):  # the review is of an outdated head; the queued job will redo it
+            raise JobSkipped("superseded by a newer push while reviewing")
         verdict = effective_verdict(policy, record.verdict)
         record = dataclasses.replace(record, verdict=verdict)
         self._queue(

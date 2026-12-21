@@ -156,3 +156,7 @@ Read-only, unauthenticated issue listing through the REST adapters was run again
 ### Evaluating duplicate detection
 
 `rrm web eval dataset.json [--threshold 0.6]` scores the built-in heuristic detector on labelled issues and prints precision, recall and F1 for a sweep of thresholds, marking the best F1 and your configured value (see `docs/examples/dup-eval.json` for the format). It does not call an LLM, so it measures the lexical fallback and the candidate list the LLM sees, not the LLM's own judgment. Build a dataset from your own tracker: pick issues you know are duplicates (and some you know are not) and record the original.
+
+### Pushes during a review
+
+If a new push arrives while a PR review is running (or retrying), the older review is discarded when it finishes ("superseded by a newer push") and the queued job reviews the new head. Undecided queue items for the same PR are replaced as before.
