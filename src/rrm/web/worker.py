@@ -18,6 +18,7 @@ from ..models import ForumItem
 from ..reviewer import ReviewEngine
 from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
+from . import backup
 from .db import MAX_ATTEMPTS, WebDB, now_iso
 from .metrics import TimedLLM, Timings
 from .notify import Notifier
@@ -98,10 +99,12 @@ class _JobLogHandler(logging.Handler):
 
 class Worker:
     def __init__(self, db: WebDB, root: Path, *, poll_interval: float = 2.0, retention_days: int = 0,
-                 audit_retention_days: int = 0, cleanup_interval: float = 3600.0) -> None:
+                 audit_retention_days: int = 0, cleanup_interval: float = 3600.0,
+                 backup_dir: str = "", backup_hours: float = 24.0, backup_keep: int = 7) -> None:
         self.db, self.root, self.poll_interval = db, Path(root), poll_interval
         self.retention_days, self.audit_retention_days = retention_days, audit_retention_days
         self.cleanup_interval, self._next_cleanup = cleanup_interval, 0.0
+        self.backup_dir, self.backup_hours, self.backup_keep = backup_dir, backup_hours, backup_keep
         self._cleanup_lock = threading.Lock()
         self.notifier = Notifier(db)
         self.timings = Timings()
@@ -135,6 +138,19 @@ class Worker:
             log.info("retention cleanup removed %s", removed)
             self.db.audit("system", "retention_cleanup", ", ".join(f"{k}={v}" for k, v in sorted(removed.items())))
         return counts
+
+    def scheduled_backup(self) -> None:
+        if not self.backup_dir:
+            return
+        try:
+            out = backup.scheduled(self.root, self.backup_dir, every_hours=self.backup_hours, keep=self.backup_keep)
+        except Exception as exc:  # a failing backup must be loud but must not stop the worker
+            log.exception("scheduled backup failed")
+            self.db.audit("system", "backup_failed", f"{type(exc).__name__}: {exc}")
+            return
+        if out:
+            log.info("wrote backup %s", out)
+            self.db.audit("system", "backup", out.name)
 
     def schedule_syncs(self) -> int:
         """Queue sync_issues for projects whose last sync (any outcome) is older than their sync_hours."""
@@ -195,6 +211,7 @@ class Worker:
                 self.cleanup()
                 self.nudge_stale()
                 self.schedule_syncs()
+                self.scheduled_backup()
         finally:
             self._cleanup_lock.release()
 

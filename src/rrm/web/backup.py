@@ -6,6 +6,7 @@ import os
 import sqlite3
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -30,6 +31,23 @@ def backup(data_dir: str | Path, out: str | Path) -> int:
             tar.add(src, arcname=str(path.relative_to(root)))
             n += 1
     return n
+
+
+def scheduled(data_dir: str | Path, dest: str | Path, *, every_hours: float, keep: int) -> Path | None:
+    """Write a timestamped backup into `dest` unless the newest one is younger than `every_hours`; then prune to the
+    newest `keep`. Returns the new archive, or None when nothing was due."""
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if dest.resolve().is_relative_to(Path(data_dir).resolve()):
+        raise ValueError("backup directory must be outside the data directory")
+    found = sorted(dest.glob("rrm-backup-*.tar.gz"))  # timestamped names sort chronologically
+    if found and time.time() - found[-1].stat().st_mtime < every_hours * 3600:
+        return None
+    out = dest / time.strftime("rrm-backup-%Y%m%dT%H%M%SZ.tar.gz", time.gmtime())
+    backup(data_dir, out)
+    for old in sorted(dest.glob("rrm-backup-*.tar.gz"))[:-keep]:
+        old.unlink()
+    return out
 
 
 def restore(archive: str | Path, data_dir: str | Path, *, force: bool = False) -> int:

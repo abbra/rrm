@@ -180,3 +180,7 @@ Admins can cancel a *queued* job (status `cancelled`; a running job cannot be in
 ### Rotating the secret key
 
 Stop the server, then `rrm --data-dir D web rotate-key`. It generates a new key and re-encrypts every stored secret (project tokens, webhook secrets, LLM keys, channel targets/secrets, TOTP secrets) in one transaction; a value that does not authenticate under the current key aborts the run with nothing changed. With a key file, `secret.key` is replaced and the old key kept as `secret.key.prev` (delete it once the server works). With `$RRM_SECRET_KEY` the new key is printed and you must set the variable to it before starting. API tokens and sessions are hashes and unaffected. Backups taken before a rotation need the old key.
+
+### Scheduled backups
+
+`--backup-dir DIR` makes the hourly maintenance tick write `rrm-backup-<UTC timestamp>.tar.gz` (same content as `web backup`) when the newest one is older than `--backup-hours` (24), keeping the newest `--backup-keep` (7). The directory must be outside `--data-dir`; it is created 0700 and the archives hold `secret.key`. Each run, and each failure, is in the audit log. Copy the directory off the host yourself; this does not do remote storage.
