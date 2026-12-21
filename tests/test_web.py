@@ -3118,3 +3118,28 @@ def test_path_rules_reach_the_prompt_only_for_matching_files_and_reject_malforme
     assert path_guidelines("a/*: x", ["b/c"]) == ""
     with pytest.raises(ValueError, match="glob: guideline"):
         normalize_policy({"path_rules": "no colon here"})
+
+
+def _sarif(*results: tuple[str, int, str]) -> bytes:
+    return json.dumps({"runs": [{"tool": {"driver": {"name": "lint"}}, "results": [
+        {"ruleId": "E1", "level": "error", "message": {"text": msg},
+         "locations": [{"physicalLocation": {"artifactLocation": {"uri": f}, "region": {"startLine": line}}}]} for f, line, msg in results]}]}).encode()
+
+
+def test_sarif_upload_is_signed_and_reaches_the_prompt_only_for_changed_files(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm.reviewer import ReviewEngine
+
+    seen: list[str] = []
+    real = ReviewEngine.review
+    monkeypatch.setattr(ReviewEngine, "review", lambda self, *a, **kw: (seen.append(kw.get("guidelines", "")), real(self, *a, **kw))[1])
+    p = make_project(web)
+    body = _sarif(("src/auth/session.py", 12, "unused variable"), ("other/file.py", 1, "elsewhere"))
+    sig = "sha256=" + hmac.new(p["webhook_secret"].encode(), body, hashlib.sha256).hexdigest()
+    assert web.req("POST", f"/hooks/{p['slug']}/sarif?ref=9", raw=body, csrf=False, headers={"X-RRM-Signature": "sha256=bad"})[0] == 401
+    assert web.req("POST", f"/hooks/{p['slug']}/sarif", raw=body, csrf=False, headers={"X-RRM-Signature": sig})[0] == 400  # no ref
+    assert web.req("POST", f"/hooks/{p['slug']}/sarif?ref=9", raw=b"{}", csrf=False,
+                   headers={"X-RRM-Signature": "sha256=" + hmac.new(p["webhook_secret"].encode(), b"{}", hashlib.sha256).hexdigest()})[0] == 400
+    assert web.req("POST", f"/hooks/{p['slug']}/sarif?ref=9", raw=body, csrf=False, headers={"X-RRM-Signature": sig}) == (200, {"stored": 2})
+    web.hook(p, "pull_request", pr_payload(9), "sa1")
+    web.drain()
+    assert "src/auth/session.py:12 [error] E1: unused variable" in seen[-1] and "elsewhere" not in seen[-1]
