@@ -503,3 +503,7 @@ Channel kinds `jira` and `linear` create a ticket for every event the channel su
 ## Command-line client
 
 `rrm web queue [--status pending]`, `rrm web show ID`, `rrm web approve ID`, `rrm web drop ID` talk to a running server with an API token (`--token` or `$RRM_TOKEN`, create it under Users → API tokens; `--url` or `$RRM_URL`). Role rules and approval quorum apply as for the UI.
+
+## Gerrit and Azure line comments
+
+Both already posted line comments. Now `suggestion` blocks (which they cannot apply) are shown as a plain "Suggested replacement" code block, and Gerrit, which rejects the whole review when one path or line is not in the change, retries as a summary-only review with the line comments folded in.

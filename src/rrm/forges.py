@@ -144,6 +144,11 @@ def format_review_markdown(record: ReviewRecord) -> str:
     return "\n".join(lines)
 
 
+def _plain_suggestions(body: str) -> str:
+    """Gerrit and Azure cannot apply ```suggestion blocks: show the replacement as an ordinary code block."""
+    return _SUGGESTION_FENCE.sub(lambda m: f"Suggested replacement:\n```\n{m.group(1).rstrip()}\n```\n", body)
+
+
 def _inline_fallback(comments: list[dict[str, Any]]) -> str:
     """Line comments the forge refused, folded into the review body so nothing is lost."""
     lines = "\n".join(f"- `{c['path']}:{c['line']}`: {c['body']}" for c in comments)
@@ -1255,8 +1260,13 @@ class GerritForgeAdapter(_ReviewOnlyAdapter):
     def post_review_inline(self, pr_id: str, body: str, verdict: str, comments: list[dict[str, Any]]) -> dict[str, Any]:
         by_path: dict[str, list[dict[str, Any]]] = {}
         for c in comments:
-            by_path.setdefault(c["path"], []).append({"line": c["line"], "message": c["body"]})
-        self._post(f"changes/{int(pr_id)}/revisions/current/review", {"message": body, "comments": by_path})
+            by_path.setdefault(c["path"], []).append({"line": c["line"], "message": _plain_suggestions(c["body"])})
+        try:  # one bad path or line rejects the whole review: post the findings in the summary instead
+            self._post(f"changes/{int(pr_id)}/revisions/current/review", {"message": body, "comments": by_path})
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (400, 409, 422):
+                raise
+            return {**self.post_review_body(pr_id, body + _inline_fallback(comments), verdict), "inline": 0, "inline_failed": len(comments)}
         return {"forge": "gerrit", "via": "rest", "pr_id": pr_id, "inline": len(comments), "inline_failed": 0}
 
 
@@ -1362,7 +1372,7 @@ class AzureDevOpsForgeAdapter(_ReviewOnlyAdapter):
         for c in comments:
             pos = {"line": c["line"], "offset": 1}
             try:
-                self._thread(pr_id, c["body"], {"filePath": "/" + c["path"].lstrip("/"), "rightFileStart": pos, "rightFileEnd": pos})
+                self._thread(pr_id, _plain_suggestions(c["body"]), {"filePath": "/" + c["path"].lstrip("/"), "rightFileStart": pos, "rightFileEnd": pos})
             except urllib.error.HTTPError:
                 failed.append(c)
         res = self.post_review_body(pr_id, body + (_inline_fallback(failed) if failed else ""), verdict)
