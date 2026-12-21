@@ -871,3 +871,64 @@ def test_native_tls_serves_https(tmp_path: Path) -> None:
     finally:
         srv.shutdown()
         db.close()
+
+
+def _login_as(web: Harness, name: str, role: str) -> None:
+    web.db.create_user(name, "correct horse", role)
+    web.cookie = ""
+    assert web.req("POST", "/api/login", {"username": name, "password": "correct horse"})[0] == 200
+
+
+def test_roles_limit_what_each_user_may_do(web: Harness) -> None:
+    p = make_project(web)
+    _login_as(web, "viewer1", "viewer")
+    s, sess = web.req("GET", "/api/session")
+    assert sess["role"] == "viewer"
+    assert web.req("GET", "/api/projects")[0] == 200 and web.req("GET", "/api/dashboard")[0] == 200
+    assert web.req("GET", f"/api/projects/{p['id']}")[1]["webhook_secret"] == ""  # secret hidden from non-admins
+    assert web.req("GET", "/api/audit")[0] == 403
+    assert web.req("GET", "/api/users")[1]["items"] == []
+    for method, path, body in (("POST", "/api/projects", {"slug": "z"}), ("POST", f"/api/projects/{p['id']}/sync", {}),
+                               ("POST", "/api/outbox/bulk", {"ids": [1], "action": "drop"}),
+                               ("POST", "/api/maintenance/cleanup", {}), ("POST", "/api/users", {"username": "u", "password": "passwordx"})):
+        assert web.req(method, path, body)[0] == 403, path
+    _login_as(web, "approver1", "approver")
+    assert web.req("POST", "/api/outbox/bulk", {"ids": [], "action": "drop"})[0] != 403  # allowed (validation may still 400)
+    assert web.req("POST", f"/api/projects/{p['id']}/sync", {})[0] == 403
+    assert web.req("GET", f"/api/projects/{p['id']}")[1]["webhook_secret"] == ""
+    assert web.req("POST", "/api/password", {"current": "wrong", "new": "whatever123"})[0] == 403  # reachable, just wrong
+    web.cookie = ""
+    web.req("POST", "/api/login", {"username": "admin", "password": "correct horse"})
+    assert web.req("GET", f"/api/projects/{p['id']}")[1]["webhook_secret"] == p["webhook_secret"]
+
+
+def test_admin_manages_roles_and_keeps_one_admin(web: Harness) -> None:
+    web.db.create_user("bob", "correct horse", "viewer")
+    users = {u["username"]: u for u in web.req("GET", "/api/users")[1]["items"]}
+    assert users["bob"]["role"] == "viewer"
+    assert web.req("PUT", f"/api/users/{users['bob']['id']}", {"role": "approver"})[0] == 200
+    assert web.db.one("SELECT role FROM users WHERE username='bob'")["role"] == "approver"
+    assert web.req("PUT", f"/api/users/{users['bob']['id']}", {"role": "root"})[0] == 400
+    assert web.req("PUT", f"/api/users/{users['admin']['id']}", {"role": "viewer"})[0] == 400  # own role
+    assert web.req("POST", "/api/users", {"username": "carol", "password": "correct horse", "role": "nope"})[0] == 400
+    # with a second admin the first may be demoted by them, but the last admin can never go
+    web.db.set_role(users["bob"]["id"], "admin")
+    web.db.set_role(users["admin"]["id"], "viewer")
+    with pytest.raises(ValueError):
+        web.db.set_role(users["bob"]["id"], "viewer")
+    with pytest.raises(ValueError):
+        web.db.delete_user(users["bob"]["id"])
+
+
+def test_users_table_migrates_role_column_as_admin(tmp_path: Path) -> None:
+    import sqlite3
+
+    path = tmp_path / "web.db"
+    conn = sqlite3.connect(path)
+    conn.executescript("CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, pw_hash TEXT NOT NULL, "
+                       "created_at TEXT NOT NULL); INSERT INTO users VALUES (1, 'old', 'x', 'now');")
+    conn.commit()
+    conn.close()
+    db = WebDB(path)
+    assert db.one("SELECT role FROM users")["role"] == "admin"  # existing deployments keep working
+    db.close()
