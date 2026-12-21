@@ -184,3 +184,7 @@ Stop the server, then `rrm --data-dir D web rotate-key`. It generates a new key 
 ### Scheduled backups
 
 `--backup-dir DIR` makes the hourly maintenance tick write `rrm-backup-<UTC timestamp>.tar.gz` (same content as `web backup`) when the newest one is older than `--backup-hours` (24), keeping the newest `--backup-keep` (7). The directory must be outside `--data-dir`; it is created 0700 and the archives hold `secret.key`. Each run, and each failure, is in the audit log. Copy the directory off the host yourself; this does not do remote storage.
+
+### Notification retries
+
+A failed delivery (network error, timeout, 5xx, 429/408) is retried after 5 s, 30 s and 5 min without blocking other channels; a 4xx rejection is final. The channel's last result shows only the final outcome. Retries live in memory, so a restart drops pending ones. "Send test" is a single attempt.

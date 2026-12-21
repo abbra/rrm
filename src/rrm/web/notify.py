@@ -11,6 +11,7 @@ import queue
 import smtplib
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from email.message import EmailMessage
@@ -21,6 +22,7 @@ log = logging.getLogger("rrm.web.notify")
 EVENTS = ("outbox_pending", "published", "publish_failed", "job_failed")
 KINDS = ("slack", "email", "webhook")
 TIMEOUT = 10
+RETRY_DELAYS = (5.0, 30.0, 300.0)
 
 
 def validate_target(kind: str, target: str) -> str:
@@ -84,7 +86,8 @@ class Notifier:
 
     def __init__(self, db: Any) -> None:
         self.db = db
-        self._q: queue.Queue[tuple[dict[str, Any], str, str, str, dict[str, Any]]] = queue.Queue(maxsize=1000)
+        self._q: queue.Queue[tuple[dict[str, Any], str, str, str, dict[str, Any], int]] = queue.Queue(maxsize=1000)
+        self.delays = RETRY_DELAYS  # seconds before each retry; a failure after the last one is final
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
 
@@ -92,21 +95,41 @@ class Notifier:
         payload = {"event": event, "project": project["slug"], **(data or {})}
         for ch in self.db.channels_for(event, project["id"]):
             try:
-                self._q.put_nowait((ch, event, subject, text, payload))
+                self._q.put_nowait((ch, event, subject, text, payload, 0))
             except queue.Full:
                 log.warning("notification queue full; dropping %s for channel %s", event, ch["name"])
         self._ensure_thread()
 
     def deliver(self, ch: dict[str, Any], event: str, subject: str, text: str, payload: dict[str, Any]) -> str:
-        """Send now; returns "" on success or the error text (also stored on the channel)."""
-        try:
-            SENDERS[ch["kind"]](ch, subject, text, payload)
-            error = ""
-        except Exception as exc:  # any failure is reported on the channel, never raised into the worker
-            error = f"{type(exc).__name__}: {exc}"[:300]
-            log.warning("notification to %s failed: %s", ch["name"], error)
+        """Send once, now; returns "" on success or the error text (also stored on the channel)."""
+        exc = self._attempt(ch, subject, text, payload)
+        error = f"{type(exc).__name__}: {exc}"[:300] if exc else ""
         self.db.record_channel_result(ch["id"], error)
         return error
+
+    @staticmethod
+    def _attempt(ch: dict[str, Any], subject: str, text: str, payload: dict[str, Any]) -> Exception | None:
+        try:
+            SENDERS[ch["kind"]](ch, subject, text, payload)
+        except Exception as exc:  # any failure is reported on the channel, never raised into the worker
+            log.warning("notification to %s failed: %s", ch["name"], exc)
+            return exc
+        return None
+
+    @staticmethod
+    def _permanent(exc: Exception) -> bool:
+        """A 4xx (other than 429/408) means the endpoint rejected us; retrying the same request will not help."""
+        return isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500 and exc.code not in (408, 429)
+
+    def _run_item(self, item: tuple[dict[str, Any], str, str, str, dict[str, Any]], attempt: int) -> None:
+        exc = self._attempt(item[0], item[2], item[3], item[4])
+        if exc and not self._permanent(exc) and attempt < len(self.delays):
+            # re-queue later instead of sleeping, so one dead endpoint cannot stall the other channels
+            timer = threading.Timer(self.delays[attempt], self._q.put, [(*item, attempt + 1)])
+            timer.daemon = True
+            timer.start()
+            return
+        self.db.record_channel_result(item[0]["id"], f"{type(exc).__name__}: {exc}"[:300] if exc else "")
 
     def flush(self) -> None:
         self._q.join()
@@ -119,8 +142,8 @@ class Notifier:
 
     def _run(self) -> None:
         while True:
-            item = self._q.get()
+            *item, attempt = self._q.get()
             try:
-                self.deliver(*item)
+                self._run_item(tuple(item), attempt)  # type: ignore[arg-type]
             finally:
                 self._q.task_done()
