@@ -1,0 +1,146 @@
+"""Forge REST adapters against a local mock server: URLs, methods, auth headers and payloads."""
+
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+import pytest
+
+from rrm.forges import create_forge_adapter
+from rrm.topics import TopicClassifier
+
+DIFF = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n x = 1\n+y = 2\n"
+
+
+class MockForge:
+    """Records every request; replies from a path->body table (JSON, or text for the diff)."""
+
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self.responses: dict[tuple[str, str], Any] = {}
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a: Any) -> None:
+                pass
+
+            def _serve(self) -> None:
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(n) if n else b""
+                outer.requests.append({"method": self.command, "path": self.path, "headers": dict(self.headers),
+                                       "json": json.loads(raw) if raw else None})
+                key = (self.command, self.path.split("?")[0])
+                if key not in outer.responses:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = outer.responses[key]
+                data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = do_PUT = do_PATCH = _serve
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+    def sent(self) -> list[tuple[str, str, Any]]:
+        return [(r["method"], r["path"], r["json"]) for r in self.requests]
+
+
+@pytest.fixture
+def mock():
+    m = MockForge()
+    yield m
+    m.srv.shutdown()
+
+
+def adapter(forge: str, mock: MockForge, repo: str):
+    return create_forge_adapter(forge, repo=repo, host=mock.url, token="tok-123", use_cli=False)
+
+
+def test_github_pr_and_issue_operations_end_to_end(mock: MockForge) -> None:
+    pr = {"number": 7, "title": "Fix loader", "body": "desc", "user": {"login": "alice"}, "labels": [{"name": "bug"}],
+          "created_at": "2026-01-01T00:00:00Z", "html_url": "http://x/pull/7", "base": {"ref": "main"}, "head": {"ref": "fix"}}
+    mock.responses.update({
+        ("GET", "/api/v3/repos/acme/demo/pulls/7"): pr,
+        ("GET", "/api/v3/repos/acme/demo/issues"): [
+            {"number": 1, "title": "Crash", "body": "b", "state": "open", "user": {"login": "bob"}, "labels": [{"name": "bug"}],
+             "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-02T00:00:00Z", "html_url": "http://x/issues/1"},
+            {"number": 7, "title": "a PR listed as issue", "pull_request": {}, "labels": []}],
+        ("POST", "/api/v3/repos/acme/demo/pulls/7/reviews"): {"id": 11},
+        ("POST", "/api/v3/repos/acme/demo/issues/1/comments"): {"id": 22},
+        ("POST", "/api/v3/repos/acme/demo/issues/1/labels"): [{"name": "duplicate"}],
+        ("PATCH", "/api/v3/repos/acme/demo/issues/1"): {"state": "closed"},
+    })
+    gh = adapter("github", mock, "acme/demo")
+    clf = TopicClassifier()
+
+    sub = gh.fetch_submission("7", clf)
+    assert (sub.submission_id, sub.author_name, sub.base_ref) == ("github-pr-7", "alice", "main")
+    # the diff is requested with the diff media type on the same URL
+    diff_req = [r for r in mock.requests if r["path"] == "/api/v3/repos/acme/demo/pulls/7"][-1]
+    assert diff_req["headers"]["Accept"] == "application/vnd.github.v3.diff"
+
+    issues = gh.fetch_issues(clf, state="open", limit=5)
+    assert [i.external_id for i in issues] == ["1"]  # PRs are filtered out of the issue list
+    assert mock.requests[-1]["path"] == "/api/v3/repos/acme/demo/issues?state=open&per_page=5"
+
+    mock.requests.clear()
+    assert gh.post_review_body("7", "LGTM?", "request_changes")["id"] == 11
+    assert gh.post_issue_comment("1", "dup of #3")["id"] == 22
+    gh.add_issue_labels("1", ["duplicate", "topic:auth"])
+    gh.close_issue("1")
+    assert mock.sent() == [
+        ("POST", "/api/v3/repos/acme/demo/pulls/7/reviews", {"body": "LGTM?", "event": "REQUEST_CHANGES"}),
+        ("POST", "/api/v3/repos/acme/demo/issues/1/comments", {"body": "dup of #3"}),
+        ("POST", "/api/v3/repos/acme/demo/issues/1/labels", {"labels": ["duplicate", "topic:auth"]}),
+        ("PATCH", "/api/v3/repos/acme/demo/issues/1", {"state": "closed"}),
+    ]
+    assert all(r["headers"]["Authorization"] == "Bearer tok-123" for r in mock.requests)
+
+
+@pytest.mark.parametrize("verdict,event", [("approve", "APPROVE"), ("comment", "COMMENT"), ("request_changes", "REQUEST_CHANGES")])
+def test_github_review_verdict_maps_to_event(mock: MockForge, verdict: str, event: str) -> None:
+    mock.responses[("POST", "/api/v3/repos/o/r/pulls/1/reviews")] = {"id": 1}
+    adapter("github", mock, "o/r").post_review_body("1", "x", verdict)
+    assert mock.requests[-1]["json"]["event"] == event
+
+
+def test_github_http_error_surfaces(mock: MockForge) -> None:
+    import urllib.error
+
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        adapter("github", mock, "o/r").close_issue("404")  # mock has no such route
+    assert exc.value.code == 404
+
+
+def test_gitlab_issue_operations(mock: MockForge) -> None:
+    base = "/api/v4/projects/grp%2Fproj/issues/5"
+    mock.responses.update({("POST", base + "/notes"): {"id": 9}, ("PUT", base): {}})
+    gl = adapter("gitlab", mock, "grp/proj")
+    assert gl.post_issue_comment("5", "hello")["id"] == 9
+    gl.add_issue_labels("5", ["a", "b"])
+    gl.close_issue("5")
+    assert mock.sent() == [("POST", base + "/notes", {"body": "hello"}),
+                           ("PUT", base, {"add_labels": "a,b"}),
+                           ("PUT", base, {"state_event": "close"})]
+    assert mock.requests[0]["headers"]["Private-Token"] == "tok-123"
+
+
+def test_forgejo_issue_operations(mock: MockForge) -> None:
+    base = "/api/v1/repos/o/r/issues/3"
+    mock.responses.update({("POST", base + "/comments"): {"id": 4}, ("POST", base + "/labels"): [], ("PATCH", base): {}})
+    fj = adapter("forgejo", mock, "o/r")
+    assert fj.post_issue_comment("3", "hi")["id"] == 4
+    fj.add_issue_labels("3", ["x"])
+    fj.close_issue("3")
+    assert [(m, p) for m, p, _ in mock.sent()] == [("POST", base + "/comments"), ("POST", base + "/labels"), ("PATCH", base)]
+    assert mock.requests[-1]["json"] == {"state": "closed"}
