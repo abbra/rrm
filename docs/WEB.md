@@ -513,3 +513,7 @@ Both already posted line comments. Now `suggestion` blocks (which they cannot ap
 `#/workflow` (API: `GET /api/workflow`) shows, per project, the path a result takes: analysing, awaiting a decision, publishing, published. Each stage links to the matching queue or job list and lists the project's own rules in plain sentences (who decides, approvals needed, assignment, escalation, SLA, dry run). The rules are read from the policy; there is no separate workflow definition to keep in sync.
 
 "Needs you" lists, most urgent first, results assigned to you, escalated, overdue against the SLA, waiting for your approval, unassigned ones you may pick up (approvers and admins), and failed publications. It shows the 50 most urgent.
+
+## New project wizard
+
+`#/projects/new` is a four-step wizard (repository, what it does, model, connect). Each step shows only what the earlier answers make relevant: the host only for self-hosted forges, name and slug (filled from the repository) once a repository is named, the GitHub App fields after choosing an app, a confidence threshold for automatic publishing, or assignment, approvals and SLA when people decide, model, URL and key only for a real provider. The last step summarises the choices and shows the webhook URL, secret and the forge's setup instructions. All other options stay on the project page, which is also where existing projects are edited.

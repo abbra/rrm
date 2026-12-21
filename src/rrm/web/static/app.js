@@ -946,19 +946,159 @@ const HOWTO = {
   gitlab: ['Project → Settings → Webhooks → Add new webhook.', 'URL: the URL above (GitLab always sends JSON).', 'Secret token: the webhook secret above.', 'Triggers: Merge request events and Issues events.'],
 };
 
+// A new project is set up step by step: each step shows only what its earlier answers make relevant.
+function projectWizard(teams) {
+  const base = (state.session.public_url || location.origin).replace(/\/+$/, '');
+  const secret = randHex();
+  let slugTouched = false;
+  let nameTouched = false;
+  const c = {
+    forge: sel(FORGES, 'github'),
+    repo: inp('text', '', { placeholder: 'owner/name or group/project', autocomplete: 'off' }),
+    slug: inp('text', '', { autocomplete: 'off', maxlength: '40' }),
+    name: inp('text', ''),
+    host: inp('text', '', { placeholder: 'git.example.org' }),
+    token: inp('password', '', { autocomplete: 'new-password', placeholder: 'forge access token' }),
+    useApp: cbox(false),
+    appId: inp('text', '', { inputmode: 'numeric' }),
+    installId: inp('text', '', { inputmode: 'numeric' }),
+    appKey: h('textarea', { rows: 4, class: 'mono', autocomplete: 'off', spellcheck: 'false', placeholder: '-----BEGIN RSA PRIVATE KEY-----' }),
+    reviewPrs: cbox(true), triage: cbox(true),
+    mode: sel([['manual', 'A person approves every result'], ['auto', 'Publish confident results automatically']], 'manual'),
+    minConf: inp('number', '0.9', { min: '0', max: '1', step: '0.05' }),
+    assign: inp('text', '', { placeholder: 'ann, bob' }),
+    approvals: inp('number', '1', { min: '1', max: '5' }),
+    sla: inp('number', '0', { min: '0' }),
+    provider: sel(PROVIDERS, 'heuristic'),
+    model: inp('text', ''),
+    baseUrl: inp('text', '', { placeholder: 'provider default' }),
+    apiKey: inp('password', '', { autocomplete: 'new-password', placeholder: 'API key (if required)' }),
+    team: sel([['', 'No team'], ...teams.map((t) => [t.id, t.name])], ''),
+  };
+  c.slug.addEventListener('input', () => { slugTouched = true; });
+  c.name.addEventListener('input', () => { nameTouched = true; });
+  const slugOf = (repo) => (repo.split('/').filter(Boolean).pop() || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+
+  // each block is revealed once what it depends on has been answered
+  const blocks = [];
+  const when_ = (cond, ...kids) => { const el = h('div', { class: 'reveal' }, ...kids); blocks.push([el, cond]); return el; };
+  const hasRepo = () => c.repo.value.trim().length > 0;
+  const urlOut = h('code');
+  const howto = h('ol');
+  const summary = h('dl', { class: 'summary' });
+
+  const steps = [
+    { title: 'Repository', ok: () => hasRepo() && c.slug.value.trim() && c.name.value.trim(), body: [
+      h('p', { class: 'muted' }, 'Which repository should be watched?'),
+      field('Forge', c.forge), field('Repository', c.repo, 'owner/name (GitHub, Forgejo) or group/project (GitLab).'),
+      when_(() => hasRepo(), h('div', { class: 'fields' },
+        field('Name', c.name), field('Slug', c.slug, 'Used in the webhook URL; 1-40 characters of a-z, 0-9 and "-". Cannot be changed later.')),
+      when_(() => c.forge.value !== 'github', field('Host', c.host, 'Only for self-hosted forges; blank for the public host.')),
+      when_(() => !c.useApp.checked, field('Forge token', c.token, 'Needed to read PRs and issues and to publish. You can also add it later on the project page.')),
+      when_(() => c.forge.value === 'github', checkField('Use a GitHub App instead of a token', c.useApp)),
+      when_(() => c.forge.value === 'github' && c.useApp.checked, h('div', { class: 'fields' },
+        field('App ID', c.appId), field('Installation ID', c.installId),
+        field('Private key', c.appKey, 'PEM of the app. Installation tokens are minted and renewed automatically; needs the openssl binary on the server.'))))] },
+    { title: 'What it does', ok: () => c.reviewPrs.checked || c.triage.checked, body: [
+      h('p', { class: 'muted' }, 'What should happen with incoming pull requests and issues?'),
+      checkField('Review pull requests', c.reviewPrs), checkField('Triage issues (labels and duplicates)', c.triage),
+      when_(() => c.reviewPrs.checked || c.triage.checked, field('Who decides', c.mode,
+        'Results that are not published automatically wait in the review queue. You can set this per kind of result later.')),
+      when_(() => (c.reviewPrs.checked || c.triage.checked) && c.mode.value === 'auto', field('Minimum confidence', c.minConf, 'Less certain results wait in the queue for a person (0 to 1).')),
+      when_(() => (c.reviewPrs.checked || c.triage.checked) && c.mode.value === 'manual', h('div', { class: 'fields' },
+        field('Assign new results to', c.assign, 'Usernames, comma separated; the one with the fewest pending items gets the next. Blank: nobody.'),
+        field('Approvals needed', c.approvals, 'Different approvers needed before a result is published.'),
+        field('Answer within (hours)', c.sla, '0: no deadline. Late results are flagged and notified.')))] },
+    { title: 'Model', ok: () => true, body: [
+      h('p', { class: 'muted' }, 'Which model writes the reviews?'),
+      field('Provider', c.provider, 'heuristic needs no model or key and gives simple, rule-based results.'),
+      when_(() => c.provider.value !== 'heuristic', h('div', { class: 'fields' },
+        field('Model', c.model), field('Base URL', c.baseUrl, 'Override for self-hosted endpoints (e.g. Ollama).'),
+        when_(() => c.provider.value !== 'ollama', field('API key', c.apiKey))))] },
+    { title: 'Connect', ok: () => true, body: [
+      h('p', { class: 'muted' }, 'Check the choices, then create the project and add the webhook in the forge.'),
+      summary,
+      teams.length > 0 && field('Team', c.team, 'The team\'s members get their team role on this project; its quotas apply.'),
+      h('p', null, 'Webhook URL: ', urlOut, ' ', btn('Copy', () => copy(urlOut.textContent), 'small')),
+      h('p', null, 'Webhook secret: ', h('code', null, secret), ' ', btn('Copy', () => copy(secret), 'small')),
+      h('p', { class: 'help' }, 'Setup in the forge (after the project is created):'), howto] },
+  ];
+
+  const row = (k, v) => [h('dt', null, k), h('dd', null, v)];
+  const paintSummary = () => {
+    const decides = c.mode.value === 'auto' ? `automatic from ${c.minConf.value} confidence` : 'a person approves';
+    const handles = [c.reviewPrs.checked && 'pull requests', c.triage.checked && 'issues'].filter(Boolean).join(' and ');
+    summary.replaceChildren(
+      ...row('Repository', `${c.forge.value}: ${c.host.value.trim() ? `${c.host.value.trim()} ` : ''}${c.repo.value.trim()}`),
+      ...row('Handles', `${handles || 'nothing'}; ${decides}`),
+      ...row('Model', c.provider.value + (c.model.value.trim() ? ` (${c.model.value.trim()})` : '')),
+      ...row('Credentials', c.useApp.checked ? 'GitHub App' : c.token.value ? 'token entered' : 'no token yet (add it on the project page)'));
+    urlOut.textContent = `${base}/hooks/${c.slug.value.trim()}`;
+    howto.replaceChildren(...HOWTO[c.forge.value].map((l) => h('li', null, l)));
+  };
+
+  let cur = 0;
+  let reached = 0;
+  const panels = steps.map((s) => h('section', { class: 'wizard-step', hidden: true }, h('h2', null, s.title), ...s.body));
+  const nav = h('ol', { class: 'stepper' });
+  const back = btn('Back', () => show(cur - 1));
+  const next = h('button', { type: 'submit', class: 'btn primary' });
+  const refresh = () => {
+    if (!nameTouched) c.name.value = slugOf(c.repo.value);
+    if (!slugTouched) c.slug.value = slugOf(c.repo.value);
+    for (const [el, cond] of blocks) el.hidden = !cond();
+    next.textContent = cur === steps.length - 1 ? 'Create project' : 'Next';
+    next.disabled = !steps[cur].ok();
+    back.hidden = cur === 0;
+    if (cur === steps.length - 1) paintSummary();
+    nav.replaceChildren(...steps.map((s, i) => h('li', { class: i === cur ? 'current' : i <= reached ? 'done' : '' },
+      i <= reached && i !== cur ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); show(i); } }, s.title) : h('span', null, s.title))));
+  };
+  const show = (i) => {
+    cur = i;
+    reached = Math.max(reached, i);
+    panels.forEach((p, k) => { p.hidden = k !== i; });
+    refresh();
+  };
+
+  const collect = () => {
+    const mode = c.mode.value;
+    const body = {
+      slug: c.slug.value.trim(), name: c.name.value.trim(), forge: c.forge.value, repo: c.repo.value.trim(),
+      host: c.host.value.trim(), enabled: true, webhook_secret: secret, team_id: c.team.value ? +c.team.value : null,
+      llm: { provider: c.provider.value, model: c.model.value.trim(), base_url: c.baseUrl.value.trim() },
+      policy: { ...DEFAULT_POLICY, review_prs: c.reviewPrs.checked, triage_issues: c.triage.checked,
+        publish: { pr_review: mode, issue_triage: mode }, auto_publish_min_confidence: +c.minConf.value,
+        assign_to: parseList(c.assign.value), approvals_required: +c.approvals.value || 1, sla_hours: +c.sla.value || 0 },
+    };
+    if (c.token.value && !c.useApp.checked) body.token = c.token.value;
+    if (c.useApp.checked) body.github_app = { app_id: c.appId.value.trim(), installation_id: c.installId.value.trim(), private_key: c.appKey.value.trim() };
+    if (c.apiKey.value) body.llm.api_key = c.apiKey.value;
+    return body;
+  };
+
+  const form = h('form', { class: 'wizard', onsubmit: guard(async () => {
+    if (cur < steps.length - 1) { show(cur + 1); return; }
+    const saved = await api('POST', '/api/projects', collect());
+    toast('Project created', 'ok');
+    location.hash = `#/projects/${saved.id}`;
+  }) }, nav, ...panels, h('div', { class: 'row' }, back, next));
+  form.addEventListener('input', refresh);
+  form.addEventListener('change', refresh);
+  show(0);
+  return h('div', null, h('p', null, h('a', { href: '#/projects' }, '← Projects')), h('h1', null, 'New project'), form,
+    h('p', { class: 'muted' }, 'Every other option (paths, labels, notifications, limits and more) is on the project page once it exists.'));
+}
+
 async function viewProject(id) {
-  const isNew = id === 'new';
   const teams = (await api('GET', '/api/teams')).items;
-  const p = isNew ? {
-    slug: '', name: '', forge: 'github', repo: '', host: '', enabled: true, bot_login: '', has_token: false,
-    webhook_secret: randHex(), webhook_path: '', llm: { provider: 'heuristic', model: '', base_url: '', has_api_key: false },
-    policy: DEFAULT_POLICY,
-  } : await api('GET', `/api/projects/${id}`);
+  if (id === 'new') return projectWizard(teams);
+  const p = await api('GET', `/api/projects/${id}`);
   const base = (state.session.public_url || location.origin).replace(/\/+$/, '');
   const policy = policyEditor({ ...DEFAULT_POLICY, ...p.policy });
 
   const c = {
-    slug: inp('text', p.slug, { required: true, readonly: !isNew, autocomplete: 'off' }),
+    slug: inp('text', p.slug, { required: true, readonly: true, autocomplete: 'off' }),
     name: inp('text', p.name, { required: true }),
     forge: sel(FORGES, p.forge),
     repo: inp('text', p.repo, { required: true, placeholder: 'owner/name or group/project' }),
@@ -980,7 +1120,7 @@ async function viewProject(id) {
   const urlOut = h('code');
   const howto = h('ol');
   const paint = () => {
-    urlOut.textContent = `${base}${isNew || !p.webhook_path ? `/hooks/${c.slug.value || '<slug>'}` : p.webhook_path}`;
+    urlOut.textContent = `${base}${p.webhook_path || `/hooks/${c.slug.value}`}`;
     howto.replaceChildren(...HOWTO[c.forge.value].map((l) => h('li', null, l)));
   };
   c.slug.addEventListener('input', paint);
@@ -1005,14 +1145,13 @@ async function viewProject(id) {
 
   const form = h('form', {
     onsubmit: guard(async () => {
-      const saved = await api(isNew ? 'POST' : 'PUT', isNew ? '/api/projects' : `/api/projects/${p.id}`, collect());
+      await api('PUT', `/api/projects/${p.id}`, collect());
       toast('Project saved', 'ok');
-      if (isNew) location.hash = `#/projects/${saved.id}`;
-      else await route();
+      await route();
     }),
   },
   h('fieldset', null, h('legend', null, 'Project'), h('div', { class: 'fields' },
-    field('Slug', c.slug, isNew ? 'Short identifier used in the webhook URL. Cannot be changed after creation.' : 'Immutable.'),
+    field('Slug', c.slug, 'Immutable.'),
     field('Name', c.name),
     field('Forge', c.forge),
     field('Repository', c.repo, 'owner/name (GitHub, Forgejo) or group/project (GitLab).'),
@@ -1038,8 +1177,8 @@ async function viewProject(id) {
     field(p.llm?.has_api_key ? 'API key (set)' : 'API key', c.apiKey))),
   policy.node,
   h('div', { class: 'row' },
-    h('button', { type: 'submit', class: 'btn primary' }, isNew ? 'Create project' : 'Save'),
-    !isNew && btn('Delete', async () => {
+    h('button', { type: 'submit', class: 'btn primary' }, 'Save'),
+    btn('Delete', async () => {
       if (prompt(`This permanently deletes the project, its queue, history and review memory.\nType "${p.slug}" to confirm.`) !== p.slug) return;
       await api('DELETE', `/api/projects/${p.id}`);
       toast('Project deleted', 'ok');
@@ -1047,8 +1186,8 @@ async function viewProject(id) {
     }, 'danger')));
 
   const root = h('div', null, h('p', null, h('a', { href: '#/projects' }, '← Projects')),
-    h('h1', null, isNew ? 'New project' : (p.name || p.slug)), form);
-  if (!isNew) root.append(projectActions(p), membersPanel(p.id), usagePanel(p.id), thresholdPanel(p.id), backtestPanel(p.id), releaseNotesPanel(p.id), memoryPanel(p.id));
+    h('h1', null, p.name || p.slug), form);
+  root.append(projectActions(p), membersPanel(p.id), usagePanel(p.id), thresholdPanel(p.id), backtestPanel(p.id), releaseNotesPanel(p.id), memoryPanel(p.id));
   return root;
 }
 
