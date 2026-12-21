@@ -25,6 +25,8 @@ def _skip_reason(project: dict[str, Any], ev: WebhookEvent) -> str:
 def _decide(project: dict[str, Any], ev: WebhookEvent) -> tuple[str, str, str]:
     """-> (status, reason, job_kind). job_kind '' means no job."""
     policy = project["policy"]
+    if ev.repo and ev.repo.lower() != project["repo"].lower():
+        return "ignored", f"event is for another repository ({ev.repo})", ""
     if ev.kind == "ping":
         return "ignored", "ping", ""
     if ev.kind == "pull_request":

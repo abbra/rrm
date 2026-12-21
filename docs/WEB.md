@@ -348,3 +348,17 @@ With `suggest_reviewers` above 0 and `assign_reviewers` on, publishing a PR revi
 `POST /hooks/<slug>/mail` takes a raw RFC 822 message (for example from a procmail or `mailman` pipe) signed with the project's webhook secret: header `X-RRM-Signature: sha256=<hmac-sha256 of the body>`. A message with a plain-text patch and no `In-Reply-To` queues a PR review keyed by its Message-ID; replies and mails without a patch are logged as ignored.
 
 The review goes through the normal queue and policy. On approval it is sent (it is not posted to a forge) as a reply to the sender, with `mail_reply_cc` (for example the list) in copy. It uses the `RRM_SMTP_*` settings of the e-mail channels. Incremental review and CI context do not apply; hygiene checks run on the diff only. Each message is reviewed alone, so a patch series gets one review per patch, and only plain-text bodies are read.
+
+## Gerrit and Azure DevOps
+
+Both forges are review-only: issue sync and triage are not available (sync jobs are skipped; "Test connection" lists open reviews instead). Reviews are posted as comments; no vote or approval is cast. Webhook registration is manual (the project page shows the steps).
+
+| | Gerrit | Azure DevOps |
+|---|---|---|
+| `repo` | project name (must contain a `/`) | `project/repository` |
+| `host` | Gerrit base URL | `https://dev.azure.com/<organisation>` |
+| token | `user:HTTP-password` | personal access token |
+| webhook auth | header `X-Webhook-Token` = webhook secret (the webhooks plugin cannot sign, so add it in a proxy) | Basic auth, password = webhook secret |
+| events | `patchset-created`, `change-merged`, `change-abandoned`, `comment-added` | PR created, updated, commented on |
+
+Events for other repositories of the same Gerrit/Azure instance are ignored. Azure has no unified-diff endpoint, so the diff is rebuilt from file contents (at most 100 files per PR); a Gerrit change is reviewed at its current patch set. CI context reads Azure PR statuses; Gerrit CI is not read.

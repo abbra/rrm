@@ -593,7 +593,7 @@ async function outboxDetail(id, reload) {
 }
 
 // ---------------------------------------------------------------- projects
-const FORGES = ['github', 'gitlab', 'forgejo', 'bitbucket'];
+const FORGES = ['github', 'gitlab', 'forgejo', 'bitbucket', 'gerrit', 'azure'];
 const PROVIDERS = ['heuristic', 'openai', 'anthropic', 'ollama'];
 const VERDICTS = ['approve', 'comment', 'request_changes'];
 const DEFAULT_POLICY = {
@@ -782,6 +782,8 @@ const HOWTO = {
   github: ['Repository → Settings → Webhooks → Add webhook.', 'Payload URL: the URL above. Content type: application/json.', 'Secret: the webhook secret above.', 'Events: "Let me select individual events" → Pull requests and Issues.'],
   forgejo: ['Repository → Settings → Webhooks → Add webhook → Forgejo.', 'Target URL: the URL above. POST content type: application/json.', 'Secret: the webhook secret above.', 'Trigger on: custom events → Pull request and Issues.'],
   bitbucket: ['Repository → Repository settings → Webhooks → Add webhook.', 'URL: the URL above.', 'Secret: the webhook secret above (Bitbucket signs with X-Hub-Signature).', 'Triggers: Pull request (created, updated, merged, declined) and Issue (created, updated).'],
+  gerrit: ['Install the Gerrit webhooks plugin and add a remote for this project (projects/All-Projects/webhooks.config or the project webhooks.config).', 'URL: the URL above.', 'The plugin cannot sign requests: let a reverse proxy add the header X-Webhook-Token with the webhook secret above.', 'Events: patchset-created, change-merged, change-abandoned, comment-added. Token field: user:HTTP-password. Host: the Gerrit base URL.'],
+  azure: ['Project settings → Service hooks → Create subscription → Web Hooks.', 'URL: the URL above. Basic authentication password: the webhook secret above (any user name).', 'Events: Pull request created, Pull request updated and Pull request commented on. Repository must be set to this one.', 'Token field: a personal access token (Code read & write). Host: https://dev.azure.com/<organisation>. Repository: project/repository.'],
   gitlab: ['Project → Settings → Webhooks → Add new webhook.', 'URL: the URL above (GitLab always sends JSON).', 'Secret token: the webhook secret above.', 'Triggers: Merge request events and Issues events.'],
 };
 

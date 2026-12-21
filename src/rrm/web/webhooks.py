@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import dataclasses
 import hashlib
 import hmac
 import json
@@ -29,6 +31,7 @@ class WebhookEvent:
     draft: bool = False
     issue: dict[str, Any] = field(default_factory=dict)  # normalised issue fields, kind == issue
     raw_event: str = ""
+    repo: str = ""  # repository the event is about, when the forge delivers events for several
     extra: dict[str, Any] = field(default_factory=dict)  # copied into the job payload
 
 
@@ -39,8 +42,13 @@ def _hmac_hex(secret: str, body: bytes) -> str:
 def verify_signature(forge: str, headers: Mapping[str, str], body: bytes, secret: str) -> None:
     """Raise WebhookError(401) unless the delivery is authentic for `secret`."""
     h = {k.lower(): v for k, v in headers.items()}
-    if forge == "gitlab":
-        supplied = h.get("x-gitlab-token", "")
+    if forge in ("gitlab", "gerrit", "azure"):
+        supplied = h.get("x-gitlab-token") or h.get("x-webhook-token") or ""
+        if not supplied and h.get("authorization", "").lower().startswith("basic "):  # Azure service hooks: any user name, secret as password
+            try:
+                supplied = base64.b64decode(h["authorization"][6:]).decode().partition(":")[2]
+            except ValueError:
+                supplied = ""
         ok = hmac.compare_digest(supplied.encode(), secret.encode())
     else:
         # GitHub sends "sha256=<hex>"; Forgejo/Gitea send bare hex (and also the GitHub-style header).
@@ -93,6 +101,10 @@ def parse_event(forge: str, headers: Mapping[str, str], body: bytes) -> WebhookE
         return _parse_gitlab(h, data, body)
     if forge == "bitbucket":
         return _parse_bitbucket(h, data, body)
+    if forge == "gerrit":
+        return _parse_gerrit(data, body)
+    if forge == "azure":
+        return _parse_azure(data, body)
     return _parse_github_like(forge, h, data, body)
 
 
@@ -145,6 +157,45 @@ def _command(delivery: str, ref: str, text: Any, author: str, raw_event: str) ->
     if ref and first and first[0].split()[:2] == [COMMAND, "review"]:
         return WebhookEvent("command", "review", delivery, ref=ref, author=author.lower(), raw_event=raw_event)
     return WebhookEvent("other", "other", delivery, raw_event=raw_event)
+
+
+def _parse_gerrit(data: dict[str, Any], body: bytes) -> WebhookEvent:
+    """Gerrit stream events as sent by the webhooks plugin."""
+    delivery = hashlib.sha256(body).hexdigest()
+    kind, ch = str(data.get("type", "")), data.get("change") or {}
+    ref, repo = str(ch.get("number") or ""), str(ch.get("project") or "")
+    author = str((data.get("uploader") or data.get("author") or ch.get("owner") or {}).get("username") or "").lower()
+    common = dict(ref=ref, title=str(ch.get("subject") or ""), author=author, raw_event=kind, repo=repo)
+    if kind == "patchset-created":
+        first = int((data.get("patchSet") or {}).get("number") or 1) == 1
+        return WebhookEvent("pull_request", "opened" if first else "updated", delivery, draft=bool(ch.get("wip")), **common)
+    if kind in ("change-merged", "change-abandoned"):
+        return WebhookEvent("pull_request", "closed", delivery, **common)
+    if kind == "comment-added":
+        ev = _command(delivery, ref, data.get("comment"), author, kind)
+        return dataclasses.replace(ev, repo=repo) if ev.kind == "command" else ev
+    return WebhookEvent("other", "other", delivery, raw_event=kind)
+
+
+def _parse_azure(data: dict[str, Any], body: bytes) -> WebhookEvent:
+    """Azure DevOps service hook (Web Hooks) payloads."""
+    delivery = str(data.get("id") or hashlib.sha256(body).hexdigest())
+    kind, res = str(data.get("eventType", "")), data.get("resource") or {}
+    pr = res.get("pullRequest") or res
+    repo = ((pr.get("repository") or {}).get("project") or {}).get("name", "") + "/" + str((pr.get("repository") or {}).get("name") or "")
+    author = str((pr.get("createdBy") or {}).get("uniqueName") or "").lower()
+    common = dict(ref=str(pr.get("pullRequestId") or ""), title=str(pr.get("title") or ""), author=author, raw_event=kind,
+                  draft=bool(pr.get("isDraft")), repo=repo)
+    if kind == "git.pullrequest.created":
+        return WebhookEvent("pull_request", "opened", delivery, **common)
+    if kind == "git.pullrequest.updated":
+        done = str(pr.get("status") or "") in ("completed", "abandoned")
+        return WebhookEvent("pull_request", "closed" if done else "updated", delivery, **common)
+    if kind == "ms.vss-code.git-pullrequest-comment-event":
+        c = res.get("comment") or {}
+        ev = _command(delivery, common["ref"], c.get("content"), str((c.get("author") or {}).get("uniqueName") or ""), kind)
+        return dataclasses.replace(ev, repo=repo) if ev.kind == "command" else ev
+    return WebhookEvent("other", "other", delivery, raw_event=kind)
 
 
 def _parse_gitlab(h: dict[str, str], data: dict[str, Any], body: bytes) -> WebhookEvent:

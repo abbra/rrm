@@ -4,6 +4,8 @@ with REST API fallbacks.
 
 from __future__ import annotations
 
+import base64
+import difflib
 import json
 import os
 import re
@@ -1120,6 +1122,209 @@ class BitbucketForgeAdapter(ForgeAdapter):
         return {"forge": "bitbucket", "via": "rest", "issue_id": issue_id, "state": "closed"}
 
 
+class _ReviewOnlyAdapter(ForgeAdapter):
+    """Forges whose issue tracker is out of scope (Gerrit has none; Azure DevOps uses work items)."""
+
+    def fetch_issues(self, classifier: TopicClassifier, *, state: str = "all", limit: int = 50) -> list[ForumItem]:
+        raise ForgeUnsupported(f"{self.forge_name} is supported for reviews only; there is no issue tracker to sync")
+
+    def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
+        raise ForgeUnsupported(f"{self.forge_name} has no issues")
+
+    add_issue_labels = close_issue = post_issue_comment
+
+    def _hooks_api(self) -> str:
+        raise ForgeUnsupported(f"create the {self.forge_name} webhook by hand; the settings page shows how")
+
+    def _need_host(self) -> str:
+        if not self.host.startswith(("http://", "https://")):
+            raise RuntimeError(f"{self.forge_name} needs the server URL as the host (https://...)")
+        return self.host.rstrip("/")
+
+
+class GerritForgeAdapter(_ReviewOnlyAdapter):
+    """Gerrit Code Review REST API. repo = project name; host = base URL; token = `user:HTTP-password`.
+
+    # shortcut: no Code-Review vote is cast (the review is a change message), and CI results are not read."""
+
+    forge_name = "gerrit"
+
+    def _api_headers(self) -> dict[str, str]:
+        tok = self.token or os.environ.get("GERRIT_TOKEN", "")
+        h = {"User-Agent": "rrm/0.1", "Content-Type": "application/json"}
+        if tok:
+            h["Authorization"] = "Basic " + base64.b64encode(tok.encode()).decode()
+        return h
+
+    def _url(self, path: str) -> str:
+        return f"{self._need_host()}{'/a' if self._api_headers().get('Authorization') else ''}/{path}"
+
+    def _get(self, path: str) -> Any:
+        text = _http_text(self._url(path), self._api_headers())
+        return json.loads(text.removeprefix(")]}'"))  # Gerrit prefixes JSON with an XSSI guard
+
+    def _post(self, path: str, payload: dict[str, Any]) -> None:
+        req = urllib.request.Request(self._url(path), data=json.dumps(payload).encode(), headers=self._api_headers(), method="POST")
+        _urlopen_retry(req)  # the reply is XSSI-prefixed JSON we do not need
+
+    def _change(self, pr_id: str) -> dict[str, Any]:
+        q = urllib.parse.quote(self.repo, safe="")
+        return self._get(f"changes/{q}~{int(pr_id)}?o=CURRENT_REVISION&o=CURRENT_COMMIT")
+
+    def fetch_submission(self, pr_id: str, classifier: TopicClassifier) -> Submission:
+        ch = self._change(pr_id)
+        rev = ch["revisions"][ch["current_revision"]]
+        patch = base64.b64decode(_http_text(self._url(f"changes/{int(pr_id)}/revisions/current/patch"), self._api_headers())).decode("utf-8", "replace")
+        diff_text = patch[patch.find("diff --git"):] if "diff --git" in patch else ""
+        owner = ch.get("owner") or {}
+        name = str(owner.get("username") or owner.get("name") or "unknown")
+        files = extract_diff_files(diff_text)
+        title = str(ch.get("subject") or f"Change {pr_id}")
+        description = str((rev.get("commit") or {}).get("message") or "").partition("\n")[2].strip()
+        return Submission(
+            submission_id=f"gerrit-change-{ch.get('_number', pr_id)}", source_kind="gerrit_change", title=title, author_name=name,
+            author_email=str(owner.get("email") or f"{name}@gerrit.local"), created_at=str(ch.get("created") or _now_iso()),
+            diff_text=diff_text, description=description, files_changed=files,
+            topics=classifier.classify(paths=files, text=f"{title}\n{description}", labels=[]),
+            url=f"{self._need_host()}/c/{self.repo}/+/{ch.get('_number', pr_id)}", base_ref=str(ch.get("branch") or ""),
+            metadata={"forge": "gerrit", "via": "rest", "labels": [], "number": ch.get("_number", pr_id)},
+        )
+
+    def fetch_commits(self, pr_id: str) -> list[dict[str, str]]:
+        ch = self._change(pr_id)  # shortcut: a change has one commit (its current patch set)
+        return [{"sha": ch["current_revision"], "message": str((ch["revisions"][ch["current_revision"]].get("commit") or {}).get("message") or "")}]
+
+    def fetch_ci(self, pr_id: str) -> list[dict[str, str]]:
+        raise ForgeUnsupported("Gerrit CI results are not read")
+
+    def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
+        q = urllib.parse.quote(f"status:open project:{self.repo}", safe=":")
+        rows = self._get(f"changes/?q={q}&n={limit}&o=CURRENT_REVISION")
+        return [{"ref": str(r["_number"]), "version": str(r.get("current_revision") or ""), "title": str(r.get("subject") or ""),
+                 "author": str((r.get("owner") or {}).get("username") or ""), "draft": bool(r.get("work_in_progress")), "labels": []}
+                for r in rows]
+
+    def post_review_body(self, pr_id: str, body: str, verdict: str = "comment") -> dict[str, Any]:
+        self._post(f"changes/{int(pr_id)}/revisions/current/review", {"message": body})
+        return {"forge": "gerrit", "via": "rest", "pr_id": pr_id}
+
+    def post_review_inline(self, pr_id: str, body: str, verdict: str, comments: list[dict[str, Any]]) -> dict[str, Any]:
+        by_path: dict[str, list[dict[str, Any]]] = {}
+        for c in comments:
+            by_path.setdefault(c["path"], []).append({"line": c["line"], "message": c["body"]})
+        self._post(f"changes/{int(pr_id)}/revisions/current/review", {"message": body, "comments": by_path})
+        return {"forge": "gerrit", "via": "rest", "pr_id": pr_id, "inline": len(comments), "inline_failed": 0}
+
+
+class AzureDevOpsForgeAdapter(_ReviewOnlyAdapter):
+    """Azure DevOps Git REST 7.1. repo = project/repository; host = https://dev.azure.com/<organisation>; token = PAT.
+
+    # shortcut: Azure has no unified-diff endpoint, so the diff is rebuilt from the file contents of text files
+    # (at most 100 per PR), and issues (work items) are not supported."""
+
+    forge_name = "azure"
+    MAX_FILES = 100
+
+    def _api_headers(self) -> dict[str, str]:
+        tok = self.token or os.environ.get("AZURE_DEVOPS_TOKEN", "")
+        h = {"User-Agent": "rrm/0.1", "Content-Type": "application/json"}
+        if tok:
+            h["Authorization"] = "Basic " + base64.b64encode(f":{tok}".encode()).decode()
+        return h
+
+    def _url(self, path: str) -> str:
+        project, _, repo = self.repo.partition("/")
+        sep = "&" if "?" in path else "?"
+        return f"{self._need_host()}/{urllib.parse.quote(project)}/_apis/git/repositories/{urllib.parse.quote(repo)}/{path}{sep}api-version=7.1"
+
+    def _file(self, path: str, commit: str) -> str:
+        q = urllib.parse.urlencode({"path": path, "versionDescriptor.version": commit, "versionDescriptor.versionType": "commit", "$format": "text"})
+        try:
+            return _http_text(self._url(f"items?{q}"), self._api_headers())
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:  # the file does not exist on that side
+                return ""
+            raise
+
+    def _diff(self, pr: dict[str, Any], pr_id: str) -> str:
+        its = _http_json(self._url(f"pullRequests/{pr_id}/iterations"), self._api_headers()).get("value") or []
+        if not its:
+            return ""
+        last = its[-1]
+        base, head = (last.get("commonRefCommit") or {}).get("commitId", ""), (last.get("sourceRefCommit") or {}).get("commitId", "")
+        changes = _http_json(self._url(f"pullRequests/{pr_id}/iterations/{last['id']}/changes?$top={self.MAX_FILES}"), self._api_headers()).get("changeEntries") or []
+        parts = []
+        for ch in changes[: self.MAX_FILES]:
+            item = ch.get("item") or {}
+            path = str(item.get("path") or "")
+            if not path or item.get("isFolder"):
+                continue
+            kind = str(ch.get("changeType") or "")
+            old = "" if "add" in kind else self._file(path, base)
+            new = "" if "delete" in kind else self._file(path, head)
+            rel = path.lstrip("/")
+            lines = list(difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
+                                              "/dev/null" if not old else f"a/{rel}", "/dev/null" if not new else f"b/{rel}"))
+            if lines:
+                parts.append(f"diff --git a/{rel} b/{rel}\n" + "".join(l if l.endswith("\n") else l + "\n" for l in lines))
+        return "".join(parts)
+
+    def fetch_submission(self, pr_id: str, classifier: TopicClassifier) -> Submission:
+        pr = _http_json(self._url(f"pullRequests/{int(pr_id)}"), self._api_headers())
+        diff_text = self._diff(pr, str(int(pr_id)))
+        by = pr.get("createdBy") or {}
+        name = str(by.get("uniqueName") or by.get("displayName") or "unknown")
+        files = extract_diff_files(diff_text)
+        title, description = str(pr.get("title") or f"PR #{pr_id}"), str(pr.get("description") or "")
+        labels = [str(l.get("name")) for l in (pr.get("labels") or []) if isinstance(l, dict)]
+        return Submission(
+            submission_id=f"azure-pr-{pr.get('pullRequestId', pr_id)}", source_kind="azure_pr", title=title, author_name=name,
+            author_email=name if "@" in name else f"{name}@azure.local", created_at=str(pr.get("creationDate") or _now_iso()),
+            diff_text=diff_text, description=description, files_changed=files,
+            topics=classifier.classify(paths=files, text=f"{title}\n{description}", labels=labels),
+            url=f"{self._need_host()}/{self.repo.partition('/')[0]}/_git/{self.repo.partition('/')[2]}/pullrequest/{pr.get('pullRequestId', pr_id)}",
+            base_ref=str(pr.get("targetRefName") or "").removeprefix("refs/heads/"),
+            head_ref=str(pr.get("sourceRefName") or "").removeprefix("refs/heads/"),
+            metadata={"forge": "azure", "via": "rest", "labels": labels, "number": pr.get("pullRequestId", pr_id)},
+        )
+
+    def fetch_commits(self, pr_id: str) -> list[dict[str, str]]:
+        rows = _http_json(self._url(f"pullRequests/{int(pr_id)}/commits"), self._api_headers()).get("value") or []
+        return [{"sha": str(r.get("commitId") or ""), "message": str(r.get("comment") or "")} for r in reversed(rows)]  # newest first
+
+    def fetch_ci(self, pr_id: str) -> list[dict[str, str]]:
+        rows = _http_json(self._url(f"pullRequests/{int(pr_id)}/statuses"), self._api_headers()).get("value") or []
+        ok = {"succeeded": "success", "pending": "pending", "notSet": "pending"}
+        return [{"name": str((r.get("context") or {}).get("name") or ""), "state": ok.get(str(r.get("state")), "failure")} for r in rows]
+
+    def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
+        rows = _http_json(self._url(f"pullrequests?searchCriteria.status=active&$top={limit}"), self._api_headers()).get("value") or []
+        return [{"ref": str(r["pullRequestId"]), "version": str((r.get("lastMergeSourceCommit") or {}).get("commitId") or ""),
+                 "title": str(r.get("title") or ""), "author": str((r.get("createdBy") or {}).get("uniqueName") or ""),
+                 "draft": bool(r.get("isDraft")), "labels": [str(l.get("name")) for l in (r.get("labels") or [])]} for r in rows]
+
+    def _thread(self, pr_id: str, content: str, context: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"comments": [{"parentCommentId": 0, "content": content, "commentType": 1}], "status": 1}
+        if context:
+            payload["threadContext"] = context
+        return _http_json(self._url(f"pullRequests/{int(pr_id)}/threads"), self._api_headers(), method="POST", payload=payload)
+
+    def post_review_body(self, pr_id: str, body: str, verdict: str = "comment") -> dict[str, Any]:
+        res = self._thread(pr_id, body)
+        return {"forge": "azure", "via": "rest", "pr_id": pr_id, "id": res.get("id")}
+
+    def post_review_inline(self, pr_id: str, body: str, verdict: str, comments: list[dict[str, Any]]) -> dict[str, Any]:
+        failed: list[dict[str, Any]] = []
+        for c in comments:
+            pos = {"line": c["line"], "offset": 1}
+            try:
+                self._thread(pr_id, c["body"], {"filePath": "/" + c["path"].lstrip("/"), "rightFileStart": pos, "rightFileEnd": pos})
+            except urllib.error.HTTPError:
+                failed.append(c)
+        res = self.post_review_body(pr_id, body + (_inline_fallback(failed) if failed else ""), verdict)
+        return {**res, "inline": len(comments) - len(failed), "inline_failed": len(failed)}
+
+
 def create_forge_adapter(
     forge: str,
     *,
@@ -1139,4 +1344,8 @@ def create_forge_adapter(
         return ForgejoForgeAdapter(repo=repo, host=host, remote=remote, cwd=cwd, token=token, use_cli=use_cli)
     if name == "bitbucket":
         return BitbucketForgeAdapter(repo=repo, host=host, remote=remote, cwd=cwd, token=token, use_cli=use_cli)
-    raise ValueError(f"Unsupported forge: {forge!r} (expected github|gh, gitlab|glab, forgejo|fj|gitea, bitbucket)")
+    if name == "gerrit":
+        return GerritForgeAdapter(repo=repo, host=host, remote=remote, cwd=cwd, token=token, use_cli=use_cli)
+    if name in ("azure", "azuredevops"):
+        return AzureDevOpsForgeAdapter(repo=repo, host=host, remote=remote, cwd=cwd, token=token, use_cli=use_cli)
+    raise ValueError(f"Unsupported forge: {forge!r} (expected github|gh, gitlab|glab, forgejo|fj|gitea, bitbucket, gerrit, azure)")

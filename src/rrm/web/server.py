@@ -821,6 +821,9 @@ class App:
     def project_test(self, c: "Request", pid: str) -> dict[str, Any]:
         p = self._project(pid)
         try:
+            if p["forge"] in ("gerrit", "azure"):  # review-only forges: check the change/PR listing instead
+                n = len(project_adapter(p).list_open_prs(1))
+                return {"ok": True, "message": f"Connected to {p['forge']}:{p['repo']} ({n} sample open review fetched)"}
             items = project_adapter(p).fetch_issues(TopicClassifier(), state="open", limit=1)
         except ForgeUnsupported as exc:  # reachable and authenticated; only the issue API is gone
             return {"ok": True, "message": f"Connected to {p['forge']}:{p['repo']}, but {exc}"}

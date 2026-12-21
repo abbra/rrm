@@ -20,7 +20,7 @@ from .secretbox import SecretBox
 
 SESSION_TTL = timedelta(days=7)
 SLUG_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-")
-FORGES = ("github", "gitlab", "forgejo", "bitbucket")
+FORGES = ("github", "gitlab", "forgejo", "bitbucket", "gerrit", "azure")
 OUTBOX_STATUSES = ("pending", "approved", "publishing", "published", "dropped", "failed")
 DELIVERY_KEEP = 500
 MAX_ATTEMPTS = 3
