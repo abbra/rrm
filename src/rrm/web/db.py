@@ -104,6 +104,13 @@ CREATE TABLE IF NOT EXISTS project_members (
     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, role TEXT NOT NULL,
     PRIMARY KEY (project_id, user_id));
+CREATE TABLE IF NOT EXISTS teams (
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, max_projects INTEGER NOT NULL DEFAULT 0,
+    daily_llm_tokens INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS team_members (
+    team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, role TEXT NOT NULL,
+    PRIMARY KEY (team_id, user_id));
 CREATE TABLE IF NOT EXISTS instances (id TEXT PRIMARY KEY, beat REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS leases (name TEXT PRIMARY KEY, owner TEXT NOT NULL, until REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (
@@ -165,6 +172,8 @@ class WebDB:
             self.conn.execute("ALTER TABLE users ADD COLUMN sso TEXT NOT NULL DEFAULT ''")
         if "edited" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(outbox)")}:
             self.conn.execute("ALTER TABLE outbox ADD COLUMN edited INTEGER NOT NULL DEFAULT 0")
+        if "team_id" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(projects)")}:
+            self.conn.execute("ALTER TABLE projects ADD COLUMN team_id INTEGER")
         if "assignee" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(outbox)")}:
             self.conn.execute("ALTER TABLE outbox ADD COLUMN assignee TEXT NOT NULL DEFAULT ''")
         if "secret" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(channels)")}:
@@ -602,18 +611,28 @@ class WebDB:
         llm = {**llm, "api_key": self._seal(llm.get("api_key", ""))}
         if llm.get("github_app"):
             llm["github_app"] = {**llm["github_app"], "private_key": self._seal(llm["github_app"]["private_key"])}
+        team_id = existing["team_id"] if existing else None
+        if "team_id" in data:
+            team_id = data["team_id"] or None
+            if team_id is not None:
+                team = self.one("SELECT max_projects FROM teams WHERE id=?", (team_id,)) if isinstance(team_id, int) else None
+                if not team:
+                    raise ValueError("no such team")
+                have = self.one("SELECT COUNT(*) AS n FROM projects WHERE team_id=? AND id IS NOT ?", (team_id, project_id))["n"]  # type: ignore[index]
+                if (not existing or existing["team_id"] != team_id) and team["max_projects"] and have >= team["max_projects"]:
+                    raise ValueError(f"the team's quota of {team['max_projects']} projects is used up")
         try:
             if existing:
                 self.x(
-                    "UPDATE projects SET name=?, forge=?, repo=?, host=?, enabled=?, bot_login=?, token=?, "
+                    "UPDATE projects SET team_id=?, name=?, forge=?, repo=?, host=?, enabled=?, bot_login=?, token=?, "
                     "webhook_secret=?, llm_json=?, policy_json=?, updated_at=? WHERE id=?",
-                    (name, forge, repo, host, int(enabled), bot, token, secret, json.dumps(llm), json.dumps(policy), now, project_id),
+                    (team_id, name, forge, repo, host, int(enabled), bot, token, secret, json.dumps(llm), json.dumps(policy), now, project_id),
                 )
                 return project_id  # type: ignore[return-value]
             return self.x(
-                "INSERT INTO projects(slug, name, forge, repo, host, enabled, bot_login, token, webhook_secret, "
-                "llm_json, policy_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (slug, name, forge, repo, host, int(enabled), bot, token, secret, json.dumps(llm), json.dumps(policy), now, now),
+                "INSERT INTO projects(team_id, slug, name, forge, repo, host, enabled, bot_login, token, webhook_secret, "
+                "llm_json, policy_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (team_id, slug, name, forge, repo, host, int(enabled), bot, token, secret, json.dumps(llm), json.dumps(policy), now, now),
             ).lastrowid  # type: ignore[return-value]
         except sqlite3.IntegrityError:
             raise ValueError(f"project slug {slug!r} already exists") from None
@@ -802,7 +821,61 @@ class WebDB:
                       "WHERE m.project_id = ? ORDER BY u.username", (project_id,))
 
     def member_roles(self, user_id: int) -> dict[int, str]:
-        return {r["project_id"]: r["role"] for r in self.q("SELECT project_id, role FROM project_members WHERE user_id=?", (user_id,))}
+        """Role per project: the project's own member role or the user's role in its team, whichever is higher."""
+        out: dict[int, str] = {}
+        for r in self.q("SELECT project_id, role FROM project_members WHERE user_id=? UNION ALL "
+                        "SELECT p.id, t.role FROM team_members t JOIN projects p ON p.team_id = t.team_id WHERE t.user_id=?", (user_id, user_id)):
+            if r["project_id"] not in out or ROLES.index(r["role"]) > ROLES.index(out[r["project_id"]]):
+                out[r["project_id"]] = r["role"]
+        return out
+
+    # ---- teams -------------------------------------------------------------------------
+    def list_teams(self) -> list[dict[str, Any]]:
+        teams = self.q("SELECT * FROM teams ORDER BY name")
+        for t in teams:
+            t["members"] = self.q("SELECT u.username, m.role FROM team_members m JOIN users u ON u.id = m.user_id WHERE m.team_id=? ORDER BY u.username", (t["id"],))
+            t["projects"] = [r["slug"] for r in self.q("SELECT slug FROM projects WHERE team_id=? ORDER BY slug", (t["id"],))]
+        return teams
+
+    def save_team(self, data: dict[str, Any], team_id: int | None = None) -> int:
+        name = str(data.get("name", "")).strip()
+        if not name or len(name) > 60:
+            raise ValueError("name must be 1-60 characters")
+        vals = []
+        for k in ("max_projects", "daily_llm_tokens"):
+            v = data.get(k, 0)
+            if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 10**12:
+                raise ValueError(f"{k} must be a whole number, 0 for no limit")
+            vals.append(v)
+        try:
+            if team_id is None:
+                return self.x("INSERT INTO teams(name, max_projects, daily_llm_tokens) VALUES (?,?,?)", (name, *vals)).lastrowid  # type: ignore[return-value]
+            if not self.x("UPDATE teams SET name=?, max_projects=?, daily_llm_tokens=? WHERE id=?", (name, *vals, team_id)).rowcount:
+                raise LookupError("no such team")
+            return team_id
+        except sqlite3.IntegrityError:
+            raise ValueError(f"team {name!r} already exists") from None
+
+    def delete_team(self, team_id: int) -> bool:
+        self.x("UPDATE projects SET team_id=NULL WHERE team_id=?", (team_id,))
+        return bool(self.x("DELETE FROM teams WHERE id=?", (team_id,)).rowcount)
+
+    def set_team_member(self, team_id: int, username: str, role: str) -> None:
+        if role not in ROLES:
+            raise ValueError(f"role must be one of {', '.join(ROLES)}")
+        u = self.one("SELECT id FROM users WHERE username = ?", (username.strip(),))
+        if not u:
+            raise LookupError("no such user")
+        self.x("INSERT INTO team_members(team_id, user_id, role) VALUES (?,?,?) "
+               "ON CONFLICT(team_id, user_id) DO UPDATE SET role=excluded.role", (team_id, u["id"], role))
+
+    def remove_team_member(self, team_id: int, username: str) -> bool:
+        return bool(self.x("DELETE FROM team_members WHERE team_id=? AND user_id=(SELECT id FROM users WHERE username=?)", (team_id, username)).rowcount)
+
+    def team_tokens_today(self, team_id: int) -> int:
+        r = self.one("SELECT COALESCE(SUM(u.tokens_in + u.tokens_out), 0) AS n FROM llm_usage u JOIN projects p ON p.id = u.project_id "
+                     "WHERE p.team_id=? AND u.day=?", (team_id, time.strftime("%Y-%m-%d", time.gmtime())))
+        return int(r["n"])  # type: ignore[index]
 
     def set_member(self, project_id: int, username: str, role: str) -> None:
         if role not in ROLES:

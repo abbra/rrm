@@ -915,6 +915,7 @@ const HOWTO = {
 
 async function viewProject(id) {
   const isNew = id === 'new';
+  const teams = (await api('GET', '/api/teams')).items;
   const p = isNew ? {
     slug: '', name: '', forge: 'github', repo: '', host: '', enabled: true, bot_login: '', has_token: false,
     webhook_secret: randHex(), webhook_path: '', llm: { provider: 'heuristic', model: '', base_url: '', has_api_key: false },
@@ -931,6 +932,7 @@ async function viewProject(id) {
     host: inp('text', p.host, { placeholder: 'git.example.org (blank for the public host)' }),
     enabled: cbox(p.enabled),
     bot: inp('text', p.bot_login),
+    team: sel([['', 'No team'], ...teams.map((t) => [t.id, t.name])], p.team_id || ''),
     token: inp('password', '', { autocomplete: 'new-password', placeholder: p.has_token ? 'token set — leave empty to keep' : 'forge access token' }),
     secret: inp('text', p.webhook_secret, { readonly: true, class: 'mono' }),
     provider: sel(PROVIDERS, p.llm?.provider),
@@ -956,7 +958,7 @@ async function viewProject(id) {
     const body = {
       slug: c.slug.value.trim(), name: c.name.value.trim(), forge: c.forge.value, repo: c.repo.value.trim(),
       host: c.host.value.trim(), enabled: c.enabled.checked, bot_login: c.bot.value.trim(),
-      webhook_secret: c.secret.value,
+      webhook_secret: c.secret.value, team_id: c.team.value ? +c.team.value : null,
       llm: { provider: c.provider.value, model: c.model.value.trim(), base_url: c.baseUrl.value.trim() },
       policy: policy.read(),
     };
@@ -982,6 +984,7 @@ async function viewProject(id) {
     field('Forge', c.forge),
     field('Repository', c.repo, 'owner/name (GitHub, Forgejo) or group/project (GitLab).'),
     field('Host', c.host, 'Only for self-hosted forges.'),
+    teams.length > 0 && field('Team', c.team, 'The team\'s members get their team role on this project; its project quota and daily token budget apply.'),
     field('Bot login', c.bot, 'Account the bot posts as; its own activity is ignored.'),
     checkField('Enabled', c.enabled, 'Disabled projects reject webhooks.')),
   field(p.has_token ? 'Forge token (set)' : 'Forge token', c.token, p.has_token ? 'A token is stored. Enter a new one to replace it.' : 'Needed to read PRs/issues and publish responses.')),
@@ -1104,6 +1107,40 @@ async function confirmReplay(path, what, body = {}) {
   if (!d.would_replay) { toast('Nothing to redeliver.', 'ok'); return false; }
   const more = d.more || d.next_after ? ' (first batch; the rest follows in further batches)' : '';
   return confirm(`${what}\n\nThis would replay ${d.would_replay} deliver${d.would_replay === 1 ? 'y' : 'ies'}${more}.`);
+}
+
+async function teamsPanel() {
+  const d = await api('GET', '/api/teams');
+  const name = inp('text', '', { placeholder: 'team name', 'aria-label': 'Team name' });
+  const maxP = inp('number', '0', { 'aria-label': 'Project quota (0: unlimited)', min: '0' });
+  const tok = inp('number', '0', { 'aria-label': 'Daily token budget (0: none)', min: '0' });
+  const num = (el) => parseInt(el.value || '0', 10);
+  return h('section', { class: 'panel' }, h('h2', null, 'Teams'),
+    h('p', { class: 'muted' }, 'A team owns projects (set on the project) and gives its members a role on all of them. Quotas: number of projects and LLM tokens per day across the team.'),
+    table(['Team', 'Projects', 'Quota', 'Daily tokens', 'Members', ''], d.items.map((t) => [
+      t.name, t.projects.join(', '), t.max_projects || '∞', t.daily_llm_tokens || '∞',
+      t.members.map((m) => `${m.username} (${m.role})`).join(', '),
+      h('div', { class: 'row' },
+        btn('Add member', async () => {
+          const who = prompt('Username'); if (!who) return;
+          const role = prompt(`Role (${d.roles.join(', ')})`, 'approver'); if (!role) return;
+          await api('PUT', `/api/teams/${t.id}/members`, { username: who.trim(), role: role.trim() });
+          await route();
+        }, 'small'),
+        btn('Remove member', async () => {
+          const who = prompt('Username to remove'); if (!who) return;
+          await api('DELETE', `/api/teams/${t.id}/members/${encodeURIComponent(who.trim())}`);
+          await route();
+        }, 'small'),
+        btn('Delete', async () => {
+          if (!confirm(`Delete team "${t.name}"? Its projects stay, without a team.`)) return;
+          await api('DELETE', `/api/teams/${t.id}`);
+          await route();
+        }, 'danger small'))]), 'No teams.'),
+    h('div', { class: 'row' }, name, maxP, tok, btn('Add team', async () => {
+      await api('POST', '/api/teams', { name: name.value.trim(), max_projects: num(maxP), daily_llm_tokens: num(tok) });
+      await route();
+    }, 'small')));
 }
 
 function membersPanel(id) {
@@ -1335,7 +1372,7 @@ async function viewUsers() {
     }, h('h2', null, 'Change your password'), h('div', { class: 'fields' }, field('Current password', cur), field('New password', next)),
     h('button', { type: 'submit', class: 'btn primary' }, 'Change password'))];
   if (!admin) return h('div', null, h('h1', null, 'Account'), h('p', { class: 'muted' }, `Signed in as ${d.me} (${d.role}).`), own);
-  return h('div', null, h('h1', null, 'Users'),
+  return h('div', null, h('h1', null, 'Users'), await teamsPanel(),
     table(['Username', 'Role', 'Created', ''], d.items.map((u) => [
       [u.username, u.username === d.me && [' ', badge('you', 'info')]],
       u.username === d.me ? u.role : sel(d.roles, u.role, { 'aria-label': `Role of ${u.username}`, onchange: guard(async (e) => {

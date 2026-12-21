@@ -470,3 +470,12 @@ With `track_replies` (off by default), a comment by the pull request's own autho
 ## Scheduled digests
 
 `digest` = `daily` or `weekly` (default `off`) sends the project's summary through every channel subscribed to the `digest` event: items waiting (and the oldest), published and dropped in the period, SLA breaches raised, failed jobs, and LLM calls, tokens and cost (cost only when prices are set). It is produced by the maintenance pass, so it goes out within one cleanup interval of becoming due; the time of the last digest is the `digest` audit entry for the project, so audit retention shorter than the period would resend it. One digest per project, not combined across projects; no fixed hour of day.
+
+## Teams and quotas
+
+Admins create teams under **Users → Teams** (`/api/teams`). A project joins a team through its **Team** field. Team members hold their team role on every project of the team (the higher of project role and team role wins). Two quotas, `0` meaning unlimited:
+
+- `max_projects`: a project cannot be created in or moved to a team that has used it up.
+- `daily_llm_tokens`: tokens (in + out) across all the team's projects per UTC day. Once used up, jobs are deferred until midnight like the per-project budget.
+
+Deleting a team keeps its projects, without a team.

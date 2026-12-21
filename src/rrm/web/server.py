@@ -187,7 +187,7 @@ class App:
     def project_public(self, p: dict[str, Any], *, counts: bool = True, reveal: bool = True) -> dict[str, Any]:
         llm = p["llm"]
         out = {k: p[k] for k in ("id", "slug", "name", "forge", "repo", "host", "enabled", "bot_login",
-                                 "webhook_secret", "policy", "created_at")}
+                                 "webhook_secret", "policy", "created_at", "team_id")}
         if not reveal:
             out["webhook_secret"] = ""  # only admins may read it
         app = llm.get("github_app")
@@ -262,6 +262,12 @@ class App:
         r("GET", r"/api/projects/(\d+)/usage", self.project_usage)
         r("GET", r"/api/projects/(\d+)/members", lambda c, pid: {"items": self.db.members(self._project(pid)["id"]), "roles": list(ROLES)})
         r("PUT", r"/api/projects/(\d+)/members", self.member_set)
+        r("GET", "/api/teams", lambda c: {"items": self.db.list_teams(), "roles": list(ROLES)})
+        r("POST", "/api/teams", lambda c: self._team_write(c, None))
+        r("PUT", r"/api/teams/(\d+)", lambda c, tid: self._team_write(c, int(tid)))
+        r("DELETE", r"/api/teams/(\d+)", self.team_delete)
+        r("PUT", r"/api/teams/(\d+)/members", self.team_member_set)
+        r("DELETE", r"/api/teams/(\d+)/members/([^/]+)", self.team_member_remove)
         r("DELETE", r"/api/projects/(\d+)/members/([^/]+)", self.member_remove)
         r("GET", "/api/outbox", self.outbox_list)
         r("POST", "/api/outbox/bulk", self.outbox_bulk)
@@ -1071,6 +1077,41 @@ class App:
         m = re.match(r"/api/(outbox|jobs)/(\d+)(?:/|$)", path)
         row = self.db.one(f"SELECT project_id FROM {m.group(1)} WHERE id = ?", (int(m.group(2)),)) if m else None
         return row["project_id"] if row else None
+
+    def _team_write(self, c: "Request", tid: int | None) -> dict[str, Any]:
+        try:
+            new_id = self.db.save_team(c.json(), tid)
+        except LookupError:
+            raise ApiError(404, "no such team") from None
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        self.db.audit(c.user["username"], "team_update" if tid else "team_create", str(new_id))
+        return next(t for t in self.db.list_teams() if t["id"] == new_id)
+
+    def team_delete(self, c: "Request", tid: str) -> dict[str, Any]:
+        if not self.db.delete_team(int(tid)):
+            raise ApiError(404, "no such team")
+        self.db.audit(c.user["username"], "team_delete", tid)
+        return {"ok": True}
+
+    def team_member_set(self, c: "Request", tid: str) -> dict[str, Any]:
+        b = c.json()
+        if not any(t["id"] == int(tid) for t in self.db.list_teams()):
+            raise ApiError(404, "no such team")
+        try:
+            self.db.set_team_member(int(tid), str(b.get("username", "")), str(b.get("role", "")))
+        except LookupError:
+            raise ApiError(404, "no such user") from None
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        self.db.audit(c.user["username"], "team_member_set", f"{tid} {b['username']} {b['role']}")
+        return next(t for t in self.db.list_teams() if t["id"] == int(tid))
+
+    def team_member_remove(self, c: "Request", tid: str, username: str) -> dict[str, Any]:
+        if not self.db.remove_team_member(int(tid), unquote(username)):
+            raise ApiError(404, "not a member")
+        self.db.audit(c.user["username"], "team_member_remove", f"{tid} {username}")
+        return next(t for t in self.db.list_teams() if t["id"] == int(tid))
 
     def member_set(self, c: "Request", pid: str) -> dict[str, Any]:
         p, b = self._project(pid), c.json()

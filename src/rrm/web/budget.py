@@ -40,6 +40,10 @@ def cost(policy: dict[str, Any], tokens_in: int, tokens_out: int) -> float:
 
 
 def check(db: Any, project: dict[str, Any]) -> None:
+    team = db.one("SELECT name, daily_llm_tokens FROM teams WHERE id=?", (project["team_id"],)) if project.get("team_id") else None
+    if team and team["daily_llm_tokens"] and db.team_tokens_today(project["team_id"]) >= team["daily_llm_tokens"]:
+        raise BudgetExceeded(f"daily LLM budget of {team['daily_llm_tokens']} tokens used up for team {team['name']}; retrying after midnight UTC",
+                             seconds_to_midnight())
     pol, use = project["policy"], db.usage_today(project["id"])
     spent = cost(pol, use["tokens_in"], use["tokens_out"])
     for key, used, what in (("daily_llm_calls", use["calls"], "calls"), ("daily_llm_tokens", use["tokens_in"] + use["tokens_out"], "tokens"),
