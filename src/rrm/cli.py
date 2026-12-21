@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -260,6 +261,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    try:
+        return _run(args)
+    except (ValueError, json.JSONDecodeError, OSError, sqlite3.Error) as exc:
+        print(f"rrm: {exc}", file=sys.stderr)
+        return 1
+
+
+def _run(args: argparse.Namespace) -> int:
     if args.command == "init":
         cfg = RRMConfig(data_dir=args.data_dir, project_id=args.project_id, origin_id=args.origin_id)
         cfg.save()
