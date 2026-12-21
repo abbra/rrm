@@ -268,3 +268,33 @@ def test_gives_up_after_max_attempts_and_on_long_waits(mock: MockForge, sleeps: 
     with pytest.raises(urllib.error.HTTPError):
         adapter("forgejo", mock, "o/r").close_issue("1")
     assert len(mock.requests) == 1 and sleeps == []
+
+
+def test_bitbucket_pr_issue_operations(mock: MockForge) -> None:
+    base = "/2.0/repositories/w/r"
+    mock.responses.update({
+        ("GET", f"{base}/pullrequests/3"): {"id": 3, "title": "Fix", "description": "d", "author": {"nickname": "amy"},
+                                            "created_on": "2026-01-01T00:00:00Z", "source": {"branch": {"name": "fix"}},
+                                            "destination": {"branch": {"name": "main"}},
+                                            "links": {"html": {"href": "http://x/pr/3"}}},
+        ("GET", f"{base}/pullrequests/3/diff"): DIFF,
+        ("POST", f"{base}/pullrequests/3/comments"): {"id": 9},
+        ("POST", f"{base}/issues/1/comments"): {"id": 10},
+        ("PUT", f"{base}/issues/1"): {},
+        ("GET", f"{base}/issues"): lambda q: {"values": [
+            {"id": n, "title": f"t{n}", "state": "resolved" if n == 2 else "new", "content": {"raw": "b"},
+             "reporter": {"nickname": "bob"}} for n in range(1, 4)]},
+    })
+    bb = adapter("bitbucket", mock, "w/r")
+    sub = bb.fetch_submission("3", TopicClassifier())
+    assert (sub.author_name, sub.base_ref, sub.head_ref, sub.files_changed) == ("amy", "main", "fix", ["a.py"])
+    assert bb.post_review_body("3", "hi")["id"] == 9
+    bb.post_issue_comment("1", "c")
+    assert bb.add_issue_labels("1", ["x"])["skipped"]
+    bb.close_issue("1")
+    got = bb.fetch_issues(TopicClassifier(), limit=50)
+    assert [(i.external_id, i.status) for i in got] == [("1", "open"), ("2", "closed"), ("3", "open")]
+    sent = mock.sent()
+    assert ("POST", f"{base}/pullrequests/3/comments", {"content": {"raw": "hi"}}) in sent
+    assert ("PUT", f"{base}/issues/1", {"state": "closed"}) in sent
+    assert mock.requests[0]["headers"]["Authorization"] == "Bearer tok-123"

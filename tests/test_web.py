@@ -1202,3 +1202,25 @@ def test_outbound_webhook_is_signed_and_needs_a_secret(web: Harness) -> None:
         assert web.req("PUT", f"/api/channels/{ch['id']}", {"enabled": False})[1]["has_secret"] is True
     finally:
         srv.shutdown()
+
+
+def test_bitbucket_webhook_and_gitea_alias(web: Harness) -> None:
+    s, p = web.req("POST", "/api/projects", {"slug": "bb", "name": "BB", "forge": "bitbucket", "repo": "w/r"})
+    assert s == 200
+    assert web.req("POST", "/api/projects", {"slug": "gt", "name": "GT", "forge": "gitea", "repo": "o/r"})[1]["forge"] == "forgejo"
+
+    def send(event: str, payload: dict[str, Any], uuid: str, secret: str | None = None):
+        body = json.dumps(payload).encode()
+        sig = hmac.new((secret or p["webhook_secret"]).encode(), body, hashlib.sha256).hexdigest()
+        return web.req("POST", "/hooks/bb", raw=body, csrf=False, headers={
+            "X-Event-Key": event, "X-Request-UUID": uuid, "X-Hub-Signature": f"sha256={sig}"})
+
+    pr = {"pullrequest": {"id": 4, "title": "auth: loader", "author": {"nickname": "Alice"}}}
+    assert send("pullrequest:created", pr, "u0", secret="wrong-secret")[0] == 401
+    s, out = send("pullrequest:created", pr, "u1")
+    assert s == 200 and out.get("status") != "ignored", out
+    assert web.db.q("SELECT ref FROM jobs")[0]["ref"] == "4"
+    # a resolved issue is a close event: memory update only, not a triage job
+    issue = {"issue": {"id": 8, "title": "x", "state": "resolved", "reporter": {"nickname": "b"}, "content": {"raw": ""}}}
+    assert send("issue:updated", issue, "u2")[0] == 200
+    assert [j["kind"] for j in web.db.q("SELECT kind FROM jobs ORDER BY id")][-1] == "ingest_issue"
