@@ -1995,3 +1995,28 @@ def test_deleting_a_project_removes_queue_history_and_memory(web: Harness) -> No
     for table in ("jobs", "outbox", "events", "deliveries"):
         assert web.db.q(f"SELECT COUNT(*) n FROM {table}")[0]["n"] == 0
     assert web.req("GET", f"/api/projects/{p['id']}")[0] == 404
+
+
+def test_register_webhook_needs_public_url_and_token_then_reports_the_forge_result(web: Harness, monkeypatch) -> None:
+    p = make_project(web)
+    assert web.req("POST", f"/api/projects/{p['id']}/webhook")[0] == 400  # no --public-url
+    web.app.public_url = "https://rrm.example"
+    assert web.req("POST", f"/api/projects/{p['id']}/webhook")[0] == 400  # no token
+    web.req("PUT", f"/api/projects/{p['id']}", {"token": "t0ken-value"})
+    calls = []
+
+    class Forge:
+        def register_webhook(self, url, secret):
+            calls.append((url, secret))
+            return {"forge": "github", "id": 9, "created": True}
+
+    monkeypatch.setattr("rrm.web.server.project_adapter", lambda proj: Forge())
+    s, out = web.req("POST", f"/api/projects/{p['id']}/webhook")
+    assert s == 200 and out["created"] is True
+    assert calls == [("https://rrm.example/hooks/demo", p["webhook_secret"])] or calls[0][0].endswith(f"/hooks/{p['slug']}")
+
+    def boom(proj):
+        raise PermissionError("Resource not accessible")
+    monkeypatch.setattr("rrm.web.server.project_adapter", boom)
+    s, out = web.req("POST", f"/api/projects/{p['id']}/webhook")
+    assert s == 502 and "Resource not accessible" in out["error"]

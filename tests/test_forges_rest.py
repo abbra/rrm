@@ -362,3 +362,29 @@ def test_bitbucket_retired_issue_api_is_a_clear_permanent_error(mock: MockForge)
     with pytest.raises(Exception) as err:
         bb.fetch_issues(TopicClassifier())
     assert not isinstance(err.value, ForgeUnsupported)
+
+
+@pytest.mark.parametrize("forge,repo,update", [("github", "acme/demo", "PATCH"), ("forgejo", "acme/demo", "PATCH"),
+                                               ("gitlab", "acme/demo", "PUT"), ("bitbucket", "acme/demo", "PUT")])
+def test_register_webhook_creates_then_updates_in_place(mock: MockForge, forge: str, repo: str, update: str) -> None:
+    from urllib.parse import urlparse
+    a = adapter(forge, mock, repo)
+    path = urlparse(a._hooks_api()).path
+    hook = {"url": "https://rrm.example/hooks/demo", "config": {"url": "https://rrm.example/hooks/demo"}}
+    hook.update({"uuid": "{u-1}"} if forge == "bitbucket" else {"id": 5})
+    empty = {"values": []} if forge == "bitbucket" else []
+    mock.responses[("GET", path)] = empty
+    mock.responses[("POST", path)] = hook
+    res = a.register_webhook("https://rrm.example/hooks/demo", "s3cret-value")
+    assert res["created"] is True
+    method, _, body = mock.sent()[-1]
+    assert method == "POST"
+    assert "s3cret-value" in json.dumps(body) and "https://rrm.example/hooks/demo" in json.dumps(body)
+    # an existing hook for the same URL is updated, not duplicated
+    hid = "%7Bu-1%7D" if forge == "bitbucket" else "5"
+    mock.responses[("GET", path)] = {"values": [hook]} if forge == "bitbucket" else [hook]
+    mock.responses[(update, f"{path}/{hid}")] = {}
+    mock.requests.clear()
+    assert a.register_webhook("https://rrm.example/hooks/demo", "new-secret")[ "created"] is False
+    assert [m for m, _, _ in mock.sent()] == ["GET", update]
+    assert "new-secret" in json.dumps(mock.sent()[-1][2])
