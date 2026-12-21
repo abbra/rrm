@@ -296,3 +296,7 @@ The dashboard shows daily bars for the last 30 days: webhook events, reviews, tr
 ## Localisation
 
 The UI picks its language from the browser (`en`, `de`) and the "Language" selector in the header, which stores the choice in the browser. Translations live in `src/rrm/web/static/i18n.js`, keyed by the English text: an untranslated string stays English, so a catalogue can grow gradually. To add a language, add a catalogue and a `LANGS` entry. Fixed labels, headings, buttons and table headers are translated; sentences assembled from data, server error messages and the CLI stay English.
+
+## Polling mode
+
+For a server the forge cannot reach (no public webhook URL), set the policy `poll_minutes` (1–1440; project page → "Poll the forge every"). The worker then lists open pull requests (and issues, when triage is on) on that schedule and runs anything new through the same policy as a webhook: a new PR is reviewed, a PR whose head commit changed is re-reviewed (if `review_on_update`), a new issue is triaged. Polling is REST only and honours the forge rate-limit backoff. The first poll of a project only records what is already open, so switching it on never floods the queue; a PR a webhook already handled is baselined rather than reviewed twice. Polls appear in the events log as `poll` events with ids like `poll:pr:<ref>:<sha>`. Only the newest 100 open PRs and 100 open issues are considered. Failures are audited as `poll_failed`. Several instances sharing a data directory poll once (lease).

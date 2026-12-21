@@ -605,7 +605,7 @@ const DEFAULT_POLICY = {
   duplicate_threshold: 0.85, auto_publish_min_confidence: 0.8, auto_close_min_confidence: 0.97, skip_paths: [], manual_paths: [], suggest_reviewers: 0, pr_memory: true, inline_comments: true, review_commands: true, review_guidelines: '', ignore_patterns: [], min_severity: 'info', chunk_large_diffs: true, auto_publish_max_findings: null, daily_llm_calls: null, daily_llm_tokens: null,
   duplicate_action: 'comment', duplicate_label: 'duplicate',
   triage_labels: true, label_vocabulary: [], ask_missing_info: false, needs_info_label: 'needs-info', labels_from_history: false, comment_on_non_duplicates: false, dry_run: false,
-  sync_hours: 0, stale_days: 0, stale_message: 'This issue has had no activity for {days} days. Is it still relevant?', stale_label: 'stale',
+  poll_minutes: 0, sync_hours: 0, stale_days: 0, stale_message: 'This issue has had no activity for {days} days. Is it still relevant?', stale_label: 'stale',
   retention_days: null,
 };
 // [path, type, label, help]; type: bool | int | float | list | text | verdicts | enum:a,b,c
@@ -657,6 +657,7 @@ const POLICY_SECTIONS = [
     ['comment_on_non_duplicates', 'bool', 'Comment on non-duplicates', 'Also post a triage comment when no duplicate was found.'],
   ]],
   ['Stale issues', [
+    ['poll_minutes', 'int', 'Poll the forge every (minutes)', 'Also list open PRs and issues on this schedule, for servers the forge cannot send webhooks to. The first poll only records what is already open. 0: webhooks only.'],
     ['sync_hours', 'int', 'Auto-sync issues every (hours)', 'Re-import the forge issue list on this schedule (checked hourly). 0: manual sync only.'],
     ['stale_days', 'int', 'Nudge after (days)', 'Open synced issues idle this long get a reminder in the review queue (checked hourly). 0 disables.'],
     ['stale_message', 'text', 'Reminder text', '{days} is replaced by the idle period.'],

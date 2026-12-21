@@ -48,6 +48,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "labels_from_history": False,
     "comment_on_non_duplicates": False,
     "dry_run": False,
+    "poll_minutes": 0,  # 0: rely on webhooks; else also list open PRs/issues this often (for servers the forge cannot reach)
     "sync_hours": 0,  # 0: only manual sync; else re-sync the issue memory this often (checked on the hourly tick)
     "stale_days": 0,  # 0: never nudge; else propose a reminder on open issues idle this long
     "stale_message": "This issue has had no activity for {days} days. Is it still relevant? If so, please add an update; otherwise it may be closed.",
@@ -88,7 +89,7 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     for key, allowed in _ENUMS.items():
         if out[key] not in allowed:
             raise ValueError(f"policy.{key} must be one of {', '.join(allowed)}")
-    for key, lo, hi in (("window_days", 1, 3650), ("suggest_reviewers", 0, 10), ("max_diff_bytes", 1_000, 10_000_000), ("stale_days", 0, 3650), ("sync_hours", 0, 8760)):
+    for key, lo, hi in (("window_days", 1, 3650), ("suggest_reviewers", 0, 10), ("max_diff_bytes", 1_000, 10_000_000), ("stale_days", 0, 3650), ("sync_hours", 0, 8760), ("poll_minutes", 0, 1440)):
         if isinstance(out[key], bool) or not isinstance(out[key], int) or not lo <= out[key] <= hi:
             raise ValueError(f"policy.{key} must be an integer between {lo} and {hi}")
     rd = out["retention_days"]

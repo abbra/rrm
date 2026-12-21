@@ -28,6 +28,8 @@ from .policy import effective_verdict, filter_findings, matches_any, should_auto
 from .budget import BudgetExceeded
 from .github_app import installation_token
 from .triage import issue_to_forum_item, triage_comment, triage_issue
+from .intake import _process
+from .webhooks import WebhookEvent
 
 log = logging.getLogger("rrm.web.worker")
 
@@ -109,6 +111,7 @@ class Worker:
         self.db, self.root, self.poll_interval = db, Path(root), poll_interval
         self.retention_days, self.audit_retention_days = retention_days, audit_retention_days
         self.cleanup_interval, self._next_cleanup = cleanup_interval, 0.0
+        self._next_poll: dict[int, float] = {}
         self.backup_dir, self.backup_hours, self.backup_keep = backup_dir, backup_hours, backup_keep
         self._cleanup_lock = threading.Lock()
         self._next_beat = 0.0
@@ -174,6 +177,62 @@ class Worker:
             made += 1
         return made
 
+    def poll_due(self) -> int:
+        """Poll every project whose `poll_minutes` have passed (checked on each loop turn; cheap when nothing is due)."""
+        made = 0
+        now = time.monotonic()
+        for project in self.db.list_projects():
+            minutes = project["policy"]["poll_minutes"]
+            if not project["enabled"] or minutes <= 0 or now < self._next_poll.get(project["id"], 0.0):
+                continue
+            self._next_poll[project["id"]] = now + minutes * 60
+            if not self.db.lease(f"poll:{project['id']}", minutes * 60 * 0.9):
+                continue  # another instance sharing this data directory polls it
+            try:
+                made += self.poll_project(project)
+            except Exception as exc:  # a forge outage must not stop the others
+                log.warning("poll failed for %s: %s", project["slug"], exc)
+                self.db.audit("system", "poll_failed", f"{project['slug']}: {exc}"[:300])
+        return made
+
+    def poll_project(self, project: dict[str, Any]) -> int:
+        """List open PRs and issues and feed anything new through the same policy as a webhook.
+
+        The first poll of a project only records what is already open (no jobs), so enabling polling never floods the queue.
+        A PR is re-reviewed when its head commit changes; one a webhook already handled is baselined, not reviewed twice."""
+        policy, adapter, pid = project["policy"], project_adapter(project), project["id"]
+        first = not self.db.one("SELECT 1 FROM events WHERE project_id=? AND delivery_id LIKE 'poll:%'", (pid,))
+        made = 0
+
+        def feed(ev: WebhookEvent, baseline: bool) -> None:
+            nonlocal made
+            if baseline:
+                self.db.record_event(pid, ev.delivery_id, ev.kind, ev.action, ev.ref, "ignored", "poll baseline")
+            elif _process(self.db, project, ev).get("job_id"):
+                made += 1
+
+        if policy["review_prs"]:
+            for pr in adapter.list_open_prs():
+                polled = self.db.one("SELECT 1 FROM events WHERE project_id=? AND delivery_id LIKE ? ", (pid, f"poll:pr:{pr['ref']}:%"))
+                if polled and self.db.one("SELECT 1 FROM events WHERE project_id=? AND delivery_id=?", (pid, f"poll:pr:{pr['ref']}:{pr['version']}")):
+                    continue
+                handled = bool(self.db.one("SELECT 1 FROM events WHERE project_id=? AND kind='pull_request' AND ref=?", (pid, pr["ref"])))
+                ev = WebhookEvent("pull_request", "updated" if polled else "opened", f"poll:pr:{pr['ref']}:{pr['version']}", ref=pr["ref"],
+                                  title=pr["title"], author=pr["author"].lower(), labels=pr["labels"], draft=pr["draft"], raw_event="poll")
+                feed(ev, first or (handled and not polled))
+        if policy["triage_issues"]:
+            for it in adapter.fetch_issues(TopicClassifier(project_config(self.root, project).topic_rules), state="open", limit=100):
+                if self.db.one("SELECT 1 FROM events WHERE project_id=? AND kind='issue' AND ref=?", (pid, it.external_id)):
+                    continue
+                ev = WebhookEvent("issue", "opened", f"poll:issue:{it.external_id}", ref=it.external_id, title=it.title, author=it.author.lower(),
+                                  labels=list(it.labels), raw_event="poll", issue={
+                                      "external_id": it.external_id, "title": it.title, "author": it.author, "status": "open",
+                                      "created_at": it.created_at, "updated_at": it.updated_at, "url": it.url, "body": it.body, "labels": list(it.labels)})
+                feed(ev, first)
+        if first:  # a project with nothing open still gets its baseline marker
+            self.db.record_event(pid, "poll:start", "other", "other", "", "ignored", "polling started")
+        return made
+
     def nudge_stale(self) -> int:
         """Queue a reminder for each open issue idle longer than the project's stale_days (never auto-published)."""
         made = 0
@@ -232,6 +291,7 @@ class Worker:
                     self.db.heartbeat()
                     self.db.reap_orphans()
                 self._maybe_cleanup()
+                self.poll_due()
                 if self.run_once():
                     continue
             except Exception:  # keep the thread alive; the failing item has already been recorded

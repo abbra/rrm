@@ -168,6 +168,10 @@ class ForgeAdapter:
     def fetch_submission(self, pr_id: str, classifier: TopicClassifier) -> Submission:
         raise NotImplementedError
 
+    def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Open pull/merge requests over REST: `{ref, version (head commit), title, author, labels, draft}`."""
+        raise NotImplementedError
+
     def fetch_issues(self, classifier: TopicClassifier, *, state: str = "all", limit: int = 50) -> list[ForumItem]:
         raise NotImplementedError
 
@@ -309,6 +313,14 @@ class GitHubForgeAdapter(ForgeAdapter):
             head_ref=str((pr.get("head") or {}).get("ref") or ""),
             metadata={"forge": "github", "labels": labels, "number": pr.get("number", pr_id)},
         )
+
+    def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
+        per_page = min(limit, 100)
+        rows = _http_paged(lambda n: f"{self._api_base()}/repos/{self.repo}/pulls?state=open&per_page={per_page}&page={n}",
+                           self._api_headers(), limit, per_page)
+        return [{"ref": str(r["number"]), "version": str((r.get("head") or {}).get("sha") or ""), "title": str(r.get("title") or ""),
+                 "author": str((r.get("user") or {}).get("login") or ""), "draft": bool(r.get("draft")),
+                 "labels": [str(l.get("name")) for l in r.get("labels") or []]} for r in rows]
 
     def fetch_issues(self, classifier: TopicClassifier, *, state: str = "all", limit: int = 50) -> list[ForumItem]:
         if self._has_cli():
@@ -509,6 +521,15 @@ class GitLabForgeAdapter(ForgeAdapter):
             head_ref=str(mr.get("source_branch") or ""),
             metadata={"forge": "gitlab", "labels": labels, "iid": iid},
         )
+
+    def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
+        proj = urllib.parse.quote(self.repo, safe="")
+        per_page = min(limit, 100)
+        rows = _http_paged(lambda n: f"{self._api_base()}/projects/{proj}/merge_requests?state=opened&per_page={per_page}&page={n}",
+                           self._api_headers(), limit, per_page)
+        return [{"ref": str(r["iid"]), "version": str(r.get("sha") or ""), "title": str(r.get("title") or ""),
+                 "author": str((r.get("author") or {}).get("username") or ""), "draft": bool(r.get("draft") or r.get("work_in_progress")),
+                 "labels": [str(l) for l in r.get("labels") or []]} for r in rows]
 
     def fetch_issues(self, classifier: TopicClassifier, *, state: str = "all", limit: int = 50) -> list[ForumItem]:
         if self._has_cli():
@@ -740,6 +761,14 @@ class ForgejoForgeAdapter(ForgeAdapter):
             metadata={"forge": "forgejo", "via": "rest", "labels": labels, "number": pr.get("number", pr_id)},
         )
 
+    def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
+        per_page = min(limit, 50)
+        rows = _http_paged(lambda n: f"{self._api_base()}/repos/{self.repo}/pulls?state=open&limit={per_page}&page={n}",
+                           self._api_headers(), limit, per_page)
+        return [{"ref": str(r["number"]), "version": str((r.get("head") or {}).get("sha") or ""), "title": str(r.get("title") or ""),
+                 "author": str((r.get("user") or {}).get("login") or ""), "draft": bool(r.get("draft")),
+                 "labels": [str(l.get("name")) for l in r.get("labels") or []]} for r in rows]
+
     def fetch_issues(self, classifier: TopicClassifier, *, state: str = "all", limit: int = 50) -> list[ForumItem]:
         if self._has_cli() and not (self.token and self.repo):
             cmd = ["fj", *self._fj_global_flags(), "issue", "search", "--state", state]
@@ -920,6 +949,15 @@ class BitbucketForgeAdapter(ForgeAdapter):
             head_ref=str(((pr.get("source") or {}).get("branch") or {}).get("name") or ""),
             metadata={"forge": "bitbucket", "via": "rest", "labels": [], "number": pr.get("id", pr_id)},
         )
+
+    def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
+        self._need_repo()
+        per_page = min(limit, 50)
+        rows = _http_paged(lambda n: f"{self._api_base()}/repositories/{self.repo}/pullrequests?state=OPEN&pagelen={per_page}&page={n}",
+                           self._api_headers(), limit, per_page, unwrap="values")
+        return [{"ref": str(r["id"]), "version": str(((r.get("source") or {}).get("commit") or {}).get("hash") or ""),
+                 "title": str(r.get("title") or ""), "author": str((r.get("author") or {}).get("nickname") or ""),
+                 "draft": bool(r.get("draft")), "labels": []} for r in rows]
 
     @bitbucket_issues_gone
     def fetch_issues(self, classifier: TopicClassifier, *, state: str = "all", limit: int = 50) -> list[ForumItem]:
