@@ -1,0 +1,279 @@
+"""Tests for the web backend: auth, webhook intake, review/triage queueing, approval and publishing."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from rrm.ingestors import parse_diff_submission
+from rrm.topics import TopicClassifier
+from rrm.web import worker as worker_mod
+from rrm.web.db import WebDB
+from rrm.web.policy import normalize_policy
+from rrm.web.server import App, make_server
+from rrm.web.worker import Worker
+
+BAD_DIFF = """\
+diff --git a/src/auth/session.py b/src/auth/session.py
+--- a/src/auth/session.py
++++ b/src/auth/session.py
+@@ -1,2 +1,7 @@
+ def load_session(raw):
++    try:
++        return eval(raw)
++    except:
++        return None
+"""
+
+
+class FakeAdapter:
+    """Records forge writes instead of calling a forge."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Any]] = []
+        self.fail_labels = False
+
+    def fetch_submission(self, pr_id: str, classifier: TopicClassifier):
+        return parse_diff_submission(BAD_DIFF, classifier, title="auth: loader", author_name="alice",
+                                     author_email="alice@example.com", submission_id=f"github-pr-{pr_id}")
+
+    def post_review_body(self, pr_id, body, verdict="comment"):
+        self.calls.append(("review", (pr_id, verdict, body)))
+        return {"id": 1}
+
+    def post_issue_comment(self, issue_id, body):
+        self.calls.append(("comment", (issue_id, body)))
+        return {"id": 2}
+
+    def add_issue_labels(self, issue_id, labels):
+        if self.fail_labels:
+            raise RuntimeError("labels API down")
+        self.calls.append(("labels", (issue_id, labels)))
+        return {}
+
+    def close_issue(self, issue_id):
+        self.calls.append(("close", issue_id))
+        return {}
+
+
+class Harness:
+    def __init__(self, tmp: Path) -> None:
+        self.db = WebDB(tmp / "web.db")
+        self.app = App(self.db, tmp)
+        self.worker = Worker(self.db, tmp)
+        self.srv = make_server(self.app, "127.0.0.1", 0)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        self.cookie = ""
+
+    def req(self, method: str, path: str, body: Any = None, *, headers: dict[str, str] | None = None, raw: bytes | None = None,
+            csrf: bool = True) -> tuple[int, dict[str, Any]]:
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+        h = dict(headers or {})
+        if csrf:
+            h["X-Requested-With"] = "rrm"
+        if self.cookie:
+            h["Cookie"] = self.cookie
+        r = urllib.request.Request(self.base + path, data=data, method=method, headers=h)
+        try:
+            resp = urllib.request.urlopen(r)
+        except urllib.error.HTTPError as e:
+            resp = e
+        sc = resp.headers.get("Set-Cookie")
+        if sc and "Max-Age=0" not in sc:
+            self.cookie = sc.split(";")[0]
+        return resp.status, json.loads(resp.read() or b"{}")
+
+    def login(self) -> None:
+        self.db.create_user("admin", "correct horse")
+        assert self.req("POST", "/api/login", {"username": "admin", "password": "correct horse"})[0] == 200
+
+    def hook(self, project: dict[str, Any], event: str, payload: dict[str, Any], delivery: str, *, secret: str | None = None):
+        body = json.dumps(payload).encode()
+        sig = hmac.new((secret or project["webhook_secret"]).encode(), body, hashlib.sha256).hexdigest()
+        return self.req("POST", f"/hooks/{project['slug']}", raw=body, csrf=False, headers={
+            "X-GitHub-Event": event, "X-GitHub-Delivery": delivery, "X-Hub-Signature-256": f"sha256={sig}"})
+
+    def drain(self) -> None:
+        while self.worker.run_once():
+            pass
+
+    def close(self) -> None:
+        self.srv.shutdown()
+        self.db.close()
+
+
+@pytest.fixture
+def web(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    h = Harness(tmp_path)
+    h.adapter = FakeAdapter()  # type: ignore[attr-defined]
+    monkeypatch.setattr(worker_mod, "project_adapter", lambda project: h.adapter)  # type: ignore[attr-defined]
+    h.login()
+    yield h
+    h.close()
+
+
+def make_project(web: Harness, **policy: Any) -> dict[str, Any]:
+    status, p = web.req("POST", "/api/projects", {"slug": "demo", "name": "Demo", "forge": "github",
+                                                   "repo": "acme/demo", "policy": policy})
+    assert status == 200, p
+    return p
+
+
+def issue_payload(number: int, title: str, body: str, created: str) -> dict[str, Any]:
+    return {"action": "opened", "issue": {"number": number, "title": title, "body": body, "state": "open",
+                                          "user": {"login": "reporter"}, "labels": [], "created_at": created,
+                                          "updated_at": created, "html_url": f"https://example.test/issues/{number}"}}
+
+
+def pr_payload(number: int = 7, action: str = "opened") -> dict[str, Any]:
+    return {"action": action, "number": number, "pull_request": {"number": number, "title": "auth: loader",
+                                                                  "user": {"login": "alice"}, "labels": [], "draft": False}}
+
+
+def test_auth_and_csrf_guards(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    try:
+        assert h.req("GET", "/api/projects")[0] == 401
+        # setup is only possible with the one-time token
+        assert h.app.setup_token
+        assert h.req("POST", "/api/setup", {"token": "nope", "username": "a", "password": "longenough"})[0] == 403
+        ok, _ = h.req("POST", "/api/setup", {"token": h.app.setup_token, "username": "root", "password": "longenough"})
+        assert ok == 200 and h.app.setup_token == ""
+        assert h.req("GET", "/api/projects")[0] == 200
+        # mutating requests without the custom header are refused even with a valid session
+        assert h.req("POST", "/api/projects", {"slug": "x"}, csrf=False)[0] == 403
+        assert h.req("POST", "/api/logout")[0] == 200
+        h.cookie = ""
+        assert h.req("POST", "/api/login", {"username": "root", "password": "wrong-pass"})[0] == 401
+    finally:
+        h.close()
+
+
+def test_webhook_signature_and_replay(web: Harness) -> None:
+    p = make_project(web)
+    assert web.hook(p, "pull_request", pr_payload(), "d1", secret="not-the-secret-123")[0] == 401
+    status, out = web.hook(p, "pull_request", pr_payload(), "d1")
+    assert status == 200 and out["status"] == "queued"
+    assert web.hook(p, "pull_request", pr_payload(), "d1")[1]["status"] == "duplicate"
+    # a second push to the same PR while the first job is still queued reuses that job
+    again = web.hook(p, "pull_request", pr_payload(action="synchronize"), "d2")[1]
+    assert again["job_id"] == out["job_id"]
+
+
+def test_pr_review_queue_approve_and_publish(web: Harness) -> None:
+    p = make_project(web, allowed_verdicts=["comment"])  # bot may not request changes
+    web.hook(p, "pull_request", pr_payload(), "d1")
+    web.drain()
+    _, page = web.req("GET", "/api/outbox?status=pending")
+    assert page["total"] == 1
+    item = page["items"][0]
+    assert item["kind"] == "pr_review" and item["verdict"] == "comment"  # heuristic says request_changes
+    assert web.adapter.calls == []  # nothing published before approval
+
+    _, edited = web.req("PUT", f"/api/outbox/{item['id']}", {"body": "Edited by admin"})
+    assert edited["body"] == "Edited by admin"
+    assert web.req("POST", f"/api/outbox/{item['id']}/approve")[1]["status"] == "approved"
+    assert web.req("POST", f"/api/outbox/{item['id']}/approve")[0] == 409  # cannot double-approve
+    web.drain()
+    assert web.adapter.calls == [("review", ("7", "comment", "Edited by admin"))]
+    assert web.req("GET", f"/api/outbox/{item['id']}")[1]["status"] == "published"
+    assert web.req("PUT", f"/api/outbox/{item['id']}", {"body": "late"})[0] == 409
+
+
+def test_drop_and_supersede_on_new_push(web: Harness) -> None:
+    p = make_project(web)
+    web.hook(p, "pull_request", pr_payload(), "d1")
+    web.drain()
+    web.hook(p, "pull_request", pr_payload(action="synchronize"), "d2")
+    web.drain()
+    _, allq = web.req("GET", "/api/outbox?status=all")
+    assert sorted(i["status"] for i in allq["items"]) == ["dropped", "pending"]  # the stale review was superseded
+    pending = next(i for i in allq["items"] if i["status"] == "pending")
+    assert web.req("POST", f"/api/outbox/{pending['id']}/drop")[1]["status"] == "dropped"
+    web.drain()
+    assert web.adapter.calls == []
+
+
+def test_auto_publish_respects_verdict_policy(web: Harness) -> None:
+    # heuristic review of BAD_DIFF is request_changes: not in auto_publish_verdicts, so it must wait for a human
+    p = make_project(web, publish={"pr_review": "auto", "issue_triage": "manual"})
+    web.hook(p, "pull_request", pr_payload(), "d1")
+    web.drain()
+    assert web.req("GET", "/api/outbox?status=pending")[1]["total"] == 1
+    assert web.adapter.calls == []
+    web.req("PUT", "/api/projects/%d" % p["id"], {"policy": {"publish": {"pr_review": "auto", "issue_triage": "manual"},
+                                                           "auto_publish_verdicts": ["request_changes"]}})
+    web.hook(p, "pull_request", pr_payload(), "d3")
+    web.drain()
+    assert [c[0] for c in web.adapter.calls] == ["review"]
+
+
+def test_duplicate_issue_triage_publishes_comment_label_and_close(web: Harness) -> None:
+    p = make_project(web, duplicate_action="comment_close", duplicate_threshold=0.5)
+    first = issue_payload(1, "Crash when parsing empty config file", "App crashes with KeyError when config.toml is empty.", "2026-12-01T10:00:00+00:00")
+    second = issue_payload(2, "Crash parsing empty config file", "KeyError crash when the config.toml file is empty.", "2026-12-02T10:00:00+00:00")
+    web.hook(p, "issues", first, "i1")
+    web.drain()
+    assert web.req("GET", "/api/outbox?status=all")[1]["total"] == 0  # nothing to say about the first report
+    web.hook(p, "issues", second, "i2")
+    web.drain()
+    _, page = web.req("GET", "/api/outbox?status=pending")
+    assert page["total"] == 1
+    item = page["items"][0]
+    assert item["duplicate_of"] == "1" and item["close"] is True and "duplicate" in item["labels"]
+    detail = web.req("GET", f"/api/outbox/{item['id']}")[1]["detail"]
+    assert detail["candidates"][0]["external_id"] == "1"
+
+    web.req("POST", f"/api/outbox/{item['id']}/approve")
+    web.drain()
+    assert [c[0] for c in web.adapter.calls] == ["comment", "labels", "close"]
+    assert "#1" in web.adapter.calls[0][1][1]
+
+
+def test_failed_publish_retry_does_not_repeat_completed_steps(web: Harness) -> None:
+    p = make_project(web, duplicate_action="comment_label", duplicate_threshold=0.5)
+    for n, day in ((1, "01"), (2, "02")):
+        web.hook(p, "issues", issue_payload(n, "Login button unresponsive on Safari", "Clicking login does nothing in Safari 17.", f"2026-12-{day}T10:00:00+00:00"), f"i{n}")
+        web.drain()
+    item = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
+    web.adapter.fail_labels = True
+    web.req("POST", f"/api/outbox/{item['id']}/approve")
+    web.drain()
+    failed = web.req("GET", f"/api/outbox/{item['id']}")[1]
+    assert failed["status"] == "failed" and "labels API down" in failed["error"]
+    web.adapter.fail_labels = False
+    assert web.req("POST", f"/api/outbox/{item['id']}/requeue")[1]["status"] == "approved"
+    web.drain()
+    assert [c[0] for c in web.adapter.calls] == ["comment", "labels"]  # the comment was posted exactly once
+
+
+def test_ignored_authors_and_drafts_create_no_jobs(web: Harness) -> None:
+    p = make_project(web, ignore_authors=["alice"])
+    status, out = web.hook(p, "pull_request", pr_payload(), "d1")
+    assert out["status"] == "ignored" and "alice" in out["reason"]
+    assert web.req("GET", "/api/jobs")[1]["total"] == 0
+    events = web.req("GET", "/api/events")[1]
+    assert events["items"][0]["status"] == "ignored"
+
+
+def test_policy_validation_and_secret_masking(web: Harness) -> None:
+    status, err = web.req("POST", "/api/projects", {"slug": "bad", "forge": "github", "repo": "a/b",
+                                                    "policy": {"duplicate_threshold": 3}})
+    assert status == 400 and "duplicate_threshold" in err["error"]
+    _, p = web.req("POST", "/api/projects", {"slug": "sec", "forge": "gitlab", "repo": "g/p", "token": "glpat-secret",
+                                             "llm": {"provider": "openai", "api_key": "sk-secret"}})
+    assert p["has_token"] and p["llm"]["has_api_key"]
+    assert "glpat-secret" not in json.dumps(p) and "sk-secret" not in json.dumps(p)
+    _, upd = web.req("PUT", f"/api/projects/{p['id']}", {"name": "Renamed"})  # omitted secrets are kept
+    assert upd["has_token"] and upd["name"] == "Renamed"
+    with pytest.raises(ValueError):
+        normalize_policy({"nope": 1})
