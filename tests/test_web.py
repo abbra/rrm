@@ -2678,3 +2678,74 @@ def test_request_id_is_echoed_and_follows_a_webhook_into_its_job(web: Harness) -
     finally:
         root.removeHandler(h)
     assert any(s.startswith("trace-42 started review_pr") for s in seen)
+
+
+# ---- LDAP sign-in ----
+def _fake_directory(users: dict[str, tuple[str, list[str]]]):
+    """A one-shot-per-connection LDAP server: simple bind plus a base search for memberOf."""
+    import socket
+    from rrm.web import ldapauth as L
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+
+    def reply(mid: int, op: bytes) -> bytes:
+        return L._tlv(0x30, L._int(mid) + op)
+
+    def serve() -> None:
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                try:
+                    dn = ""
+                    while True:
+                        tag, body = L._read_message(conn)
+                        mid = 0
+                        if tag == 0x60:
+                            parts = L.children(body)
+                            dn, pw = parts[1][1].decode(), parts[2][1].decode()
+                            ok = dn in users and users[dn][0] == pw
+                            code = 0 if ok else 49
+                            conn.sendall(reply(2, L._tlv(0x61, L._int(code, 0x0A) + L._str("") + L._str(""))))
+                        elif tag == 0x63:
+                            vals = b"".join(L._str(g) for g in users[dn][1])
+                            attr = L._tlv(0x30, L._str("memberOf") + L._tlv(0x31, vals))
+                            entry = L._tlv(0x64, L._str(dn) + L._tlv(0x30, attr))
+                            conn.sendall(reply(3, entry) + reply(3, L._tlv(0x65, L._int(0, 0x0A) + L._str("") + L._str(""))))
+                        else:
+                            break
+                except Exception:
+                    pass
+
+    threading.Thread(target=serve, daemon=True).start()
+    return srv
+
+
+def test_ldap_login_maps_groups_and_never_takes_over_local_accounts(web: Harness) -> None:
+    from rrm.web.ldapauth import LDAP, escape_dn
+
+    users = {"uid=ann,ou=p": ("ann-pass", ["cn=ops,ou=g", "CN=Rrm-Admins,ou=g"]), "uid=bob,ou=p": ("bob-pass", [])}
+    srv = _fake_directory(users)
+    web.app.ldap = LDAP(f"ldap://127.0.0.1:{srv.getsockname()[1]}", "uid={user},ou=p", role_map={"cn=rrm-admins,ou=g": "admin"})
+
+    def login(name: str, pw: str) -> int:
+        web.cookie = ""
+        return web.req("POST", "/api/login", {"username": name, "password": pw})[0]
+
+    assert login("ann", "ann-pass") == 200
+    assert web.db.one("SELECT role FROM users WHERE username='ann'")["role"] == "admin"
+    assert login("bob", "bob-pass") == 200
+    assert web.db.one("SELECT role FROM users WHERE username='bob'")["role"] == "viewer"
+    assert login("ann", "wrong") == 401
+    assert login("nobody", "x") == 401
+    assert login("bob", "") == 401  # an empty password must not be an anonymous bind
+    # "admin" is a local account: the directory is never consulted for it, even with a matching directory password
+    users["uid=admin,ou=p"] = ("directory-pass", [])
+    assert login("admin", "directory-pass") == 401
+    assert login("admin", "correct horse") == 200
+    assert escape_dn("a,uid=root") == "a\\,uid\\=root"
+    srv.close()
