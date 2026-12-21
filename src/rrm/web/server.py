@@ -754,9 +754,13 @@ class App:
             raise ApiError(400, "unknown project")
         try:
             target = validate_target(kind, str(b.get("target") or old.get("target", "")))
-            secret = str(b.get("secret") or old.get("secret", "")) if kind == "webhook" else ""
+            secret = str(b.get("secret") or old.get("secret", "")) if kind in ("webhook", "jira", "linear") else ""
             if kind == "webhook" and len(secret) < 16:
                 raise ValueError("a webhook channel needs a signing secret of at least 16 characters")
+            if kind == "jira" and ":" not in secret:
+                raise ValueError("a Jira channel needs the secret email:api-token")
+            if kind == "linear" and not secret:
+                raise ValueError("a Linear channel needs the API key as secret")
             saved = self.db.save_channel({"name": name, "kind": kind, "target": target, "events": events, "secret": secret,
                                           "project_id": project_id, "enabled": bool(b.get("enabled", old.get("enabled", True)))},
                                          int(cid) if cid else None)

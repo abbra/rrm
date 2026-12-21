@@ -1528,7 +1528,7 @@ async function viewChannels() {
       }),
     }, h('h2', null, 'Add channel'),
     h('p', { class: 'muted' }, 'Slack: incoming-webhook URL. Webhook: any URL, receives signed JSON. Email needs RRM_SMTP_HOST (and optionally _PORT, _FROM, _USER, _PASSWORD, _SECURITY) in the server environment.'),
-    h('div', { class: 'fields' }, field('Name', name), field('Kind', kind), field('Target', target), field('Signing secret', secret, 'Webhook kind only: each POST carries X-RRM-Signature: sha256=<hmac of the body>.'), field('Project', proj)),
+    h('div', { class: 'fields' }, field('Name', name), field('Kind', kind), field('Target', target), field('Signing secret', secret, 'Webhook: each POST carries X-RRM-Signature: sha256=<hmac of the body>. Jira: email:api-token (target https://site.atlassian.net/KEY, creates a Task per event). Linear: API key (target is the team id, creates an issue per event).'), field('Project', proj)),
     h('fieldset', null, h('legend', null, 'Events'), events.map(([e, cb]) => checkField(e, cb))),
     h('button', { type: 'submit', class: 'btn primary' }, 'Add channel')));
 }

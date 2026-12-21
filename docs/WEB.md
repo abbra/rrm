@@ -495,3 +495,7 @@ The forge token, webhook secret and LLM API key may be references instead of val
 ## Slack buttons
 
 With `RRM_SLACK_SIGNING_SECRET` set (the Slack app's signing secret), `outbox_pending` messages to Slack channels carry **Approve** and **Drop** buttons. Set the app's Interactivity request URL to `<public-url>/integrations/slack`. Requests are verified by signature and timestamp (5 minutes). The Slack username must equal an rrm username with at least the approver role on the project; quorum rules apply. Not tested against a real Slack workspace.
+
+## Jira and Linear
+
+Channel kinds `jira` and `linear` create a ticket for every event the channel subscribes to (typically `escalated`, `sla_breach`, `job_failed`). Jira: target `https://site.atlassian.net/PROJECTKEY`, secret `email:api-token` (Jira Cloud, REST v2, issue type Task). Linear: target is the team id, secret the API key. One-way: tickets are not synced back, and nothing prevents duplicates when an event repeats. Not tested against live Jira or Linear.

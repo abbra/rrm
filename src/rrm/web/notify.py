@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
 import logging
 import os
 import queue
+import re
 import threading
 import time
 import urllib.error
@@ -21,7 +23,7 @@ from . import mail
 log = logging.getLogger("rrm.web.notify")
 
 EVENTS = ("outbox_pending", "published", "publish_failed", "job_failed", "sla_breach", "escalated", "digest")
-KINDS = ("slack", "email", "webhook")
+KINDS = ("slack", "email", "webhook", "jira", "linear")
 TIMEOUT = 10
 RETRY_DELAYS = (5.0, 30.0, 300.0)
 
@@ -33,6 +35,13 @@ def validate_target(kind: str, target: str) -> str:
             urlguard.check(target, resolve=False)
         except ValueError as exc:
             raise ValueError(f"a {'Slack channel needs an incoming-webhook URL' if kind == 'slack' else 'webhook channel needs a URL'} (https://...): {exc}") from None
+    if kind == "jira":  # https://example.atlassian.net/PROJECTKEY
+        m = re.fullmatch(r"(https://[^/\s]+)/([A-Za-z][A-Za-z0-9_]{1,19})", target)
+        if not m:
+            raise ValueError("a Jira channel target looks like https://example.atlassian.net/PROJECTKEY")
+        urlguard.check(m.group(1), resolve=False)
+    if kind == "linear" and not re.fullmatch(r"[\w-]{8,64}", target):
+        raise ValueError("a Linear channel target is the team id")
     if kind == "email" and not all("@" in a and " " not in a for a in target.split(",")):
         raise ValueError("an email channel needs one or more comma-separated addresses")
     return target
@@ -71,11 +80,26 @@ def _send_slack(ch: dict[str, Any], subject: str, text: str, data: dict[str, Any
         pass
 
 
+def _send_jira(ch: dict[str, Any], subject: str, text: str, data: dict[str, Any]) -> None:
+    """Creates a Task. target `https://site/KEY`, secret `email:api-token` (Jira Cloud basic auth)."""
+    base, key = ch["target"].rsplit("/", 1)
+    fields = {"project": {"key": key}, "summary": subject[:250], "description": text[:30000], "issuetype": {"name": "Task"}}
+    auth = base64.b64encode(ch["secret"].encode()).decode()
+    _post(f"{base}/rest/api/2/issue", json.dumps({"fields": fields}).encode(), {"Authorization": f"Basic {auth}"})
+
+
+def _send_linear(ch: dict[str, Any], subject: str, text: str, data: dict[str, Any]) -> None:
+    """Creates an issue in the team (target = team id, secret = personal API key)."""
+    q = "mutation($t: String!, $d: String!, $i: String!) { issueCreate(input: {teamId: $t, title: $i, description: $d}) { success } }"
+    _post("https://api.linear.app/graphql", json.dumps({"query": q, "variables": {"t": ch["target"], "i": subject[:250], "d": text[:30000]}}).encode(),
+          {"Authorization": ch["secret"]})
+
+
 def _send_email(ch: dict[str, Any], subject: str, text: str, data: dict[str, Any]) -> None:
     mail.send([ch["target"]], subject, text)
 
 
-SENDERS = {"slack": _send_slack, "email": _send_email, "webhook": _send_webhook}
+SENDERS = {"slack": _send_slack, "email": _send_email, "webhook": _send_webhook, "jira": _send_jira, "linear": _send_linear}
 
 
 class Notifier:
