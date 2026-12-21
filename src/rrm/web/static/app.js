@@ -679,15 +679,16 @@ function memoryPanel(id) {
 
 // ---------------------------------------------------------------- jobs & events
 async function viewJobs(q) {
-  const tab = q.get('tab') === 'events' ? 'events' : 'jobs';
+  const tab = ['events', 'deliveries'].includes(q.get('tab')) ? q.get('tab') : 'jobs';
   const status = tab === 'jobs' ? q.get('status') || '' : '';
+  const outcome = tab === 'deliveries' ? q.get('outcome') || '' : '';
   const project = q.get('project') || '';
   const offset = +q.get('offset') || 0;
   const projects = (await api('GET', '/api/projects')).items;
   const psel = sel([['', 'All projects'], ...projects.map((p) => [p.id, p.name || p.slug])], project,
     { onchange: (e) => go('jobs', { tab, status, project: e.target.value }) });
-  const d = await api('GET', `/api/${tab}${qs({ status, project_id: project, limit: LIMIT, offset })}`);
-  const nextPage = (o) => go('jobs', { tab, status, project, offset: o });
+  const d = await api('GET', `/api/${tab}${qs({ status, outcome, project_id: project, limit: LIMIT, offset })}`);
+  const nextPage = (o) => go('jobs', { tab, status, outcome, project, offset: o });
 
   const content = tab === 'jobs'
     ? table(['ID', 'Project', 'Kind', 'Ref', 'Status', 'Attempts', 'Error', 'Created', 'Finished', ''], d.items.map((j) => [
@@ -699,15 +700,22 @@ async function viewJobs(q) {
         await route();
       }, 'small'),
     ]), 'No jobs.')
-    : eventRows(d.items, true);
+    : tab === 'events' ? eventRows(d.items, true)
+    : table(['Received', 'Project', 'Event', 'Outcome', 'HTTP', 'Reason', 'Delivery', 'From', 'Bytes'], d.items.map((x) => [
+      when(x.received_at), x.project_slug, x.event, statusBadge(x.outcome), x.http_status, x.reason,
+      h('code', null, x.delivery_id), x.ip, x.size,
+    ]), 'No webhook deliveries yet. Add the webhook on the forge, then use its "redeliver" or ping button.');
 
   return h('div', null, h('h1', null, 'Jobs & events'),
     h('div', { class: 'tabs' },
       h('a', { href: '#/jobs', 'aria-current': tab === 'jobs' ? 'page' : null }, 'Jobs'),
-      h('a', { href: '#/jobs?tab=events', 'aria-current': tab === 'events' ? 'page' : null }, 'Events')),
+      h('a', { href: '#/jobs?tab=events', 'aria-current': tab === 'events' ? 'page' : null }, 'Events'),
+      h('a', { href: '#/jobs?tab=deliveries', 'aria-current': tab === 'deliveries' ? 'page' : null }, 'Deliveries')),
     h('div', { class: 'filters' },
       tab === 'jobs' && h('label', null, 'Status', sel([['', 'All'], 'queued', 'running', 'done', 'failed'], status,
         { onchange: (e) => go('jobs', { tab, status: e.target.value, project }) })),
+      tab === 'deliveries' && h('label', null, 'Outcome', sel([['', 'All'], 'queued', 'ignored', 'duplicate', 'rejected'], outcome,
+        { onchange: (e) => go('jobs', { tab, outcome: e.target.value, project }) })),
       h('label', null, 'Project', psel)),
     content, pager(d.total, offset, nextPage));
 }

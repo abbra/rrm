@@ -59,6 +59,15 @@ _PR_ACTIONS = {"opened": "opened", "reopened": "reopened", "synchronize": "updat
 _ISSUE_ACTIONS = {"opened": "opened", "reopened": "reopened", "edited": "edited", "closed": "closed"}
 
 
+def delivery_meta(headers: Mapping[str, str]) -> tuple[str, str]:
+    """(event name, delivery id) from forge headers, best effort; used to log deliveries that fail verification."""
+    h = {k.lower(): v for k, v in headers.items()}
+    event = h.get("x-github-event") or h.get("x-forgejo-event") or h.get("x-gitea-event") or h.get("x-gitlab-event") or ""
+    delivery = (h.get("x-github-delivery") or h.get("x-forgejo-delivery") or h.get("x-gitea-delivery")
+                or h.get("x-gitlab-event-uuid") or "")
+    return event, delivery
+
+
 def parse_event(forge: str, headers: Mapping[str, str], body: bytes) -> WebhookEvent:
     """Normalise a verified delivery. Unsupported event types become kind='other' (ignored upstream)."""
     h = {k.lower(): v for k, v in headers.items()}

@@ -19,7 +19,7 @@ from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
 from .db import OUTBOX_STATUSES, WebDB, now_iso
 from .intake import handle_webhook
-from .webhooks import WebhookError
+from .webhooks import WebhookError, delivery_meta
 from .worker import Worker, project_adapter, project_config
 
 log = logging.getLogger("rrm.web")
@@ -128,6 +128,7 @@ class App:
         r("GET", "/api/jobs", self.jobs_list)
         r("POST", r"/api/jobs/(\d+)/retry", self.job_retry)
         r("GET", "/api/events", self.events_list)
+        r("GET", "/api/deliveries", self.deliveries_list)
         r("GET", "/api/users", lambda c: {"items": self.db.q("SELECT id, username, created_at FROM users ORDER BY id"),
                                           "me": c.user["username"]})
         r("POST", "/api/users", self.user_create)
@@ -377,11 +378,26 @@ class App:
         p = self.db.get_project_by_slug(slug)
         if not p:
             raise ApiError(404, "unknown project")
+        event, delivery = delivery_meta(c.headers)
+        size = _int(c.headers.get("Content-Length"), 0, 0, 10**12)
         try:
-            return handle_webhook(self.db, p, c.headers, c.body(MAX_HOOK_BODY))
-        except WebhookError as exc:
-            log.warning("webhook for %s rejected: %s", slug, exc)
-            raise ApiError(exc.status, str(exc)) from None
+            result = handle_webhook(self.db, p, c.headers, c.body(MAX_HOOK_BODY))
+        except (WebhookError, ApiError) as exc:
+            status, msg = exc.status, str(exc) if isinstance(exc, WebhookError) else exc.message
+            log.warning("webhook for %s rejected: %s", slug, msg)
+            self.db.log_delivery(p["id"], delivery, event, "rejected", status, msg, c.ip, size)
+            raise ApiError(status, msg) from None
+        self.db.log_delivery(p["id"], delivery, event, result["status"], 200, result.get("reason", ""), c.ip, size)
+        return result
+
+    def deliveries_list(self, c: "Request") -> dict[str, Any]:
+        where, params = self._filters(c)
+        outcome = c.query.get("outcome", "")
+        if outcome and outcome != "all":
+            where.append("x.outcome = ?")
+            params.append(outcome)
+        return self._page("deliveries", where, params, c,
+                          "x.*, (SELECT slug FROM projects WHERE id = x.project_id) AS project_slug", "x.id DESC")
 
 
 class Request:

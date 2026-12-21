@@ -311,3 +311,46 @@ def test_publish_through_real_github_adapter_against_mock_forge(tmp_path: Path) 
     finally:
         h.close()
         mock.srv.shutdown()
+
+
+def test_delivery_log_records_accepted_replayed_and_rejected(web: Harness) -> None:
+    p = make_project(web)
+    web.hook(p, "pull_request", pr_payload(), "d1")
+    web.hook(p, "pull_request", pr_payload(), "d1")  # redelivery
+    web.hook(p, "pull_request", pr_payload(), "d2", secret="wrong-secret-value")
+    web.hook(p, "push", {"ref": "refs/heads/main"}, "d3")
+    status, page = web.req("GET", "/api/deliveries")
+    assert status == 200 and page["total"] == 4
+    rows = {r["delivery_id"]: r for r in page["items"]}  # newest first
+    assert [r["delivery_id"] for r in page["items"]] == ["d3", "d2", "d1", "d1"]
+    assert (rows["d2"]["outcome"], rows["d2"]["http_status"]) == ("rejected", 401)
+    assert rows["d2"]["event"] == "pull_request" and rows["d2"]["project_slug"] == "demo"
+    assert rows["d3"]["outcome"] == "ignored" and rows["d3"]["http_status"] == 200
+    assert sorted(r["outcome"] for r in page["items"] if r["delivery_id"] == "d1") == ["duplicate", "queued"]
+    assert web.req("GET", "/api/deliveries?outcome=rejected")[1]["total"] == 1
+    assert web.req("GET", "/api/deliveries?project_id=999")[1]["total"] == 0
+    web.cookie = ""
+    assert web.req("GET", "/api/deliveries")[0] == 401
+
+
+def test_delivery_log_is_bounded_and_never_stores_payload(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm.web import db as dbmod
+
+    monkeypatch.setattr(dbmod, "DELIVERY_KEEP", 3)
+    p = make_project(web)
+    for i in range(6):
+        web.hook(p, "pull_request", pr_payload(), f"d{i}")
+    page = web.req("GET", "/api/deliveries")[1]
+    assert [r["delivery_id"] for r in page["items"]] == ["d5", "d4", "d3"]
+    assert set(page["items"][0]) == {"id", "project_id", "delivery_id", "event", "outcome", "http_status", "reason",
+                                     "ip", "size", "received_at", "project_slug"}
+
+
+def test_oversized_webhook_is_logged_as_rejected(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm.web import server
+
+    monkeypatch.setattr(server, "MAX_HOOK_BODY", 10)
+    p = make_project(web)
+    assert web.hook(p, "pull_request", pr_payload(), "big")[0] == 413
+    row = web.req("GET", "/api/deliveries")[1]["items"][0]
+    assert (row["outcome"], row["http_status"]) == ("rejected", 413)

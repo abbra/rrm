@@ -19,6 +19,7 @@ SESSION_TTL = timedelta(days=7)
 SLUG_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-")
 FORGES = ("github", "gitlab", "forgejo")
 OUTBOX_STATUSES = ("pending", "approved", "publishing", "published", "dropped", "failed")
+DELIVERY_KEEP = 500
 MAX_ATTEMPTS = 3
 
 SCHEMA = """
@@ -37,6 +38,12 @@ CREATE TABLE IF NOT EXISTS events (
     delivery_id TEXT NOT NULL, kind TEXT NOT NULL, action TEXT NOT NULL DEFAULT '', ref TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', received_at TEXT NOT NULL,
     UNIQUE(project_id, delivery_id));
+CREATE TABLE IF NOT EXISTS deliveries (
+    id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    delivery_id TEXT NOT NULL DEFAULT '', event TEXT NOT NULL DEFAULT '', outcome TEXT NOT NULL,
+    http_status INTEGER NOT NULL, reason TEXT NOT NULL DEFAULT '', ip TEXT NOT NULL DEFAULT '',
+    size INTEGER NOT NULL DEFAULT 0, received_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_deliveries_project ON deliveries(project_id, id);
 CREATE TABLE IF NOT EXISTS jobs (
     id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     kind TEXT NOT NULL, ref TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL DEFAULT '{}',
@@ -264,6 +271,16 @@ class WebDB:
             return True
         except sqlite3.IntegrityError:
             return False
+
+    def log_delivery(self, project_id: int, delivery_id: str, event: str, outcome: str, http_status: int,
+                     reason: str, ip: str, size: int) -> None:
+        """Record one webhook HTTP delivery (also rejected ones); keeps the newest DELIVERY_KEEP per project."""
+        self.x("INSERT INTO deliveries(project_id, delivery_id, event, outcome, http_status, reason, ip, size, received_at) "
+               "VALUES (?,?,?,?,?,?,?,?,?)",
+               (project_id, delivery_id[:128], event[:64], outcome, http_status, reason[:500], ip, size, now_iso()))
+        self.x("DELETE FROM deliveries WHERE project_id=? AND id <= "
+               "(SELECT id FROM deliveries WHERE project_id=? ORDER BY id DESC LIMIT 1 OFFSET ?)",
+               (project_id, project_id, DELIVERY_KEEP))
 
     # ---- jobs --------------------------------------------------------------------
     def enqueue_job(self, project_id: int, kind: str, ref: str = "", payload: dict[str, Any] | None = None) -> int:

@@ -26,6 +26,8 @@ Listen on 127.0.0.1 and put a TLS reverse proxy in front; the server speaks plai
 Then add a webhook on the forge pointing to `<public-url>/hooks/<slug>` with the shown secret (GitHub/Forgejo: content type JSON, events *Pull requests* and *Issues*; GitLab: *Merge request* and *Issue* events, secret token). Deliveries are authenticated by HMAC-SHA256 (GitLab: token compare) and de-duplicated by delivery id.
 *Sync* queues an import of existing issues so that duplicate detection has history.
 
+`GET /healthz` answers without authentication (the Containerfile's `HEALTHCHECK` uses it). *Jobs & events → Deliveries* lists every webhook HTTP delivery per project, including rejected ones (bad signature, malformed or oversized body) and redeliveries, with outcome, HTTP status, reason and source IP. Payloads are not stored; the newest 500 per project are kept.
+
 ## Flow
 
 ```
