@@ -1935,3 +1935,20 @@ def test_project_roles_lift_a_user_on_that_project_only(web: Harness) -> None:
 def _login_as_existing(web: Harness, name: str) -> None:
     web.cookie = ""
     assert web.req("POST", "/api/login", {"username": name, "password": "correct horse"})[0] == 200
+
+
+def test_project_settings_export_has_no_credentials_and_imports_back(web: Harness) -> None:
+    p = make_project(web, min_severity="high")
+    s, doc = web.req("GET", f"/api/projects/{p['id']}/export")
+    assert s == 200
+    assert doc["format"] == "rrm-project/1" and doc["policy"]["min_severity"] == "high"
+    assert "token" not in doc and "webhook_secret" not in doc and "api_key" not in doc["llm"]
+    # new project from the document
+    s, new = web.req("POST", "/api/projects/import", {"settings": doc, "slug": "copy"})
+    assert s == 200 and new["slug"] == "copy" and new["policy"]["min_severity"] == "high" and not new["has_token"]
+    assert web.req("POST", "/api/projects/import", {"settings": doc, "slug": "copy"})[0] == 400  # slug taken
+    # replacing: an absent key returns to its default, credentials stay
+    doc["policy"] = {}
+    s, upd = web.req("POST", "/api/projects/import", {"settings": doc, "project_id": p["id"]})
+    assert s == 200 and upd["policy"]["min_severity"] != "high" and upd["has_token"] == p["has_token"]
+    assert web.req("POST", "/api/projects/import", {"settings": {"format": "nope"}})[0] == 400
