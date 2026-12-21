@@ -9,6 +9,12 @@ from ..models import ReviewFinding, ReviewRecord, Submission
 from .base import SQLiteBaseStore, sanitize_fts_query, utc_now_iso
 
 
+def _like_pattern(value: str) -> str:
+    """Escape LIKE wildcards in a user-supplied substring filter."""
+    escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped.lower()}%"
+
+
 class ReviewStore(SQLiteBaseStore):
     db_type = "reviews"
 
@@ -298,8 +304,8 @@ class ReviewStore(SQLiteBaseStore):
             where.append("st.topic = ?")
             params.append(topic.lower())
         if author:
-            where.append("(LOWER(s.author_email) = ? OR LOWER(s.author_name) LIKE ?)")
-            params.extend([author.lower(), f"%{author.lower()}%"])
+            where.append("(LOWER(s.author_email) = ? OR LOWER(s.author_name) LIKE ? ESCAPE '\\')")
+            params.extend([author.lower(), _like_pattern(author)])
         if since_iso:
             where.append("r.created_at >= ?")
             params.append(since_iso)
@@ -351,8 +357,8 @@ class ReviewStore(SQLiteBaseStore):
         )
         params: list[Any] = [fts_q]
         if author:
-            sql += "AND (LOWER(s.author_email) = ? OR LOWER(s.author_name) LIKE ?) "
-            params.extend([author.lower(), f"%{author.lower()}%"])
+            sql += "AND (LOWER(s.author_email) = ? OR LOWER(s.author_name) LIKE ? ESCAPE '\\') "
+            params.extend([author.lower(), _like_pattern(author)])
         sql += "ORDER BY bm25(reviews_fts), r.created_at DESC LIMIT ?"
         params.append(limit)
         rows = self.conn.execute(sql, params).fetchall()
