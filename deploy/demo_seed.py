@@ -43,6 +43,10 @@ pid = db.save_project({"slug": "demo", "name": "Demo project", "forge": "github"
 core = db.save_team({"name": "Core", "max_projects": 3, "daily_llm_tokens": 200000})
 db.save_team({"name": "Docs", "max_projects": 1})
 db.save_project({"team_id": core}, pid)
+db.save_channel({"name": "slack-reviews", "kind": "slack", "target": "https://hooks.slack.com/services/T000/B000/demo", "secret": "",
+                 "events": ["outbox_pending", "escalated"], "project_id": None, "enabled": True})
+db.save_channel({"name": "jira-ops", "kind": "jira", "target": "https://example.atlassian.net/OPS", "secret": "demo@example.org:demo-token",
+                 "events": ["sla_breach", "job_failed"], "project_id": pid, "enabled": True})
 db.add_outbox(pid, None, "issue_triage", "42", title="Crash when saving empty widget", url="https://github.com/acme/widgets/issues/42",
               verdict="duplicate", confidence=0.91, body="This looks like a duplicate of #17.\n\nClosing in favour of it.",
               labels=["duplicate"], close=True, duplicate_of="17",
