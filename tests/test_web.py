@@ -2286,6 +2286,30 @@ def test_ui_translation_catalogue_falls_back_to_english(tmp_path: Path) -> None:
     assert json.loads(out) == ["de", "Übersicht", "No such string", "constructor", 7]
 
 
+def test_every_ui_language_covers_the_same_strings(tmp_path: Path) -> None:
+    import re
+    import shutil
+    import subprocess
+
+    if not shutil.which("node"):
+        pytest.skip("node not installed")
+    static = Path(__file__).parents[1] / "src" / "rrm" / "web" / "static"
+    script = tmp_path / "t.mjs"
+    script.write_text(
+        "const store = {}; globalThis.localStorage = {getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = v; }};\n"
+        "Object.defineProperty(globalThis, 'navigator', {value: {language: 'en-US'}, configurable: true});\n"
+        f"const m = await import({json.dumps((static / 'i18n.js').as_uri())});\n"
+        "console.log(JSON.stringify(m.LANGS));\n")
+    langs = json.loads(subprocess.run(["node", str(script)], capture_output=True, text=True, check=True).stdout)
+    assert set(langs) == {"en", "de", "fr", "es"}
+    src = (static / "i18n.js").read_text()
+    keys = {}
+    for lang in ("de", "fr", "es"):
+        body = src.split(f"\n  {lang}: {{")[1].split("\n  },")[0]
+        keys[lang] = set(re.findall(r"'((?:[^'\\]|\\.)*)':", body))
+    assert keys["de"] and keys["de"] == keys["fr"] == keys["es"]
+
+
 def test_i18n_module_is_served(web: Harness) -> None:
     from urllib.request import urlopen
 
