@@ -1042,3 +1042,17 @@ def test_restore_rejects_path_traversal(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="unsafe"):
         restore(arc, tmp_path / "d")
     assert not (tmp_path / "escape").exists()
+
+
+def test_feedback_stats_count_kept_edited_and_dropped(web: Harness) -> None:
+    p = make_project(web)
+    ids = [web.db.add_outbox(p["id"], None, "pr_review", str(i), verdict="comment", body="orig") for i in range(1, 5)]
+    web.req("PUT", f"/api/outbox/{ids[0]}", {"body": "orig"})           # no real change: not "edited"
+    web.req("PUT", f"/api/outbox/{ids[1]}", {"body": "better"})         # edited then approved
+    web.req("POST", f"/api/outbox/{ids[0]}/approve")
+    web.req("POST", f"/api/outbox/{ids[1]}/approve")
+    web.req("POST", f"/api/outbox/{ids[2]}/drop")                       # dropped untouched
+    s, st = web.req("GET", "/api/stats/feedback")
+    row = next(r for r in st["projects"] if r["project"] == p["slug"])
+    assert (row["total"], row["approved"], row["edited"], row["dropped"], row["pending"]) == (4, 2, 1, 1, 1)
+    assert st["verdicts"][0]["key"] == "comment" and st["verdicts"][0]["total"] == 4
