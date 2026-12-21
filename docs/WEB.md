@@ -336,3 +336,9 @@ Policy `cross_project_duplicates` lists project slugs whose synced issues are al
 ## Reviewer assignment
 
 With `suggest_reviewers` above 0 and `assign_reviewers` on, publishing a PR review also asks the suggested reviewers to review (GitHub and Forgejo `requested_reviewers`; GitLab after looking up user ids). It is one step of the publish, so a retry never asks twice. A refusal (not a collaborator, unknown user, Bitbucket) is recorded as `reviewers_error` on the queue item and does not fail the publish. Suggested handles come from contributor aliases, so they are forge logins only when the project's history recorded them.
+
+## Spam, priority and stale close
+
+- `spam_action` (`off`, `label`, `close`): a new issue with spam vocabulary, or three or more links and little text, is not duplicate-checked. It gets a silent queue item (verdict `spam`) that applies `spam_label` and, with `close`, closes the issue. These items are never auto-published, so an admin always confirms. It is a heuristic with no model behind it; expect false positives on link-heavy reports.
+- `priority_rules`: entries `label:keyword|keyword`, for example `priority-high:crash|data loss`. The first rule whose keyword occurs in the title or body adds its label to the triage result.
+- `stale_close_days`: an open issue that was nudged (stale reminder published) and is still idle after this many days gets a close proposal (verdict `stale_close`, message `stale_close_message`). Never auto-published; once per idle period.

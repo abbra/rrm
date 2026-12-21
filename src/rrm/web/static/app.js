@@ -605,7 +605,7 @@ const DEFAULT_POLICY = {
   duplicate_threshold: 0.85, auto_publish_min_confidence: 0.8, auto_close_min_confidence: 0.97, skip_paths: [], manual_paths: [], suggest_reviewers: 0, pr_memory: true, assign_reviewers: false, cross_project_duplicates: [], suppress_after_dismissals: 0, check_linked_issues: false, require_linked_issue: false, ci_context: false, patch_hygiene: false, require_signoff: false, incremental_review: false, inline_comments: true, review_commands: true, review_guidelines: '', ignore_patterns: [], min_severity: 'info', chunk_large_diffs: true, auto_publish_max_findings: null, daily_llm_calls: null, daily_llm_tokens: null,
   duplicate_action: 'comment', duplicate_label: 'duplicate',
   triage_labels: true, label_vocabulary: [], ask_missing_info: false, needs_info_label: 'needs-info', labels_from_history: false, comment_on_non_duplicates: false, dry_run: false,
-  poll_minutes: 0, sync_hours: 0, stale_days: 0, stale_message: 'This issue has had no activity for {days} days. Is it still relevant?', stale_label: 'stale',
+  poll_minutes: 0, sync_hours: 0, stale_days: 0, stale_message: 'This issue has had no activity for {days} days. Is it still relevant?', stale_label: 'stale', stale_close_days: 0, stale_close_message: 'Closing this issue after {days} days without activity. Feel free to reopen it if it is still relevant.', spam_action: 'off', spam_label: 'spam', priority_rules: [],
   retention_days: null,
 };
 // [path, type, label, help]; type: bool | int | float | list | text | verdicts | enum:a,b,c
@@ -670,6 +670,11 @@ const POLICY_SECTIONS = [
     ['sync_hours', 'int', 'Auto-sync issues every (hours)', 'Re-import the forge issue list on this schedule (checked hourly). 0: manual sync only.'],
     ['stale_days', 'int', 'Nudge after (days)', 'Open synced issues idle this long get a reminder in the review queue (checked hourly). 0 disables.'],
     ['stale_message', 'text', 'Reminder text', '{days} is replaced by the idle period.'],
+    ['stale_close_days', 'int', 'Propose closing after (days)', 'Open issues idle this long are proposed for closing (only issues that were nudged; needs the nudge on). 0 disables.'],
+    ['stale_close_message', 'text', 'Closing message', 'Posted when closing; {days} is replaced.'],
+    ['spam_action', 'enum:off,label,close', 'Spam handling', 'Issues that look like spam (spam words, mostly links) get a queue item that labels, or labels and closes, them without a comment; never auto-published.'],
+    ['spam_label', 'text', 'Spam label', 'Label for suspected spam.'],
+    ['priority_rules', 'list', 'Priority rules', 'Comma-separated rules label:keyword|keyword, e.g. priority-high:crash|data loss, priority-low:typo. The first rule whose keyword appears in a new issue labels it.'],
     ['stale_label', 'text', 'Stale label', 'Added with the reminder; blank for none.'],
   ]],
   ['Retention', [

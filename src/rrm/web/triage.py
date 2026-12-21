@@ -52,6 +52,31 @@ _CHECKS = (
 )
 
 
+_SPAM_WORDS = re.compile(r"\b(viagra|casino|porn|escort|crypto ?giveaway|free ?bitcoin|loan offer|seo services?|buy followers|click here to win)\b", re.I)
+_URL = re.compile(r"https?://", re.I)
+
+
+def looks_like_spam(item: ForumItem) -> str:
+    """Why this issue looks like spam, or "". Heuristic: spam vocabulary, or a short text that is mostly links."""
+    text = f"{item.title}\n{item.body}"
+    if _SPAM_WORDS.search(text):
+        return "contains spam vocabulary"
+    links = len(_URL.findall(text))
+    if links >= 3 and len(_URL.sub("", text).split()) < 25 * links:
+        return f"{links} links and little text"
+    return ""
+
+
+def priority_label(rules: list[str], item: ForumItem) -> str:
+    """First rule `label:keyword|keyword` whose keyword occurs (case-insensitively) in the issue wins."""
+    text = f"{item.title}\n{item.body}".lower()
+    for rule in rules:
+        label, _, words = rule.partition(":")
+        if any(w.strip().lower() in text for w in words.split("|") if w.strip()):
+            return label.strip()
+    return ""
+
+
 def missing_info(item: ForumItem) -> list[str]:
     """What a bug report lacks. Deterministic, so it works without an LLM; non-bug reports lack nothing."""
     text = f"{item.title}\n{item.body}"

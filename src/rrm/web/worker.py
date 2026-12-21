@@ -28,7 +28,7 @@ from .routing import check_linked_issues, linked_issues, memory_note, reviewers_
 from .policy import dismissed_patterns, effective_verdict, filter_findings, matches_any, should_auto_publish
 from .budget import BudgetExceeded
 from .github_app import installation_token
-from .triage import issue_to_forum_item, triage_comment, triage_issue
+from .triage import issue_to_forum_item, looks_like_spam, priority_label, triage_comment, triage_issue
 from . import hygiene, incremental
 from .intake import _process
 from .webhooks import WebhookEvent
@@ -272,6 +272,34 @@ class Worker:
             made += 1
         return made
 
+    def close_stale(self) -> int:
+        """Queue a close for each nudged open issue still idle after `stale_close_days` (never auto-published)."""
+        made = 0
+        for project in self.db.list_projects():
+            days = project["policy"]["stale_close_days"]
+            if not project["enabled"] or not project["policy"]["triage_issues"] or days <= 0:
+                continue
+            cutoff = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - days * 86400))
+            try:
+                with StoreBundle(project_config(self.root, project)) as bundle:
+                    rows = bundle.forums.conn.execute(
+                        "SELECT external_id, title, url FROM forum_items WHERE source_kind = ? AND status = 'open' "
+                        "AND updated_at < ? ORDER BY updated_at LIMIT 50", (f"{project['forge']}_issue", cutoff)).fetchall()
+                for r in rows:
+                    ref = str(r["external_id"])
+                    nudged = self.db.one("SELECT 1 FROM outbox WHERE project_id=? AND kind='issue_triage' AND verdict='stale' "
+                                         "AND target_ref=? AND status='published'", (project["id"], ref))
+                    if not nudged or self.db.one("SELECT 1 FROM outbox WHERE project_id=? AND kind='issue_triage' AND verdict='stale_close' "
+                                                 "AND target_ref=? AND created_at >= ?", (project["id"], ref, cutoff)):
+                        continue
+                    self.db.add_outbox(project["id"], None, "issue_triage", ref, title=r["title"], url=r["url"], verdict="stale_close",
+                                       body=project["policy"]["stale_close_message"].replace("{days}", str(days)), close=True,
+                                       detail={"summary": f"No activity for {days}+ days after a reminder"})
+                    made += 1
+            except Exception:  # one broken project must not stop the others
+                log.exception("stale close scan failed for %s", project["slug"])
+        return made
+
     def _maybe_cleanup(self) -> None:
         # Any worker thread may run it; the lock makes sure only one does per interval.
         if time.monotonic() < self._next_cleanup or not self._cleanup_lock.acquire(blocking=False):
@@ -283,6 +311,7 @@ class Worker:
                     return  # another instance sharing this data directory does it this round
                 self.cleanup()
                 self.nudge_stale()
+                self.close_stale()
                 self.schedule_syncs()
                 self.scheduled_backup()
         finally:
@@ -504,6 +533,12 @@ class Worker:
         item = self._issue_from_job(project, job, TopicClassifier(cfg.topic_rules))
         if item.status == "closed":
             raise JobSkipped("issue already closed")
+        why_spam = looks_like_spam(item) if policy["spam_action"] != "off" else ""
+        if why_spam:
+            close = policy["spam_action"] == "close"
+            self._queue(project, job, "issue_triage", job["ref"], verdict="spam", body="", title=item.title, url=item.url,
+                        labels=[policy["spam_label"]], close=close, detail={"summary": f"Looks like spam: {why_spam}"}, auto=False)
+            return ""
         with StoreBundle(cfg) as bundle:
             res = triage_issue(bundle, self._llm(project), item, threshold=policy["duplicate_threshold"],
                                use_topic_labels=policy["triage_labels"], vocabulary=policy["label_vocabulary"],
@@ -513,6 +548,9 @@ class Worker:
         dup_title = next((c["title"] for c in res.candidates if c["external_id"] == res.duplicate_of), "")
         labels: list[str] = list(res.suggested_labels) if policy["triage_labels"] else []
         labels += [x for x in history if x not in labels]
+        prio = priority_label(policy["priority_rules"], item)
+        if prio and prio not in labels:
+            labels.append(prio)
         close = False
         if res.is_duplicate:
             body = triage_comment(res, dup_title)

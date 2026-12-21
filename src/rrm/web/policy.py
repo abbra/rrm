@@ -62,6 +62,11 @@ DEFAULT_POLICY: dict[str, Any] = {
     "stale_days": 0,  # 0: never nudge; else propose a reminder on open issues idle this long
     "stale_message": "This issue has had no activity for {days} days. Is it still relevant? If so, please add an update; otherwise it may be closed.",
     "stale_label": "stale",
+    "stale_close_days": 0,  # 0: never; else propose closing an issue idle this long (after it was nudged)
+    "stale_close_message": "Closing this issue after {days} days without activity. Feel free to reopen it if it is still relevant.",
+    "spam_action": "off",  # off | label | close: what to propose for issues that look like spam
+    "spam_label": "spam",
+    "priority_rules": [],  # "label:keyword|keyword" rules; the first whose keyword appears in a new issue adds its label
     "retention_days": None,  # None: server default (--retention-days); 0: keep forever
 }
 
@@ -71,6 +76,7 @@ _ENUMS = {
     "review_mode": ("context", "tools", "hybrid"),
     "duplicate_action": ("comment", "comment_label", "comment_close"),
     "min_severity": SEVERITIES,
+    "spam_action": ("off", "label", "close"),
 }
 
 
@@ -98,7 +104,7 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     for key, allowed in _ENUMS.items():
         if out[key] not in allowed:
             raise ValueError(f"policy.{key} must be one of {', '.join(allowed)}")
-    for key, lo, hi in (("window_days", 1, 3650), ("suggest_reviewers", 0, 10), ("max_diff_bytes", 1_000, 10_000_000), ("stale_days", 0, 3650), ("sync_hours", 0, 8760), ("poll_minutes", 0, 1440)):
+    for key, lo, hi in (("window_days", 1, 3650), ("suggest_reviewers", 0, 10), ("max_diff_bytes", 1_000, 10_000_000), ("stale_days", 0, 3650), ("stale_close_days", 0, 3650), ("sync_hours", 0, 8760), ("poll_minutes", 0, 1440)):
         if isinstance(out[key], bool) or not isinstance(out[key], int) or not lo <= out[key] <= hi:
             raise ValueError(f"policy.{key} must be an integer between {lo} and {hi}")
     rd = out["retention_days"]
@@ -119,7 +125,7 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:
             raise ValueError(f"policy.{key} must be a number between 0 and 1")
         out[key] = float(v)
-    for key in ("ignore_authors", "ignore_labels", "skip_paths", "manual_paths", "ignore_patterns", "cross_project_duplicates", "allowed_verdicts", "auto_publish_verdicts", "label_vocabulary"):
+    for key in ("ignore_authors", "ignore_labels", "skip_paths", "manual_paths", "ignore_patterns", "cross_project_duplicates", "priority_rules", "allowed_verdicts", "auto_publish_verdicts", "label_vocabulary"):
         out[key] = _str_list(out[key], key)
     for key in ("allowed_verdicts", "auto_publish_verdicts"):
         bad = [v for v in out[key] if v not in VERDICTS]
@@ -151,6 +157,13 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(out["stale_label"], str):
         raise ValueError("policy.stale_label must be a string (empty for none)")
     out["stale_label"] = out["stale_label"].strip()
+    for key in ("stale_close_message", "spam_label"):
+        if not isinstance(out[key], str) or not out[key].strip():
+            raise ValueError(f"policy.{key} must be a non-empty string")
+    for rule in out["priority_rules"]:
+        label, _, words = rule.partition(":")
+        if not label.strip() or not [w for w in words.split("|") if w.strip()]:
+            raise ValueError(f"policy.priority_rules entry {rule!r} must look like label:keyword|keyword")
     return out
 
 
