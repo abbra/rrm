@@ -232,8 +232,18 @@ class GitHubForgeAdapter(ForgeAdapter):
             if not self.repo:
                 raise RuntimeError("`gh` CLI not available; pass --forge-repo owner/repo for GitHub REST fallback.")
             base_api = self._api_base()
-            url = f"{base_api}/repos/{self.repo}/issues?state={state}&per_page={limit}"
-            issues = [i for i in _http_json(url, self._api_headers()) if "pull_request" not in i]
+            per_page = min(limit, 100)  # GitHub caps per_page at 100
+            issues = []
+            page = 1
+            while len(issues) < limit:
+                url = f"{base_api}/repos/{self.repo}/issues?state={state}&per_page={per_page}&page={page}"
+                batch = _http_json(url, self._api_headers())
+                # The issues endpoint also lists PRs; drop them but count the raw page for the end check.
+                issues.extend(i for i in batch if "pull_request" not in i)
+                if len(batch) < per_page:
+                    break
+                page += 1
+            issues = issues[:limit]
 
         items: list[ForumItem] = []
         for it in issues:
