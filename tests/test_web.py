@@ -2513,3 +2513,40 @@ def test_published_review_requests_the_suggested_reviewers(web: Harness) -> None
     web.adapter.reviewers_error = "422 not a collaborator"
     item = publish(2)  # a refused request does not fail the publish
     assert item["status"] == "published" and "not a collaborator" in item["result"]["reviewers_error"]
+
+
+def test_nudged_issues_are_proposed_for_closing_once_idle_long_enough(web: Harness) -> None:
+    from rrm.storage.sync import StoreBundle
+    from rrm.web.worker import project_config
+
+    p = make_project(web, stale_days=30, stale_close_days=14)
+    for n in (1, 2):
+        web.hook(p, "issues", issue_payload(n, f"Old unloved issue {n}", "nobody cares", "2026-01-01T10:00:00+00:00"), f"i{n}")
+    web.drain()
+    for oid in [o["id"] for o in web.req("GET", "/api/outbox?status=all")[1]["items"]]:
+        web.req("POST", f"/api/outbox/{oid}/drop")
+    with StoreBundle(project_config(web.worker.root, web.db.get_project(p["id"]))) as b:
+        b.forums.conn.execute("UPDATE forum_items SET updated_at = '2026-01-01T10:00:00'")
+        b.forums.conn.commit()
+    assert web.worker.close_stale() == 0  # nobody was nudged yet
+    assert web.worker.nudge_stale() == 2
+    nudges = {i["target_ref"]: i for i in web.req("GET", "/api/outbox?status=pending")[1]["items"]}
+    web.req("POST", f"/api/outbox/{nudges['1']['id']}/approve")
+    web.req("POST", f"/api/outbox/{nudges['2']['id']}/drop")
+    web.drain()
+    assert web.worker.close_stale() == 1 and web.worker.close_stale() == 0
+    item = next(i for i in web.req("GET", "/api/outbox?status=pending")[1]["items"] if i["verdict"] == "stale_close")
+    assert item["target_ref"] == "1" and item["close"] and "14 days" in item["body"] and not item["auto"]
+
+
+def test_spam_is_proposed_for_labelling_and_priority_rules_label_issues(web: Harness) -> None:
+    p = make_project(web, spam_action="close", priority_rules=["priority-high:crash|data loss", "priority-low:typo"],
+                     publish={"pr_review": "manual", "issue_triage": "auto"})
+    web.hook(p, "issues", issue_payload(1, "Cheap casino bonus", "visit http://a.example http://b.example http://c.example", "2026-12-01T10:00:00+00:00"), "i1")
+    web.hook(p, "issues", issue_payload(2, "App crash on start", "It crashes with a stack trace on version 1.2 when I run it", "2026-12-01T11:00:00+00:00"), "i2")
+    web.drain()
+    items = {i["target_ref"]: i for i in web.req("GET", "/api/outbox?status=all")[1]["items"]}
+    assert items["1"]["verdict"] == "spam" and items["1"]["close"] and items["1"]["labels"] == ["spam"] and items["1"]["status"] == "pending"
+    assert items["2"]["labels"] == ["priority-high"]
+    assert web.req("POST", "/api/projects", {"slug": "bad", "name": "B", "forge": "github", "repo": "a/b",
+                                              "policy": {"priority_rules": ["nolabel"]}})[0] == 400
