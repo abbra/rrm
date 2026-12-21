@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hmac
+import ipaddress
+import ssl
 import json
 import logging
 import re
@@ -58,7 +60,9 @@ def _int(value: str | None, default: int, lo: int = 0, hi: int = 1000) -> int:
 
 class App:
     def __init__(self, db: WebDB, root: Path, *, public_url: str = "", secure_cookies: bool = False,
-                 worker: Worker | None = None, metrics_token: str = "") -> None:
+                 worker: Worker | None = None, metrics_token: str = "", trusted_proxies: tuple[str, ...] = ()) -> None:
+        # X-Forwarded-For is honoured only when the TCP peer is inside one of these networks
+        self.trusted_proxies = [ipaddress.ip_network(n, strict=False) for n in trusted_proxies]
         self.db, self.root, self.public_url = db, Path(root), public_url.rstrip("/")
         self.secure_cookies, self.worker = secure_cookies, worker
         self.metrics_token, self.webhook_counts = metrics_token, WebhookCounters()
@@ -71,6 +75,21 @@ class App:
     # ---- helpers --------------------------------------------------------------------
     def route(self, method: str, pattern: str, fn: Callable[..., Any], auth: bool = True) -> None:
         self.routes.append((method, re.compile(f"^{pattern}$"), fn, auth))
+
+    def client_ip(self, peer: str, forwarded: str) -> str:
+        """Peer address, or the right-most X-Forwarded-For entry that is not itself a trusted proxy."""
+        def trusted(a: str) -> bool:
+            try:
+                return any(ipaddress.ip_address(a) in n for n in self.trusted_proxies)
+            except ValueError:
+                return False
+
+        if not trusted(peer):
+            return peer
+        for hop in reversed([x.strip() for x in forwarded.split(",") if x.strip()]):
+            if not trusted(hop):
+                return hop
+        return peer
 
     def _throttled(self, ip: str) -> bool:
         with self._lock:
@@ -599,7 +618,7 @@ class Request:
         self.path = parsed.path
         self.query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
         self.headers = handler.headers
-        self.ip = handler.client_address[0]
+        self.ip = handler.app.client_ip(handler.client_address[0], handler.headers.get("X-Forwarded-For", ""))
         self.user: dict[str, Any] | None = None
         self.set_cookie = ""
         self._body: bytes | None = None
@@ -693,10 +712,16 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_DELETE = do_HEAD = _dispatch
 
 
-def make_server(app: App, host: str = "127.0.0.1", port: int = 8080) -> ThreadingHTTPServer:
+def make_server(app: App, host: str = "127.0.0.1", port: int = 8080, *, tls: tuple[str, str] | None = None) -> ThreadingHTTPServer:
+    """`tls` = (certfile, keyfile) serves HTTPS directly (TLS 1.2+); otherwise plain HTTP for use behind a proxy."""
     handler = type("BoundHandler", (Handler,), {"app": app})
     srv = ThreadingHTTPServer((host, port), handler)
     srv.daemon_threads = True
+    if tls:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(*tls)
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
     return srv
 
 

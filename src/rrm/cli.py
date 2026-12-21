@@ -268,6 +268,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--retention-days", type=int, default=90, help="Delete finished jobs, published/dropped outbox items, "
                       "events and webhook deliveries older than this (0 = keep forever; default 90)")
     p_ws.add_argument("--audit-retention-days", type=int, default=365, help="Delete audit log entries older than this (0 = keep forever; default 365)")
+    p_ws.add_argument("--tls-cert", default="", help="Serve HTTPS with this certificate chain (needs --tls-key); implies Secure cookies")
+    p_ws.add_argument("--tls-key", default="", help="Private key for --tls-cert")
+    p_ws.add_argument("--trusted-proxy", action="append", default=[], metavar="CIDR",
+                      help="Trust X-Forwarded-For from this proxy network (repeatable), so logs and login throttling see real client IPs")
     p_ws.add_argument("--admin-user", default="", help="Create this admin on first start with the password from $RRM_ADMIN_PASSWORD")
 
     return parser
@@ -298,7 +302,8 @@ def _run(args: argparse.Namespace) -> int:
         return serve(args.data_dir, host=args.host, port=args.port, public_url=args.public_url,
                      workers=args.workers, secure_cookies=args.secure_cookies, admin_user=args.admin_user,
                      metrics_token=args.metrics_token, retention_days=args.retention_days,
-                     audit_retention_days=args.audit_retention_days)
+                     audit_retention_days=args.audit_retention_days,
+                     tls_cert=args.tls_cert, tls_key=args.tls_key, trusted_proxies=tuple(args.trusted_proxy))
 
     if args.command == "db" and args.db_cmd == "inspect":
         _print_json(inspect_database(args.db_path))

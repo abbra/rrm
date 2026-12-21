@@ -30,6 +30,10 @@ Then add a webhook on the forge pointing to `<public-url>/hooks/<slug>` with the
 
 `GET /metrics` (Prometheus text format) is **off** unless you set `--metrics-token` or `RRM_METRICS_TOKEN`; scrapers must send `Authorization: Bearer <token>`. It exports `rrm_projects`, `rrm_queue_depth`, `rrm_oldest_queued_job_age_seconds`, `rrm_jobs{project,status}`, `rrm_outbox_items{project,status}` (gauges read from the database) and `rrm_webhook_deliveries_total{project,outcome}` (a counter kept in memory, so it restarts at 0 with the process).
 
+## TLS and proxies
+
+`--tls-cert/--tls-key` serve HTTPS directly (TLS 1.2+, Secure cookies on). Behind a reverse proxy instead, pass `--trusted-proxy 10.0.0.0/8` (repeatable): `X-Forwarded-For` is then used, right to left past trusted hops, as the client address in the audit log, delivery log and login throttling. Without it the header is ignored, so it cannot be spoofed.
+
 ## Secrets at rest
 
 Forge tokens, webhook secrets and LLM API keys are stored as `enc1:` values (HMAC-SHA256 keystream + encrypt-then-MAC, stdlib only). The key is `$RRM_SECRET_KEY` if set, else `<data-dir>/secret.key` (created 0600 on first start). Keep the key apart from backups of `web.db`, and do not lose it: without it the stored secrets are unrecoverable. Databases written by older versions are encrypted in place on the next start. Wrong keys fail loudly instead of returning garbage.
