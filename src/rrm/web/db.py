@@ -201,6 +201,18 @@ class WebDB:
     def _open(self, v: str) -> str:
         return self.box.open(v) if self.box else v
 
+    @staticmethod
+    def resolve_ref(v: str) -> str:
+        """`env:NAME` and `file:/path` stand for a secret managed elsewhere (k8s Secret, Vault agent, AWS secrets sidecar)."""
+        if v.startswith("env:"):
+            return os.environ.get(v[4:], "")
+        if v.startswith("file:"):
+            try:
+                return Path(v[5:]).read_text().strip()
+            except OSError:
+                return ""
+        return v
+
     def _encrypt_legacy(self) -> None:
         """Re-save every project so values written before encryption was enabled are sealed (idempotent)."""
         for r in self.q("SELECT id, token, webhook_secret, llm_json FROM projects"):
@@ -533,6 +545,9 @@ class WebDB:
         r["token"], r["webhook_secret"] = self._open(r["token"]), self._open(r["webhook_secret"])
         r["llm"] = json.loads(r.pop("llm_json"))
         r["llm"]["api_key"] = self._open(r["llm"].get("api_key", ""))
+        r["refs"] = {"token": r["token"], "webhook_secret": r["webhook_secret"], "api_key": r["llm"]["api_key"]}  # as stored
+        r["token"], r["webhook_secret"] = self.resolve_ref(r["token"]), self.resolve_ref(r["webhook_secret"])
+        r["llm"]["api_key"] = self.resolve_ref(r["llm"]["api_key"])
         if r["llm"].get("github_app"):
             r["llm"]["github_app"]["private_key"] = self._open(r["llm"]["github_app"]["private_key"])
         r["policy"] = {**DEFAULT_POLICY, **json.loads(r.pop("policy_json"))}  # projects saved before a policy key existed
@@ -575,7 +590,7 @@ class WebDB:
             raise ValueError("repo must look like owner/name (or group/project)")
         host = str(data.get("host", existing["host"] if existing else "")).strip()
         llm_in = data.get("llm") or {}
-        llm = dict(existing["llm"]) if existing else {"provider": "heuristic", "model": "", "base_url": "", "api_key": ""}
+        llm = {**existing["llm"], "api_key": existing["refs"]["api_key"]} if existing else {"provider": "heuristic", "model": "", "base_url": "", "api_key": ""}
         for k in ("provider", "model", "base_url"):
             if k in llm_in:
                 llm[k] = str(llm_in[k]).strip()
@@ -600,8 +615,8 @@ class WebDB:
         if llm["provider"] not in ("heuristic", "openai", "anthropic", "ollama"):
             raise ValueError("llm.provider must be heuristic|openai|anthropic|ollama")
         policy = normalize_policy(data["policy"] if "policy" in data else (existing["policy"] if existing else None))
-        token = str(data.get("token") or "") or (existing["token"] if existing else "")
-        secret = str(data.get("webhook_secret") or "") or (existing["webhook_secret"] if existing else secrets.token_hex(16))
+        token = str(data.get("token") or "") or (existing["refs"]["token"] if existing else "")
+        secret = str(data.get("webhook_secret") or "") or (existing["refs"]["webhook_secret"] if existing else secrets.token_hex(16))
         if len(secret) < 8:
             raise ValueError("webhook_secret must be at least 8 characters")
         enabled = bool(data.get("enabled", existing["enabled"] if existing else True))

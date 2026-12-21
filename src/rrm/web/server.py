@@ -188,6 +188,8 @@ class App:
         llm = p["llm"]
         out = {k: p[k] for k in ("id", "slug", "name", "forge", "repo", "host", "enabled", "bot_login",
                                  "webhook_secret", "policy", "created_at", "team_id")}
+        if p["refs"]["webhook_secret"].startswith(("env:", "file:")):
+            out["webhook_secret"] = p["refs"]["webhook_secret"]  # show the reference so saving the form keeps it
         if not reveal:
             out["webhook_secret"] = ""  # only admins may read it
         app = llm.get("github_app")

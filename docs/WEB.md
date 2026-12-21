@@ -483,3 +483,7 @@ Deleting a team keeps its projects, without a team.
 ## Event log API
 
 `GET /api/audit/feed?after=<id>&limit=<n≤1000>&action=<name>` (admin role or API token) returns the audit log oldest-first as `{"items": [...], "next": <id>}`. Poll with `after=<next>` to consume it exactly once. Signing is not applied to responses; use TLS and the token, or the HMAC-signed outbound `channels` for push.
+
+## Secrets from a vault
+
+The forge token, webhook secret and LLM API key may be references instead of values: `env:NAME` (environment variable) or `file:/path` (file contents, trimmed). References are resolved on every read, so rotating the value behind them needs no save or restart. This covers Kubernetes Secrets (env or mounted), and Vault or AWS Secrets Manager through an agent/sidecar that writes a file. There is no built-in Vault or AWS API client. The GitHub App private key and channel secrets stay stored values.
