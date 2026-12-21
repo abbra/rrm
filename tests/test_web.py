@@ -2468,3 +2468,19 @@ def test_backtest_shows_what_a_stricter_policy_would_have_done(web: Harness) -> 
     s, r = web.req("POST", f"/api/projects/{p['id']}/backtest", {"policy": {"min_severity": "bogus"}})
     assert s == 400 and "min_severity" in r["error"]
     assert web.req("GET", "/api/projects")[0] == 200 and web.db.get_project(p["id"])["policy"]["publish"]["pr_review"] == "auto"  # nothing was saved
+
+
+def test_duplicate_of_an_issue_in_another_project(web: Harness) -> None:
+    s, other = web.req("POST", "/api/projects", {"slug": "other", "name": "Other", "forge": "github", "repo": "acme/other",
+                                                  "policy": {"duplicate_threshold": 0.5}})
+    assert s == 200
+    p = make_project(web, duplicate_action="comment_label", duplicate_threshold=0.5, cross_project_duplicates=["other", "demo", "nope"])
+    title, body = "Login button unresponsive on Safari", "Clicking login does nothing in Safari 17."
+    web.hook(other, "issues", issue_payload(1, title, body, "2026-12-01T10:00:00+00:00"), "o1")
+    web.drain()
+    web.hook(p, "issues", issue_payload(5, title, body, "2026-12-02T10:00:00+00:00"), "d5")
+    web.drain()
+    item = web.db.q("SELECT * FROM outbox WHERE project_id=? ORDER BY id DESC LIMIT 1", (p["id"],))[0]
+    assert item["duplicate_of"] == "other#1" and "duplicate of other#1" in item["body"]
+    assert web.req("POST", "/api/projects", {"slug": "x", "name": "X", "forge": "github", "repo": "a/b",
+                                              "policy": {"cross_project_duplicates": "a, b"}})[0] == 200
