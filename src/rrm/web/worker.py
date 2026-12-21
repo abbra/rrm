@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -68,8 +69,12 @@ def fetch_issue_item(adapter: ForgeAdapter, project: dict[str, Any], ref: str, c
 
 
 class Worker:
-    def __init__(self, db: WebDB, root: Path, *, poll_interval: float = 2.0) -> None:
+    def __init__(self, db: WebDB, root: Path, *, poll_interval: float = 2.0, retention_days: int = 0,
+                 audit_retention_days: int = 0, cleanup_interval: float = 3600.0) -> None:
         self.db, self.root, self.poll_interval = db, Path(root), poll_interval
+        self.retention_days, self.audit_retention_days = retention_days, audit_retention_days
+        self.cleanup_interval, self._next_cleanup = cleanup_interval, 0.0
+        self._cleanup_lock = threading.Lock()
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
 
@@ -87,9 +92,30 @@ class Worker:
         for t in self._threads:
             t.join(timeout=5)
 
+    def cleanup(self) -> dict[str, int]:
+        """Apply the retention policy once; audits only when something was deleted."""
+        counts = self.db.purge(self.retention_days, self.audit_retention_days)
+        removed = {k: v for k, v in counts.items() if v and k != "sessions"}
+        if removed:
+            log.info("retention cleanup removed %s", removed)
+            self.db.audit("system", "retention_cleanup", ", ".join(f"{k}={v}" for k, v in sorted(removed.items())))
+        return counts
+
+    def _maybe_cleanup(self) -> None:
+        # Any worker thread may run it; the lock makes sure only one does per interval.
+        if time.monotonic() < self._next_cleanup or not self._cleanup_lock.acquire(blocking=False):
+            return
+        try:
+            if time.monotonic() >= self._next_cleanup:
+                self._next_cleanup = time.monotonic() + self.cleanup_interval
+                self.cleanup()
+        finally:
+            self._cleanup_lock.release()
+
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
+                self._maybe_cleanup()
                 if self.run_once():
                     continue
             except Exception:  # keep the thread alive; the failing item has already been recorded
