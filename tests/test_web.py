@@ -643,3 +643,47 @@ def test_redeliver_ignored_is_capped_and_guarded(web: Harness, monkeypatch: pyte
     assert web.req("POST", url)[0] == 409
     web.cookie = ""
     assert web.req("POST", url)[0] == 401
+
+
+def test_redeliver_selected_replays_only_chosen_deliveries(web: Harness) -> None:
+    p = make_project(web, review_prs=False)
+    for i in range(3):
+        web.hook(p, "pull_request", pr_payload(10 + i), f"d{i}")
+    web.hook(p, "pull_request", pr_payload(), "bad", secret="wrong-secret-value")
+    web.req("PUT", f"/api/projects/{p['id']}", {"policy": {"review_prs": True}})
+    ids = {r["delivery_id"]: r["id"] for r in web.req("GET", "/api/deliveries")[1]["items"]}
+    url = f"/api/projects/{p['id']}/redeliver-selected"
+    # d0 and d2 chosen (duplicated id tolerated); the rejected delivery has no stored payload; 9999 does not exist
+    status, out = web.req("POST", url, {"delivery_ids": [ids["d2"], ids["d0"], ids["d0"], ids["bad"], 9999]})
+    assert status == 200 and (out["replayed"], out["queued"], out["skipped"]) == (2, 2, 2)
+    jobs = web.req("GET", "/api/jobs")[1]
+    assert jobs["total"] == 2
+    assert sorted(j["ref"] for j in jobs["items"]) == ["10", "12"]  # d1 (PR 11) was not selected
+    replays = [r["delivery_id"] for r in web.req("GET", "/api/deliveries?outcome=queued")[1]["items"]]
+    assert sorted(x.split("~")[0] for x in replays) == ["d0", "d2"]
+    assert "webhook_redeliver_selected" in [a["action"] for a in web.req("GET", "/api/audit")[1]["items"]]
+
+
+def test_redeliver_selected_rejects_foreign_ids_and_bad_input(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm.web import server
+
+    a = make_project(web, review_prs=False)
+    _, b = web.req("POST", "/api/projects", {"slug": "other", "name": "Other", "forge": "github", "repo": "acme/other",
+                                              "policy": {"review_prs": False}})
+    web.hook(b, "pull_request", pr_payload(), "theirs")
+    theirs = web.req("GET", "/api/deliveries")[1]["items"][0]["id"]
+    url = f"/api/projects/{a['id']}/redeliver-selected"
+    web.req("PUT", f"/api/projects/{a['id']}", {"policy": {"review_prs": True}})
+    out = web.req("POST", url, {"delivery_ids": [theirs]})[1]  # another project's delivery is never replayed
+    assert (out["replayed"], out["skipped"]) == (0, 1)
+    assert web.req("GET", "/api/jobs")[1]["total"] == 0
+    for bad in ({}, {"delivery_ids": []}, {"delivery_ids": "1"}, {"delivery_ids": [1, "2"]}, {"delivery_ids": [True]}):
+        assert web.req("POST", url, bad)[0] == 400, bad
+    monkeypatch.setattr(server, "BULK_REDELIVER_MAX", 2)
+    assert web.req("POST", url, {"delivery_ids": [1, 2, 3]})[0] == 400
+    assert web.req("POST", url, {"delivery_ids": [theirs]}, csrf=False)[0] == 403
+    assert web.req("POST", "/api/projects/999/redeliver-selected", {"delivery_ids": [1]})[0] == 404
+    web.req("PUT", f"/api/projects/{a['id']}", {"enabled": False})
+    assert web.req("POST", url, {"delivery_ids": [theirs]})[0] == 409
+    web.cookie = ""
+    assert web.req("POST", url, {"delivery_ids": [theirs]})[0] == 401
