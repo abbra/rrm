@@ -188,3 +188,7 @@ Stop the server, then `rrm --data-dir D web rotate-key`. It generates a new key 
 ### Notification retries
 
 A failed delivery (network error, timeout, 5xx, 429/408) is retried after 5 s, 30 s and 5 min without blocking other channels; a 4xx rejection is final. The channel's last result shows only the final outcome. Retries live in memory, so a restart drops pending ones. "Send test" is a single attempt.
+
+### OpenAPI
+
+`GET /api/openapi.json` (no login) returns an OpenAPI 3.0 description generated from the server's route table: every path and method, path parameters, whether a session cookie or API token is required, and the least role (`x-required-role`). Request and response bodies are not schematised; they are described in this document.

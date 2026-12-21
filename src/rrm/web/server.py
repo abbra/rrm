@@ -22,6 +22,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 from ..storage.sync import StoreBundle
+from . import openapi
 from ..forges import ForgeUnsupported
 from ..topics import TopicClassifier
 from . import totp
@@ -190,6 +191,7 @@ class App:
         r = self.route
         r("GET", "/healthz", lambda c: {"ok": True}, auth=False)
         r("GET", "/metrics", self.metrics, auth=False)
+        r("GET", "/api/openapi.json", lambda c: openapi.build(self.routes, required_role), auth=False)
         r("GET", "/api/stream", self.stream)
         r("GET", "/api/session", self.session, auth=False)
         r("POST", "/api/setup", self.setup, auth=False)
