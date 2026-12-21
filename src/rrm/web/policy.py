@@ -18,6 +18,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "skip_draft_prs": True,
     "ignore_authors": [],
     "ignore_labels": [],
+    "suggest_reviewers": 0,  # 0: off; else name up to this many past contributors on matching topics in the review
     "skip_paths": [],  # globs: a PR whose changed files ALL match is not reviewed (docs-only, generated code...)
     "manual_paths": [],  # globs: a PR touching ANY matching file is never auto-published
     "publish": {"pr_review": "manual", "issue_triage": "manual"},
@@ -72,7 +73,7 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     for key, allowed in _ENUMS.items():
         if out[key] not in allowed:
             raise ValueError(f"policy.{key} must be one of {', '.join(allowed)}")
-    for key, lo, hi in (("window_days", 1, 3650), ("max_diff_bytes", 1_000, 10_000_000), ("stale_days", 0, 3650)):
+    for key, lo, hi in (("window_days", 1, 3650), ("suggest_reviewers", 0, 10), ("max_diff_bytes", 1_000, 10_000_000), ("stale_days", 0, 3650)):
         if isinstance(out[key], bool) or not isinstance(out[key], int) or not lo <= out[key] <= hi:
             raise ValueError(f"policy.{key} must be an integer between {lo} and {hi}")
     rd = out["retention_days"]

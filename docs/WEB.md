@@ -160,3 +160,7 @@ Read-only, unauthenticated issue listing through the REST adapters was run again
 ### Pushes during a review
 
 If a new push arrives while a PR review is running (or retrying), the older review is discarded when it finishes ("superseded by a newer push") and the queued job reviews the new head. Undecided queue items for the same PR are replaced as before.
+
+### Reviewer suggestions
+
+`suggest_reviewers: N` (0 = off, max 10) appends up to N past contributors to a PR review comment, ranked by overlap between their expertise topics (from the project's contributor memory) and the PR's topics, then by submission count. The PR author and `ignore_authors` are skipped; contributors with no shared topic are never named. The handle is their forge login alias when known, otherwise their stored display name.
