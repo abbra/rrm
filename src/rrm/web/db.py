@@ -115,6 +115,7 @@ class WebDB:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fresh = not self.path.exists()
         self._lock = threading.RLock()
+        self._changed, self._version = threading.Condition(), 0
         self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         if fresh:  # the file stores forge tokens and API keys in clear text
@@ -172,7 +173,17 @@ class WebDB:
         with self._lock:
             cur = self.conn.execute(sql, tuple(params))
             self.conn.commit()
-            return cur
+        with self._changed:  # wakes live-update streams; job log lines deliberately do not
+            self._version += 1
+            self._changed.notify_all()
+        return cur
+
+    def wait_change(self, seen: int, timeout: float) -> int:
+        """Block up to `timeout` s until some write happened after version `seen`; returns the current version."""
+        with self._changed:
+            if self._version == seen:
+                self._changed.wait(timeout)
+            return self._version
 
     # ---- audit -------------------------------------------------------------------
     def audit(self, actor: str, action: str, detail: str = "") -> None:

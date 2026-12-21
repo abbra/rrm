@@ -129,3 +129,7 @@ Logs go to stderr. `--log-format json` emits one JSON object per line (`ts`, `le
 ### Search and audit export
 
 The review queue, Jobs tab and Audit log have a Search box (case-insensitive substring; `%` and `_` are literal): queue items match title, ref, body and verdict; jobs match ref, kind and error; audit entries match actor, action and detail. Admins can download the audit log from the Audit page or `GET /api/audit/export?format=csv|json[&q=][&since=<ISO>][&until=<ISO>]` (up to 100000 rows, newest last). CSV cells that start with `= + - @` are prefixed with `'` so spreadsheets do not execute them. Every export is itself audited.
+
+### Live updates
+
+The UI opens `GET /api/stream` (server-sent events, any logged-in role). Every database write wakes it; the page then silently re-fetches the Dashboard, review queue or Jobs/Events list (not Deliveries, not while a form control has focus). Pings every 15 s keep proxies from closing it; it ends after an hour (the browser reconnects and re-authenticates) and at most 64 streams are served at once. Behind a reverse proxy, disable response buffering for `/api/stream` (`X-Accel-Buffering: no` is sent for nginx). The 15 s polling remains as a fallback.

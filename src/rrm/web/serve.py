@@ -59,6 +59,7 @@ def serve(data_dir: str | Path, *, host: str, port: int, public_url: str = "", w
     except KeyboardInterrupt:
         pass
     finally:
+        app.closing.set()
         server.server_close()
         worker.stop()
         db.close()

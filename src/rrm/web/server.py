@@ -51,6 +51,38 @@ class Text:
         self.body, self.content_type, self.filename = body.encode(), content_type, filename
 
 
+class Stream:
+    """Server-sent events: one `data: {}` per database change (the page then re-fetches), pings in between.
+
+    Ends after `max_seconds` or at shutdown; EventSource reconnects and so re-authenticates.
+    """
+
+    def __init__(self, db: WebDB, closing: threading.Event, release: Callable[[], None], max_seconds: float = 3600.0) -> None:
+        self.db, self.closing, self.release, self.max_seconds = db, closing, release, max_seconds
+
+    def run(self, h: "Handler") -> None:
+        try:
+            h.send_response(200)
+            for k, v in (("Content-Type", "text/event-stream"), ("Cache-Control", "no-store"), ("X-Accel-Buffering", "no"),
+                         ("X-Content-Type-Options", "nosniff")):
+                h.send_header(k, v)
+            h.end_headers()
+            h.close_connection = True
+            h.wfile.write(b"retry: 3000\n\n")
+            h.wfile.flush()
+            seen, idle, end = self.db.wait_change(-1, 0), 0, time.monotonic() + self.max_seconds
+            while not self.closing.is_set() and time.monotonic() < end:
+                now = self.db.wait_change(seen, 1.0)
+                idle = 0 if now != seen else idle + 1
+                if now != seen or idle >= 15:
+                    h.wfile.write(b"data: {}\n\n" if now != seen else b": ping\n\n")
+                    h.wfile.flush()
+                    idle = 0
+                seen = now
+        finally:
+            self.release()
+
+
 def _search(text: str, columns: tuple[str, ...]) -> tuple[list[str], list[Any]]:
     """WHERE fragment matching `text` (case-insensitive substring) in any of `columns`."""
     text = text.strip()[:200]
@@ -81,6 +113,7 @@ class App:
         self.db, self.root, self.public_url = db, Path(root), public_url.rstrip("/")
         self.secure_cookies, self.worker = secure_cookies, worker
         self.metrics_token, self.webhook_counts = metrics_token, WebhookCounters()
+        self.closing, self._streams, self._streams_lock = threading.Event(), 0, threading.Lock()
         self.setup_token = secrets.token_urlsafe(16) if db.user_count() == 0 else ""
         self._failures: dict[str, list[float]] = {}
         self._lock = threading.Lock()
@@ -155,6 +188,7 @@ class App:
         r = self.route
         r("GET", "/healthz", lambda c: {"ok": True}, auth=False)
         r("GET", "/metrics", self.metrics, auth=False)
+        r("GET", "/api/stream", self.stream)
         r("GET", "/api/session", self.session, auth=False)
         r("POST", "/api/setup", self.setup, auth=False)
         r("POST", "/api/login", self.login, auth=False)
@@ -211,6 +245,20 @@ class App:
         r("GET", "/api/audit/export", self.audit_export)
         r("POST", "/api/maintenance/cleanup", self.cleanup_now)
         r("POST", r"/hooks/([a-z0-9-]+)", self.webhook, auth=False)
+
+    MAX_STREAMS = 64
+
+    def stream(self, c: "Request") -> Stream:
+        with self._streams_lock:
+            if self._streams >= self.MAX_STREAMS:
+                raise ApiError(503, "too many live-update connections")
+            self._streams += 1
+
+        def release() -> None:
+            with self._streams_lock:
+                self._streams -= 1
+
+        return Stream(self.db, self.closing, release)
 
     def metrics(self, c: "Request") -> Text:
         # Disabled (404) unless a token is configured: the numbers and project slugs are not public.
@@ -964,6 +1012,8 @@ class Handler(BaseHTTPRequestHandler):
                 if self.command != "GET" and req.path.startswith("/api/") and req.headers.get("X-Requested-With") != "rrm" and not req.via_token:
                     raise ApiError(403, "missing X-Requested-With header")  # CSRF guard; SameSite=Strict is the first layer
                 result = fn(req, *m.groups())
+                if isinstance(result, Stream):
+                    return result.run(self)
                 if isinstance(result, Text):
                     extra = {"Content-Disposition": f'attachment; filename="{result.filename}"'} if result.filename else None
                     return self._send(200, result.body, result.content_type, extra)

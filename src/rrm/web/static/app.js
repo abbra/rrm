@@ -208,7 +208,23 @@ function showAuth() {
   user.focus();
 }
 
+let live = null;
+function startLive() {
+  if (live || !window.EventSource) return;
+  let timer = 0;
+  live = new EventSource('/api/stream');
+  // a burst of changes (one job touches several rows) triggers a single re-render
+  // never re-render under someone who is typing or has a form control focused (e.g. editing a draft)
+  const busy = () => main.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
+  live.onmessage = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { if (!busy()) state.refresh?.().catch(() => {}); }, 500);
+  };
+}
+function stopLive() { live?.close(); live = null; }
+
 function showApp() {
+  startLive();
   nav.hidden = false;
   userbox.hidden = false;
   document.getElementById('who').textContent = `${state.session.username} (${state.session.role})`;
@@ -221,7 +237,7 @@ function showApp() {
 
 const ROUTES = { dashboard: viewDashboard, queue: viewQueue, projects: viewProjects, jobs: viewJobs, job: viewJob, users: viewUsers, audit: viewAudit, channels: viewChannels };
 
-async function route() {
+async function route(silent = false) {
   if (!state.session.authenticated) return;
   const [path, query = ''] = location.hash.replace(/^#\/?/, '').split('?');
   const [name = 'dashboard', ...args] = path.split('/').filter(Boolean);
@@ -232,7 +248,7 @@ async function route() {
     if (a.dataset.r === key) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
   }
-  main.replaceChildren(h('p', { class: 'muted' }, 'Loading…'));
+  if (!silent) main.replaceChildren(h('p', { class: 'muted' }, 'Loading…'));
   try {
     const node = await ROUTES[key](new URLSearchParams(query), args);
     if (token !== renderToken) return;
@@ -327,6 +343,7 @@ async function viewQueue(q) {
       btn('Drop selected', bulk('drop'), 'danger small')),
     list, pg);
   await load();
+  state.refresh = load;
   return root;
 }
 
@@ -857,6 +874,7 @@ async function viewJobs(q) {
       tab === 'jobs' && searchBox(search, (v) => go('jobs', { tab, status, project, q: v })),
       tab === 'deliveries' && redeliverSelected),
     content, pager(d.total, offset, nextPage));
+  if (tab !== 'deliveries') state.refresh = () => route(true);  // deliveries have a selection that a re-render would lose
   return root;
 }
 
@@ -1015,11 +1033,12 @@ async function viewAudit(q) {
 // ---------------------------------------------------------------- boot
 document.getElementById('logout').addEventListener('click', guard(async () => {
   await api('POST', '/api/logout');
+  stopLive();
   state.session = { authenticated: false, setup_required: false };
   location.hash = '';
   showAuth();
 }));
-window.addEventListener('hashchange', route);
+window.addEventListener('hashchange', () => route());
 document.addEventListener('visibilitychange', () => { if (!document.hidden) state.refresh?.().catch(() => {}); });
 setInterval(() => { if (!document.hidden) state.refresh?.().catch(() => {}); }, 15000);
 
