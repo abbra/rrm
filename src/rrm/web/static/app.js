@@ -977,7 +977,7 @@ async function viewProject(id) {
 
   const root = h('div', null, h('p', null, h('a', { href: '#/projects' }, '← Projects')),
     h('h1', null, isNew ? 'New project' : (p.name || p.slug)), form);
-  if (!isNew) root.append(projectActions(p), membersPanel(p.id), usagePanel(p.id), thresholdPanel(p.id), backtestPanel(p.id), memoryPanel(p.id));
+  if (!isNew) root.append(projectActions(p), membersPanel(p.id), usagePanel(p.id), thresholdPanel(p.id), backtestPanel(p.id), releaseNotesPanel(p.id), memoryPanel(p.id));
   return root;
 }
 
@@ -1125,6 +1125,19 @@ function thresholdPanel(id) {
   paint().catch(() => out.replaceChildren(h('p', { class: 'error' }, 'Could not load tuning data.')));
   return h('section', { class: 'panel' },
     h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Duplicate threshold tuning'), btn('Refresh', paint, 'small')), out);
+}
+
+function releaseNotesPanel(id) {
+  const days = inp('number', '14', { min: '1', max: '365', 'aria-label': 'Days' });
+  const out = h('textarea', { rows: '10', readonly: '', 'aria-label': 'Release notes draft' });
+  const run = guard(async () => {
+    const r = await api('GET', `/api/projects/${id}/release-notes?days=${encodeURIComponent(days.value || '14')}`);
+    out.value = r.count ? r.markdown : '';
+    toast(r.count ? `${r.count} pull request(s)` : 'No published pull-request reviews in that period', r.count ? 'ok' : 'info');
+  });
+  return h('section', { class: 'panel' }, h('h2', null, 'Release notes draft'),
+    h('p', { class: 'muted' }, 'Pull requests whose reviews were published in the period, grouped by their first label. "Reviewed" stands in for "merged"; edit before use.'),
+    h('div', { class: 'row' }, h('label', null, 'Days ', days), btn('Draft', run, 'small'), btn('Copy', () => copy(out.value), 'small')), out);
 }
 
 function backtestPanel(id) {

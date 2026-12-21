@@ -440,3 +440,7 @@ Setting the policy `second_model` (another model name on the project's provider 
 ## Pull request labels
 
 `pr_label_rules` (`label:glob|glob`, for example `area/docs:docs/*|*.md`) labels a PR with every rule that matches at least one changed file, when its review is published. Supported on GitHub, GitLab and Forgejo; a forge that refuses the label does not fail the publish (the reason is stored as `labels_error` on the result). Issues keep their separate model-suggested labels (`triage_labels`, constrained by `label_vocabulary`, plus `priority_rules`). Labels are not created for you: the forge must already know them (GitHub creates unknown ones, GitLab does too, Forgejo requires them to exist).
+
+## Release-notes draft
+
+`GET /api/projects/<id>/release-notes?days=14` (also a panel on the project page) lists the pull requests whose reviews were published in the period as a Markdown draft, one bullet each (latest review per PR), grouped under the item's first label (see `pr_label_rules`) and "Other changes". No model is involved, so nothing is invented. "Reviewed" stands in for "merged": the forge's merge state is not tracked, so a PR reviewed but never merged appears too. Edit the draft before use.
