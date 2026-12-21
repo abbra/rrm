@@ -932,3 +932,76 @@ def test_users_table_migrates_role_column_as_admin(tmp_path: Path) -> None:
     db = WebDB(path)
     assert db.one("SELECT role FROM users")["role"] == "admin"  # existing deployments keep working
     db.close()
+
+
+def _login_code(web: Harness, secret: str) -> str:
+    import time
+
+    from rrm.web import totp
+
+    return totp.code_at(secret, int(time.time() // totp.STEP))
+
+
+def test_totp_matches_rfc6238_vector() -> None:
+    import base64
+
+    from rrm.web import totp
+
+    secret = base64.b32encode(b"12345678901234567890").decode()
+    assert totp.code_at(secret, 59 // 30) == "287082"
+    assert totp.verify(secret, "287082", now=59) == 1
+    assert totp.verify(secret, "287082", last_step=1, now=59) is None  # replay of a used step
+    assert totp.verify(secret, "000000", now=59) is None
+
+
+def test_two_factor_login_flow(web: Harness) -> None:
+    _, t = web.req("POST", "/api/me/totp/setup")
+    assert web.req("GET", "/api/me/totp")[1]["enabled"] is False  # not active until proven
+    assert web.req("POST", "/api/me/totp/enable", {"code": "000000"})[0] == 400
+    assert web.req("POST", "/api/me/totp/enable", {"code": _login_code(web, t["secret"])})[0] == 200
+    assert "secret" not in web.db.one("SELECT totp_secret FROM users")["totp_secret"]  # stored sealed, not raw
+    web.cookie = ""
+    s, r = web.req("POST", "/api/login", {"username": "admin", "password": "correct horse"})
+    assert s == 200 and r == {"totp_required": True} and web.cookie == ""
+    assert web.req("POST", "/api/login", {"username": "admin", "password": "correct horse", "code": "123456"})[0] == 401
+    # the code used to enable 2FA is burnt, so a fresh login needs the next step's code
+    code = _login_code(web, t["secret"])
+    used = web.db.one("SELECT totp_last FROM users")["totp_last"]
+    from rrm.web import totp
+    import time
+    nxt = totp.code_at(t["secret"], int(time.time() // 30) + 1) if used >= int(time.time() // 30) else code
+    assert web.req("POST", "/api/login", {"username": "admin", "password": "correct horse", "code": nxt})[0] == 200
+    assert web.req("POST", "/api/me/totp/disable", {"password": "wrong"})[0] == 403
+    assert web.req("POST", "/api/me/totp/disable", {"password": "correct horse"})[0] == 200
+    assert web.req("GET", "/api/me/totp")[1]["enabled"] is False
+
+
+def test_failed_logins_lock_the_account(web: Harness) -> None:
+    web.db.create_user("victim", "correct horse", "viewer")
+    web.cookie = ""
+    for i in range(11):
+        s = web.req("POST", "/api/login", {"username": "Victim", "password": f"guess{i}"},
+                    headers={"X-Forwarded-For": f"10.0.0.{i}"})[0]
+        if s == 429:
+            break
+    assert s == 429
+    assert web.req("POST", "/api/login", {"username": "victim", "password": "correct horse"})[0] == 429
+
+
+def test_api_tokens_authenticate_without_csrf_and_cannot_manage_account(web: Harness) -> None:
+    p = make_project(web)
+    _, t = web.req("POST", "/api/me/tokens", {"name": "ci"})
+    assert t["token"].startswith("rrm_")
+    assert "token" not in web.req("GET", "/api/me/tokens")[1]["items"][0]
+    assert web.db.one("SELECT token_hash FROM api_tokens")["token_hash"] != t["token"]
+    web.cookie = ""
+    auth = {"Authorization": f"Bearer {t['token']}"}
+    assert web.req("GET", "/api/projects", headers=auth)[0] == 200
+    assert web.req("POST", f"/api/projects/{p['id']}/sync", {}, headers=auth, csrf=False)[0] != 401
+    assert web.req("GET", "/api/me/tokens", headers=auth)[0] == 403
+    assert web.req("GET", "/api/projects", headers={"Authorization": "Bearer rrm_nope"})[0] == 401
+    assert web.db.one("SELECT last_used_at FROM api_tokens")["last_used_at"]
+    web.req("POST", "/api/login", {"username": "admin", "password": "correct horse"})
+    assert web.req("DELETE", f"/api/me/tokens/{web.req('GET', '/api/me/tokens')[1]['items'][0]['id']}")[0] == 200
+    web.cookie = ""
+    assert web.req("GET", "/api/projects", headers=auth)[0] == 401
