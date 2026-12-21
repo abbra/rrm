@@ -1431,3 +1431,16 @@ def test_path_rules_skip_review_or_force_manual_approval(web: Harness) -> None:
     web.hook(p, "pull_request", pr_payload(), "d2")
     web.drain()
     assert web.adapter.calls == [] and web.req("GET", "/api/outbox?status=pending")[1]["total"] == 1
+
+
+def test_review_of_an_outdated_push_is_discarded(web: Harness) -> None:
+    p = make_project(web)
+    web.hook(p, "pull_request", pr_payload(), "d1")
+    old = web.db.claim_job()  # the worker is busy with the first push...
+    web.hook(p, "pull_request", pr_payload(action="synchronize"), "d2")  # ...when a second one arrives
+    web.worker._run_job(old)
+    row = web.db.one("SELECT status, error FROM jobs WHERE id = ?", (old["id"],))
+    assert row["status"] == "done" and "superseded" in row["error"]
+    assert web.req("GET", "/api/outbox?status=all")[1]["total"] == 0
+    web.drain()  # the newer job produces the one review
+    assert web.req("GET", "/api/outbox?status=pending")[1]["total"] == 1
