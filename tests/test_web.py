@@ -3442,3 +3442,17 @@ def test_secret_references_are_resolved_when_read_and_survive_a_save(web: Harnes
     assert row["token"] == "rotated" and row["refs"]["token"] == "env:RRM_TEST_TOKEN" and row["refs"]["webhook_secret"] == f"file:{f}"
     # webhooks are verified against the resolved secret
     assert web.hook(p, "ping", {}, "ref1", secret="file-secret-value")[0] == 200
+
+
+def test_helm_chart_only_references_values_it_defines() -> None:
+    import re
+    from pathlib import Path
+    chart = Path(__file__).resolve().parent.parent / "deploy" / "helm" / "rrm"
+    values = (chart / "values.yaml").read_text()
+    top = set(re.findall(r"^([A-Za-z]\w*):", values, re.M))
+    sub_keys = {"tls": {"enabled", "secretName"}, "ingress": {"className"}, "storage": {"data", "backups", "className"},
+                "backup": {"hours", "keep"}}
+    for m in re.finditer(r"\.Values\.(\w+)(?:\.(\w+))?", (chart / "templates" / "all.yaml").read_text()):
+        assert m.group(1) in top, m.group(0)
+        if m.group(2) and m.group(1) in sub_keys:
+            assert m.group(2) in sub_keys[m.group(1)], m.group(0)
