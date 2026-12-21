@@ -3237,3 +3237,19 @@ def test_release_notes_draft_groups_published_prs_by_label_and_skips_unpublished
     assert "## area/auth" in notes["markdown"] and "(#41)" in notes["markdown"] and "#42" not in notes["markdown"]
     web.db.x("UPDATE outbox SET published_at = ?", (_ago(30),))
     assert web.req("GET", f"/api/projects/{p['id']}/release-notes?days=7")[1]["count"] == 0  # outside the period
+
+
+def test_issue_triage_names_reviewed_prs_that_claim_to_fix_it(web: Harness) -> None:
+    p = make_project(web, link_prs_to_issues=True, comment_on_non_duplicates=False)
+    web.adapter.description = "Fixes #5"
+    web.hook(p, "pull_request", pr_payload(7), "lp1")
+    web.drain()
+    web.hook(p, "issues", issue_payload(5, "Zebra crossing flicker", "Nothing similar in wording here.", "2026-12-01T10:00:00+00:00"), "lp2")
+    web.drain()
+    item = next(i for i in web.req("GET", "/api/outbox?status=pending")[1]["items"] if i["kind"] == "issue_triage")
+    assert "Related pull requests" in item["body"] and "#7" in item["body"] and "says it fixes this" in item["body"]
+    assert web.req("GET", f"/api/outbox/{item['id']}")[1]["detail"]["related_prs"][0]["explicit"] is True
+    assert web.req("PUT", f"/api/projects/{p['id']}", {"policy": {"link_prs_to_issues": False}})[0] == 200
+    web.hook(p, "issues", issue_payload(6, "Another zebra", "Different words entirely.", "2026-12-02T10:00:00+00:00"), "lp3")
+    web.drain()
+    assert not [i for i in web.req("GET", "/api/outbox?status=pending")[1]["items"] if i["target_ref"] == "6"]  # off: no note, nothing to say
