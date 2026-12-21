@@ -7,6 +7,7 @@ import hmac
 import http.server
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -2020,3 +2021,91 @@ def test_register_webhook_needs_public_url_and_token_then_reports_the_forge_resu
     monkeypatch.setattr("rrm.web.server.project_adapter", boom)
     s, out = web.req("POST", f"/api/projects/{p['id']}/webhook")
     assert s == 502 and "Resource not accessible" in out["error"]
+
+
+class FakeIdP:
+    """Stands in for the issuer's HTTP endpoints; the id_token carries whatever `claims` says."""
+
+    def __init__(self) -> None:
+        self.claims: dict[str, Any] = {}
+        self.token_requests: list[dict[str, str]] = []
+
+    def __call__(self, url: str, data: dict[str, str] | None = None) -> dict[str, Any]:
+        if url.endswith("/.well-known/openid-configuration"):
+            return {"issuer": "https://idp.example", "authorization_endpoint": "https://idp.example/auth",
+                    "token_endpoint": "https://idp.example/token"}
+        assert url == "https://idp.example/token" and data
+        self.token_requests.append(data)
+        import base64
+        payload = base64.urlsafe_b64encode(json.dumps(self.claims).encode()).decode().rstrip("=")
+        return {"id_token": f"e30.{payload}.sig"}
+
+
+def _sso_flow(web: Harness, idp: FakeIdP, **claims: Any) -> tuple[int, str, str]:
+    """Run login -> callback like a browser; returns the callback's status, its Location and the session cookie."""
+    import base64
+    import http.client
+    import urllib.parse as up
+
+    host, port = web.base.removeprefix("http://").split(":")
+
+    def get(path: str, cookie: str = "") -> http.client.HTTPResponse:
+        conn = http.client.HTTPConnection(host, int(port))
+        conn.request("GET", path, headers={"Cookie": cookie} if cookie else {})
+        return conn.getresponse()
+
+    r = get("/api/oidc/login")
+    assert r.status == 302
+    loc = up.urlparse(r.getheader("Location"))
+    q = {k: v[0] for k, v in up.parse_qs(loc.query).items()}
+    assert q["code_challenge_method"] == "S256" and q["redirect_uri"] == "https://rrm.example/api/oidc/callback"
+    state_cookie = r.getheader("Set-Cookie").split(";")[0]
+    idp.claims = {"iss": "https://idp.example", "aud": "rrm", "exp": time.time() + 60, "nonce": q["nonce"], "sub": "u1",
+                  "email": "dana@corp.example", **claims}
+    r = get(f"/api/oidc/callback?code=abc&state={q['state']}", state_cookie)
+    # PKCE: the verifier sent to the token endpoint hashes to the challenge sent to the authorize endpoint
+    if idp.token_requests:
+        digest = base64.urlsafe_b64encode(hashlib.sha256(idp.token_requests[-1]["code_verifier"].encode()).digest()).rstrip(b"=")
+        assert digest.decode() == q["code_challenge"]
+    cookies = [v.split(";")[0] for k, v in r.getheaders() if k == "Set-Cookie" and v.startswith("rrm_session")]
+    return r.status, r.getheader("Location") or "", (cookies or [""])[0]
+
+
+def test_oidc_sign_in_provisions_a_user_and_rejects_bad_tokens(web: Harness) -> None:
+    from rrm.web.oidc import OIDC
+    idp = FakeIdP()
+    web.app.public_url = "https://rrm.example"
+    web.app.oidc = OIDC("https://idp.example", "rrm", "shh", "approver", "corp.example", fetch=idp)
+    assert web.req("GET", "/api/session")[1]["oidc"] is True
+    status, loc, session = _sso_flow(web, idp)
+    assert status == 302 and loc == "https://rrm.example/" and session
+    web.cookie = session
+    me = web.req("GET", "/api/session")[1]
+    assert me["username"] == "dana@corp.example" and me["role"] == "approver"
+    # signing in again reuses the account
+    _sso_flow(web, idp)
+    assert web.db.q("SELECT COUNT(*) n FROM users WHERE sso != ''")[0]["n"] == 1
+    # bad tokens never create a session
+    for bad in ({"aud": "other"}, {"iss": "https://evil.example"}, {"exp": time.time() - 5}, {"nonce": "wrong"},
+                {"email": "eve@evil.example", "sub": "u2"}, {"email": "x@corp.example", "email_verified": False, "sub": "u3"}):
+        status, _, session = _sso_flow(web, idp, **bad)
+        assert status in (400, 403) and not session, bad
+    # a local account is never taken over by a matching e-mail address
+    web.db.create_user("local@corp.example", "correct horse", "admin")
+    status, _, session = _sso_flow(web, idp, email="local@corp.example", sub="u4")
+    assert status == 403 and not session
+
+
+def test_oidc_state_is_single_use_and_bound_to_the_browser(web: Harness) -> None:
+    from rrm.web.oidc import OIDC
+    idp = FakeIdP()
+    web.app.public_url = "https://rrm.example"
+    web.app.oidc = OIDC("https://idp.example", "rrm", "shh", fetch=idp)
+    rec = {"state": "s1", "nonce": "n", "verifier": "v"}
+    web.db.oidc_put(rec, 600)
+    assert web.db.oidc_take("s1") == rec and web.db.oidc_take("s1") is None  # replay fails
+    web.db.oidc_put({"state": "s2", "nonce": "n", "verifier": "v"}, -1)
+    assert web.db.oidc_take("s2") is None  # expired
+    assert web.req("GET", "/api/oidc/callback?code=x&state=s3")[0] == 400  # no matching cookie
+    web.app.oidc = None
+    assert web.req("GET", "/api/oidc/login")[0] == 404
