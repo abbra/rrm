@@ -366,8 +366,24 @@ async function viewQueue(q) {
     onchange: () => list.querySelectorAll('input.sel').forEach((c) => { c.checked = all.checked; }),
   });
 
+  const saved = (await api('GET', '/api/me/filters')).items;
+  const savedBar = h('div', { class: 'row' },
+    saved.length && h('label', null, 'Saved filters', sel([['', 'Choose…'], ...saved.map((f) => [f.id, f.name])], '', {
+      onchange: (e) => { const f = saved.find((x) => String(x.id) === e.target.value); if (f) go('queue', { status: 'pending', project: '', q: '', ...f.filter }); },
+    })),
+    btn('Save this filter', guard(async () => {
+      const name = prompt('Name for this filter');
+      if (!name) return;
+      await api('POST', '/api/me/filters', { name, filter: { status, project: String(project), q: search } });
+      toast('Filter saved', 'ok');
+      await route();
+    }), 'small'),
+    saved.length && sel([['', 'Delete a saved filter…'], ...saved.map((f) => [f.id, f.name])], '', {
+      onchange: guard(async (e) => { await api('DELETE', `/api/me/filters/${e.target.value}`); toast('Filter deleted', 'ok'); await route(); }),
+    }));
   const root = h('div', null,
     h('h1', null, 'Review queue'),
+    savedBar,
     h('div', { class: 'filters' },
       h('label', null, 'Status', sel(['pending', 'approved', 'published', 'dropped', 'failed', 'all'], status,
         { onchange: (e) => go('queue', { status: e.target.value, project, q: search }) })),

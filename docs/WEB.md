@@ -386,3 +386,7 @@ Set `llm_price_in` and `llm_price_out` (price per million tokens, in whatever cu
 ## Process metrics and SLA
 
 The dashboard's "Review process" table shows, per project over 30 days, the median and 90th-percentile hours from a result being queued to an admin's decision (auto-published items are excluded), the median hours from decision to publication, the backlog and its oldest item, and SLA breaches (`GET /api/stats/process?days=N`). Set `sla_hours` in the policy and every result still pending after that long raises one `sla_breach` notification (subscribe a channel to the event; it is checked with the other maintenance work, roughly every cleanup interval). `/metrics` adds `rrm_outbox_oldest_pending_age_seconds` and `rrm_outbox_sla_breached` per project for alerting. The SLA clock is wall time: no business-hours calendar.
+
+## Saved queue filters
+
+On the review queue, "Save this filter" stores the current status, project and search under a name; the "Saved filters" menu applies one and the second menu deletes one. Filters are private to the signed-in user (`GET/POST /api/me/filters`, `DELETE /api/me/filters/<id>`; saving a name again replaces it; 50 per user).

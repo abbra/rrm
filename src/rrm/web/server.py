@@ -292,6 +292,9 @@ class App:
             "items": self.db.q("SELECT id, username, role, created_at FROM users ORDER BY id") if _is_admin(c) else [],
             "me": c.user["username"], "role": c.user["role"], "roles": list(ROLES)})
         r("PUT", r"/api/users/(\d+)", self.user_update)
+        r("GET", "/api/me/filters", self.filter_list)
+        r("POST", "/api/me/filters", self.filter_save)
+        r("DELETE", r"/api/me/filters/(\d+)", self.filter_delete)
         r("GET", "/api/me/passkeys", self.passkey_list)
         r("POST", "/api/me/passkeys/begin", self.passkey_begin)
         r("POST", "/api/me/passkeys/finish", self.passkey_finish)
@@ -482,6 +485,33 @@ class App:
     def _session_only(self, c: "Request") -> None:
         if c.via_token:
             raise ApiError(403, "manage your account in the web UI, not with an API token")
+
+    # ---- saved review-queue filters, private to the user ----
+    FILTER_KEYS = ("status", "project", "q")
+
+    def filter_list(self, c: "Request") -> dict[str, Any]:
+        return {"items": [{"id": r["id"], "name": r["name"], "filter": json.loads(r["filter_json"])}
+                          for r in self.db.q("SELECT id, name, filter_json FROM saved_filters WHERE user_id = ? ORDER BY name", (c.user["id"],))]}
+
+    def filter_save(self, c: "Request") -> dict[str, Any]:
+        b = c.json()
+        name = str(b.get("name", "")).strip()
+        spec = b.get("filter")
+        if not name or len(name) > 64:
+            raise ApiError(400, "name must be 1-64 characters")
+        if not isinstance(spec, dict) or any(k not in self.FILTER_KEYS or not isinstance(v, str) or len(v) > 200 for k, v in spec.items()):
+            raise ApiError(400, f"filter must be an object with string values for {', '.join(self.FILTER_KEYS)}")
+        if self.db.q("SELECT COUNT(*) n FROM saved_filters WHERE user_id = ?", (c.user["id"],))[0]["n"] >= 50 and \
+                not self.db.one("SELECT 1 FROM saved_filters WHERE user_id = ? AND name = ?", (c.user["id"], name)):
+            raise ApiError(400, "at most 50 saved filters")
+        self.db.x("INSERT INTO saved_filters(user_id, name, filter_json, created_at) VALUES (?,?,?,?) "
+                  "ON CONFLICT(user_id, name) DO UPDATE SET filter_json = excluded.filter_json", (c.user["id"], name, json.dumps(spec), now_iso()))
+        return self.filter_list(c)
+
+    def filter_delete(self, c: "Request", fid: str) -> dict[str, Any]:
+        if not self.db.x("DELETE FROM saved_filters WHERE id = ? AND user_id = ?", (int(fid), c.user["id"])).rowcount:
+            raise ApiError(404, "no such filter")
+        return self.filter_list(c)
 
     PASSKEY_TTL = 300
 
