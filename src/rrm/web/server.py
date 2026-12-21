@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import hmac
+import io
 import ipaddress
 import ssl
 import json
@@ -43,10 +45,19 @@ LOGIN_WINDOW, LOGIN_MAX_FAILURES = 300, 10
 
 
 class Text:
-    """Non-JSON response body."""
+    """Non-JSON response body; `filename` makes browsers download it."""
 
-    def __init__(self, body: str, content_type: str) -> None:
-        self.body, self.content_type = body.encode(), content_type
+    def __init__(self, body: str, content_type: str, filename: str = "") -> None:
+        self.body, self.content_type, self.filename = body.encode(), content_type, filename
+
+
+def _search(text: str, columns: tuple[str, ...]) -> tuple[list[str], list[Any]]:
+    """WHERE fragment matching `text` (case-insensitive substring) in any of `columns`."""
+    text = text.strip()[:200]
+    if not text or not columns:
+        return [], []
+    like = "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    return ["(" + " OR ".join(f"{col} LIKE ? ESCAPE '\\'" for col in columns) + ")"], [like] * len(columns)
 
 
 class ApiError(Exception):
@@ -197,6 +208,7 @@ class App:
         r("DELETE", r"/api/users/(\d+)", self.user_delete)
         r("POST", "/api/password", self.password)
         r("GET", "/api/audit", self.audit_list)
+        r("GET", "/api/audit/export", self.audit_export)
         r("POST", "/api/maintenance/cleanup", self.cleanup_now)
         r("POST", r"/hooks/([a-z0-9-]+)", self.webhook, auth=False)
 
@@ -444,9 +456,12 @@ class App:
         rows = self.db.q(f"SELECT {select} FROM {table} x{clause} ORDER BY {order} LIMIT ? OFFSET ?", [*params, limit, offset])
         return {"items": rows, "total": total}
 
-    def _filters(self, c: "Request", status_ok: tuple[str, ...] = ()) -> tuple[list[str], list[Any]]:
+    def _filters(self, c: "Request", status_ok: tuple[str, ...] = (), search: tuple[str, ...] = ()) -> tuple[list[str], list[Any]]:
         where: list[str] = []
         params: list[Any] = []
+        where_q, params_q = _search(c.query.get("q", ""), search)
+        where += where_q
+        params += params_q
         status = c.query.get("status", "")
         if status and status != "all":
             if status_ok and status not in status_ok:
@@ -464,7 +479,7 @@ class App:
                           "x.*, (SELECT slug FROM projects WHERE id = x.project_id) AS project_slug", "x.id DESC")
 
     def jobs_list(self, c: "Request") -> dict[str, Any]:
-        where, params = self._filters(c)
+        where, params = self._filters(c, search=("x.ref", "x.kind", "x.error"))
         page = self._page("jobs", where, params, c,
                           "x.id, x.project_id, x.kind, x.ref, x.status, x.attempts, x.error, x.created_at, x.started_at, "
                           "x.finished_at, (SELECT slug FROM projects WHERE id = x.project_id) AS project_slug", "x.id DESC")
@@ -490,7 +505,32 @@ class App:
                            "FROM jobs WHERE id=?", (int(jid),)) or {}
 
     def audit_list(self, c: "Request") -> dict[str, Any]:
-        return self._page("audit", [], [], c, "x.*", "x.id DESC")
+        where, params = _search(c.query.get("q", ""), ("x.actor", "x.action", "x.detail"))
+        return self._page("audit", where, params, c, "x.*", "x.id DESC")
+
+    EXPORT_MAX = 100_000
+
+    def audit_export(self, c: "Request") -> Text:
+        fmt = c.query.get("format", "csv")
+        if fmt not in ("csv", "json"):
+            raise ApiError(400, "format must be csv or json")
+        where, params = _search(c.query.get("q", ""), ("x.actor", "x.action", "x.detail"))
+        for key, op in (("since", ">="), ("until", "<")):  # ISO timestamps compare as text
+            if c.query.get(key):
+                where.append(f"x.at {op} ?")
+                params.append(c.query[key])
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        rows = self.db.q(f"SELECT x.id, x.at, x.actor, x.action, x.detail FROM audit x{clause} ORDER BY x.id LIMIT ?",
+                         [*params, self.EXPORT_MAX])
+        self.db.audit(c.user["username"], "audit_export", f"{len(rows)} rows as {fmt}")
+        if fmt == "json":
+            return Text(json.dumps(rows, indent=1), "application/json", "audit.json")
+        out = io.StringIO()
+        w = csv.writer(out)
+        w.writerow(["id", "at", "actor", "action", "detail"])
+        for r in rows:  # a leading = + - @ would be run as a formula by spreadsheets
+            w.writerow([f"'{v}" if isinstance(v, str) and v[:1] in "=+-@\t\r" else v for v in r.values()])
+        return Text(out.getvalue(), "text/csv; charset=utf-8", "audit.csv")
 
     def cleanup_now(self, c: "Request") -> dict[str, Any]:
         if not self.worker:
@@ -554,7 +594,7 @@ class App:
 
     # ---- outbox -----------------------------------------------------------------------
     def outbox_list(self, c: "Request") -> dict[str, Any]:
-        where, params = self._filters(c, OUTBOX_STATUSES)
+        where, params = self._filters(c, OUTBOX_STATUSES, ("x.target_title", "x.target_ref", "x.body", "x.verdict"))
         page = self._page("outbox", where, params, c, "x.*", "x.id DESC")
         page["items"] = [self._outbox_public(self.db.outbox_row(r)) for r in page["items"]]
         return page
@@ -925,7 +965,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(403, "missing X-Requested-With header")  # CSRF guard; SameSite=Strict is the first layer
                 result = fn(req, *m.groups())
                 if isinstance(result, Text):
-                    return self._send(200, result.body, result.content_type)
+                    extra = {"Content-Disposition": f'attachment; filename="{result.filename}"'} if result.filename else None
+                    return self._send(200, result.body, result.content_type, extra)
                 return self._json(200, result, req.set_cookie)
             if allowed_methods:
                 raise ApiError(405, "method not allowed")

@@ -125,3 +125,7 @@ Logs go to stderr. `--log-format json` emits one JSON object per line (`ts`, `le
 ### Job log
 
 **Jobs → #id** opens a job's log: start/finish lines with duration, fetch and LLM-call lines, and the traceback of a failure (all attempts, newest last; at most 300 lines per job, kept as long as the job), plus the job's payload and the queue items it produced. `GET /api/jobs/<id>` returns the same.
+
+### Search and audit export
+
+The review queue, Jobs tab and Audit log have a Search box (case-insensitive substring; `%` and `_` are literal): queue items match title, ref, body and verdict; jobs match ref, kind and error; audit entries match actor, action and detail. Admins can download the audit log from the Audit page or `GET /api/audit/export?format=csv|json[&q=][&since=<ISO>][&until=<ISO>]` (up to 100000 rows, newest last). CSV cells that start with `= + - @` are prefixed with `'` so spreadsheets do not execute them. Every export is itself audited.

@@ -151,6 +151,10 @@ async function api(method, path, body) {
   return data;
 }
 
+const searchBox = (value, submit) => h('label', null, 'Search', inp('search', value, {
+  placeholder: 'text…', 'aria-label': 'Search',
+  onkeydown: (e) => { if (e.key === 'Enter') submit(e.target.value.trim()); },
+}));
 const qs = (o) => {
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(o)) if (v !== '' && v != null) q.set(k, v);
@@ -284,6 +288,7 @@ const pct = (x) => `${Math.round(x * 100)}%`;
 async function viewQueue(q) {
   const status = q.get('status') || 'pending';
   const project = q.get('project') || '';
+  const search = q.get('q') || '';
   const offset = +q.get('offset') || 0;
   const projects = (await api('GET', '/api/projects')).items;
   const list = h('div');
@@ -291,10 +296,10 @@ async function viewQueue(q) {
   const selected = () => [...list.querySelectorAll('input.sel:checked')].map((e) => +e.dataset.id);
 
   const load = async () => {
-    const d = await api('GET', `/api/outbox${qs({ status, project_id: project, limit: LIMIT, offset })}`);
+    const d = await api('GET', `/api/outbox${qs({ status, project_id: project, q: search, limit: LIMIT, offset })}`);
     all.checked = false;
     list.replaceChildren(...(d.items.length ? d.items.map((i) => outboxCard(i, load)) : [h('p', { class: 'muted' }, 'No items.')]));
-    pg.replaceChildren(pager(d.total, offset, (o) => go('queue', { status, project, offset: o })));
+    pg.replaceChildren(pager(d.total, offset, (o) => go('queue', { status, project, q: search, offset: o })));
   };
   const bulk = (action) => async () => {
     const ids = selected();
@@ -312,9 +317,10 @@ async function viewQueue(q) {
     h('h1', null, 'Review queue'),
     h('div', { class: 'filters' },
       h('label', null, 'Status', sel(['pending', 'approved', 'published', 'dropped', 'failed', 'all'], status,
-        { onchange: (e) => go('queue', { status: e.target.value, project }) })),
+        { onchange: (e) => go('queue', { status: e.target.value, project, q: search }) })),
       h('label', null, 'Project', sel([['', 'All projects'], ...projects.map((p) => [p.id, p.name || p.slug])], project,
-        { onchange: (e) => go('queue', { status, project: e.target.value }) }))),
+        { onchange: (e) => go('queue', { status, project: e.target.value, q: search }) })),
+      searchBox(search, (v) => go('queue', { status, project, q: v }))),
     h('div', { class: 'row' },
       h('label', null, all, ' Select all on page'),
       btn('Approve selected', bulk('approve'), 'primary small'),
@@ -783,12 +789,13 @@ async function viewJobs(q) {
   const status = tab === 'jobs' ? q.get('status') || '' : '';
   const outcome = tab === 'deliveries' ? q.get('outcome') || '' : '';
   const project = q.get('project') || '';
+  const search = tab === 'jobs' ? q.get('q') || '' : '';
   const offset = +q.get('offset') || 0;
   const projects = (await api('GET', '/api/projects')).items;
   const psel = sel([['', 'All projects'], ...projects.map((p) => [p.id, p.name || p.slug])], project,
-    { onchange: (e) => go('jobs', { tab, status, project: e.target.value }) });
-  const d = await api('GET', `/api/${tab}${qs({ status, outcome, project_id: project, limit: LIMIT, offset })}`);
-  const nextPage = (o) => go('jobs', { tab, status, outcome, project, offset: o });
+    { onchange: (e) => go('jobs', { tab, status, project: e.target.value, q: search }) });
+  const d = await api('GET', `/api/${tab}${qs({ status, outcome, project_id: project, q: search, limit: LIMIT, offset })}`);
+  const nextPage = (o) => go('jobs', { tab, status, outcome, project, q: search, offset: o });
   const allBox = cbox(false, {
     'aria-label': 'Select all replayable deliveries on page',
     onchange: () => root.querySelectorAll('input.sel').forEach((c) => { c.checked = allBox.checked; }),
@@ -843,10 +850,11 @@ async function viewJobs(q) {
       h('a', { href: '#/jobs?tab=deliveries', 'aria-current': tab === 'deliveries' ? 'page' : null }, 'Deliveries')),
     h('div', { class: 'filters' },
       tab === 'jobs' && h('label', null, 'Status', sel([['', 'All'], 'queued', 'running', 'done', 'failed'], status,
-        { onchange: (e) => go('jobs', { tab, status: e.target.value, project }) })),
+        { onchange: (e) => go('jobs', { tab, status: e.target.value, project, q: search }) })),
       tab === 'deliveries' && h('label', null, 'Outcome', sel([['', 'All'], 'queued', 'ignored', 'duplicate', 'rejected'], outcome,
         { onchange: (e) => go('jobs', { tab, outcome: e.target.value, project }) })),
       h('label', null, 'Project', psel),
+      tab === 'jobs' && searchBox(search, (v) => go('jobs', { tab, status, project, q: v })),
       tab === 'deliveries' && redeliverSelected),
     content, pager(d.total, offset, nextPage));
   return root;
@@ -987,7 +995,8 @@ async function viewChannels() {
 // ---------------------------------------------------------------- audit
 async function viewAudit(q) {
   const offset = +q.get('offset') || 0;
-  const d = await api('GET', `/api/audit${qs({ limit: LIMIT, offset })}`);
+  const search = q.get('q') || '';
+  const d = await api('GET', `/api/audit${qs({ q: search, limit: LIMIT, offset })}`);
   const text = (x) => (typeof x === 'string' ? x : JSON.stringify(x));
   const cleanup = btn('Run cleanup now', async () => {
     if (!confirm('Delete finished data older than the retention settings now? This cannot be undone.')) return;
@@ -996,9 +1005,11 @@ async function viewAudit(q) {
     toast(parts.length ? `Removed ${parts.join(', ')}` : 'Nothing to remove', 'ok');
     await route();
   });
-  return h('div', null, h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Audit log'), cleanup),
+  const exportLink = (fmt) => h('a', { class: 'btn small', href: `/api/audit/export${qs({ format: fmt, q: search })}`, download: '' }, `Export ${fmt.toUpperCase()}`);
+  return h('div', null, h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Audit log'), exportLink('csv'), exportLink('json'), cleanup),
+    h('div', { class: 'filters' }, searchBox(search, (v) => go('audit', { q: v }))),
     table(['When', 'Actor', 'Action', 'Detail'], d.items.map((a) => [when(a.at), a.actor, a.action, h('span', { class: 'msg' }, text(a.detail ?? ''))]), 'No audit entries.'),
-    pager(d.total, offset, (o) => go('audit', { offset: o })));
+    pager(d.total, offset, (o) => go('audit', { q: search, offset: o })));
 }
 
 // ---------------------------------------------------------------- boot
