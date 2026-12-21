@@ -117,3 +117,7 @@ Projects may use forge `bitbucket` (Bitbucket Cloud REST 2.0; token is a reposit
 ### Forge rate limits
 
 REST calls honour `Retry-After` and the reset headers (`X-RateLimit-Reset`, GitLab's `RateLimit-Reset`) and retry up to 4 attempts, never waiting longer than 60 s. The `gh`/`glab`/`fj` CLI paths retry on rate-limit/429 stderr with exponential backoff; `glab issue list` now pages past 100 items (`gh` paginates itself; `fj issue search` is not paged).
+
+### Logs
+
+Logs go to stderr. `--log-format json` emits one JSON object per line (`ts`, `level`, `logger`, `msg`, and `exc` for tracebacks) including the per-request access lines.

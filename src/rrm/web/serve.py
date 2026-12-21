@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .db import WebDB
@@ -13,12 +15,30 @@ from .server import App, make_server
 from .worker import Worker
 
 
+class JsonFormatter(logging.Formatter):
+    """One JSON object per line (ts, level, logger, msg, and exc when present) for log shippers."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        out = {"ts": datetime.fromtimestamp(record.created, timezone.utc).isoformat(timespec="milliseconds"),
+               "level": record.levelname, "logger": record.name, "msg": record.getMessage()}
+        if record.exc_info:
+            out["exc"] = self.formatException(record.exc_info)
+        return json.dumps(out)
+
+
+def configure_logging(fmt: str) -> None:
+    handler = logging.StreamHandler()
+    handler.setFormatter(JsonFormatter() if fmt == "json"
+                         else logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s"))
+    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+
+
 def serve(data_dir: str | Path, *, host: str, port: int, public_url: str = "", workers: int = 1,
           secure_cookies: bool = False, admin_user: str = "", metrics_token: str = "", retention_days: int = 90, audit_retention_days: int = 365,
-          tls_cert: str = "", tls_key: str = "", trusted_proxies: tuple[str, ...] = ()) -> int:
+          tls_cert: str = "", tls_key: str = "", trusted_proxies: tuple[str, ...] = (), log_format: str = "text") -> int:
     if bool(tls_cert) != bool(tls_key):
         raise SystemExit("--tls-cert and --tls-key must be given together")
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    configure_logging(log_format)
     root = Path(data_dir)
     db = WebDB(root / "web.db", load_box(root))
     password = os.environ.get("RRM_ADMIN_PASSWORD", "")

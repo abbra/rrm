@@ -272,6 +272,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--tls-key", default="", help="Private key for --tls-cert")
     p_ws.add_argument("--trusted-proxy", action="append", default=[], metavar="CIDR",
                       help="Trust X-Forwarded-For from this proxy network (repeatable), so logs and login throttling see real client IPs")
+    p_ws.add_argument("--log-format", choices=("text", "json"), default="text", help="json: one JSON object per log line")
     p_ws.add_argument("--admin-user", default="", help="Create this admin on first start with the password from $RRM_ADMIN_PASSWORD")
     p_wb = web_sub.add_parser("backup", help="Write a consistent .tar.gz of the data dir (includes secret.key; keep it private)")
     p_wb.add_argument("out", help="Archive to create (must not exist)")
@@ -317,7 +318,7 @@ def _run(args: argparse.Namespace) -> int:
                      workers=args.workers, secure_cookies=args.secure_cookies, admin_user=args.admin_user,
                      metrics_token=args.metrics_token, retention_days=args.retention_days,
                      audit_retention_days=args.audit_retention_days,
-                     tls_cert=args.tls_cert, tls_key=args.tls_key, trusted_proxies=tuple(args.trusted_proxy))
+                     tls_cert=args.tls_cert, tls_key=args.tls_key, trusted_proxies=tuple(args.trusted_proxy), log_format=args.log_format)
 
     if args.command == "db" and args.db_cmd == "inspect":
         _print_json(inspect_database(args.db_path))
