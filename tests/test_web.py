@@ -2896,3 +2896,22 @@ def test_sla_breach_alerts_once_and_process_stats_measure_decisions(web: Harness
     assert stats["breaches"] == 2 and stats["sla_hours"] == 4
     from rrm.web.metrics import render
     assert f'rrm_outbox_sla_breached{{project="{p["slug"]}"}} 1' in render(web.db, web.app.webhook_counts)
+
+
+def test_saved_queue_filters_are_private_validated_and_upserted(web: Harness) -> None:
+    f = {"status": "pending", "project": "3", "q": "auth"}
+    assert web.req("POST", "/api/me/filters", {"name": "auth", "filter": f})[0] == 200
+    out = web.req("POST", "/api/me/filters", {"name": "auth", "filter": {**f, "q": "login"}})[1]  # same name replaces
+    assert [(i["name"], i["filter"]["q"]) for i in out["items"]] == [("auth", "login")]
+    assert web.req("POST", "/api/me/filters", {"name": "x", "filter": {"sql": "1"}})[0] == 400
+    assert web.req("POST", "/api/me/filters", {"name": "x", "filter": {"q": 5}})[0] == 400
+    assert web.req("POST", "/api/me/filters", {"name": "", "filter": f})[0] == 400
+    fid = out["items"][0]["id"]
+    web.db.create_user("eve", "correct horse", "viewer")
+    admin = web.cookie
+    web.cookie = ""
+    assert web.req("POST", "/api/login", {"username": "eve", "password": "correct horse"})[0] == 200
+    assert web.req("GET", "/api/me/filters")[1]["items"] == []  # not shared
+    assert web.req("DELETE", f"/api/me/filters/{fid}")[0] == 404
+    web.cookie = admin
+    assert web.req("DELETE", f"/api/me/filters/{fid}")[1]["items"] == []
