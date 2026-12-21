@@ -98,6 +98,19 @@ class ForgeAdapter:
         raise NotImplementedError
 
     def post_review(self, pr_id: str, record: ReviewRecord) -> dict[str, Any]:
+        return self.post_review_body(pr_id, format_review_markdown(record), record.verdict)
+
+    def post_review_body(self, pr_id: str, body: str, verdict: str = "comment") -> dict[str, Any]:
+        raise NotImplementedError
+
+    # Issue write operations (used by the web backend; REST only, token-authenticated).
+    def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def add_issue_labels(self, issue_id: str, labels: list[str]) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def close_issue(self, issue_id: str) -> dict[str, Any]:
         raise NotImplementedError
 
 
@@ -253,13 +266,12 @@ class GitHubForgeAdapter(ForgeAdapter):
             )
         return items
 
-    def post_review(self, pr_id: str, record: ReviewRecord) -> dict[str, Any]:
-        body = format_review_markdown(record)
+    def post_review_body(self, pr_id: str, body: str, verdict: str = "comment") -> dict[str, Any]:
         if self._has_cli():
             verdict_flag = {
                 "approve": "--approve",
                 "request_changes": "--request-changes",
-            }.get(record.verdict, "--comment")
+            }.get(verdict, "--comment")
             out = _run_cli(
                 ["gh", "pr", "review", str(pr_id), *self._repo_flags(), verdict_flag, "--body", body],
                 cwd=self.cwd,
@@ -268,7 +280,7 @@ class GitHubForgeAdapter(ForgeAdapter):
         if not self.repo:
             raise RuntimeError("`gh` CLI not available; pass --forge-repo owner/repo.")
         base_api = f"https://{self.host}/api/v3" if self.host else "https://api.github.com"
-        event = {"approve": "APPROVE", "request_changes": "REQUEST_CHANGES"}.get(record.verdict, "COMMENT")
+        event = {"approve": "APPROVE", "request_changes": "REQUEST_CHANGES"}.get(verdict, "COMMENT")
         res = _http_json(
             f"{base_api}/repos/{self.repo}/pulls/{pr_id}/reviews",
             self._api_headers(),
@@ -276,6 +288,22 @@ class GitHubForgeAdapter(ForgeAdapter):
             payload={"body": body, "event": event},
         )
         return {"forge": "github", "via": "rest", "pr_id": pr_id, "id": res.get("id")}
+
+    def _issue_api(self, issue_id: str, suffix: str = "") -> str:
+        base_api = f"https://{self.host}/api/v3" if self.host else "https://api.github.com"
+        return f"{base_api}/repos/{self.repo}/issues/{issue_id}{suffix}"
+
+    def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
+        res = _http_json(self._issue_api(issue_id, "/comments"), self._api_headers(), method="POST", payload={"body": body})
+        return {"forge": "github", "via": "rest", "issue_id": issue_id, "id": res.get("id")}
+
+    def add_issue_labels(self, issue_id: str, labels: list[str]) -> dict[str, Any]:
+        _http_json(self._issue_api(issue_id, "/labels"), self._api_headers(), method="POST", payload={"labels": labels})
+        return {"forge": "github", "via": "rest", "issue_id": issue_id, "labels": labels}
+
+    def close_issue(self, issue_id: str) -> dict[str, Any]:
+        _http_json(self._issue_api(issue_id), self._api_headers(), method="PATCH", payload={"state": "closed"})
+        return {"forge": "github", "via": "rest", "issue_id": issue_id, "state": "closed"}
 
 
 class GitLabForgeAdapter(ForgeAdapter):
@@ -387,8 +415,7 @@ class GitLabForgeAdapter(ForgeAdapter):
             )
         return items
 
-    def post_review(self, pr_id: str, record: ReviewRecord) -> dict[str, Any]:
-        body = format_review_markdown(record)
+    def post_review_body(self, pr_id: str, body: str, verdict: str = "comment") -> dict[str, Any]:
         if self._has_cli():
             out = _run_cli(
                 ["glab", "mr", "note", str(pr_id), *self._repo_flags(), "--message", body],
@@ -405,6 +432,22 @@ class GitLabForgeAdapter(ForgeAdapter):
             payload={"body": body},
         )
         return {"forge": "gitlab", "via": "rest", "pr_id": pr_id, "id": res.get("id")}
+
+    def _issue_api(self, issue_id: str, suffix: str = "") -> str:
+        proj = urllib.parse.quote(self.repo, safe="")
+        return f"{self._api_base()}/projects/{proj}/issues/{issue_id}{suffix}"
+
+    def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
+        res = _http_json(self._issue_api(issue_id, "/notes"), self._api_headers(), method="POST", payload={"body": body})
+        return {"forge": "gitlab", "via": "rest", "issue_id": issue_id, "id": res.get("id")}
+
+    def add_issue_labels(self, issue_id: str, labels: list[str]) -> dict[str, Any]:
+        _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"add_labels": ",".join(labels)})
+        return {"forge": "gitlab", "via": "rest", "issue_id": issue_id, "labels": labels}
+
+    def close_issue(self, issue_id: str) -> dict[str, Any]:
+        _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"state_event": "close"})
+        return {"forge": "gitlab", "via": "rest", "issue_id": issue_id, "state": "closed"}
 
 
 class ForgejoForgeAdapter(ForgeAdapter):
@@ -581,8 +624,7 @@ class ForgejoForgeAdapter(ForgeAdapter):
             )
         return out_items
 
-    def post_review(self, pr_id: str, record: ReviewRecord) -> dict[str, Any]:
-        body = format_review_markdown(record)
+    def post_review_body(self, pr_id: str, body: str, verdict: str = "comment") -> dict[str, Any]:
         if self._has_cli() and not (self.token and self.repo):
             cmd = ["fj", *self._fj_global_flags(), "pr", *self._fj_pr_flags(), "comment", str(pr_id), body]
             out = _run_cli(cmd, cwd=self.cwd)
@@ -596,6 +638,21 @@ class ForgejoForgeAdapter(ForgeAdapter):
             payload={"body": body},
         )
         return {"forge": "forgejo", "via": "rest", "pr_id": pr_id, "id": res.get("id")}
+
+    def _issue_api(self, issue_id: str, suffix: str = "") -> str:
+        return f"{self._api_base()}/repos/{self.repo}/issues/{issue_id}{suffix}"
+
+    def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
+        res = _http_json(self._issue_api(issue_id, "/comments"), self._api_headers(), method="POST", payload={"body": body})
+        return {"forge": "forgejo", "via": "rest", "issue_id": issue_id, "id": res.get("id")}
+
+    def add_issue_labels(self, issue_id: str, labels: list[str]) -> dict[str, Any]:
+        _http_json(self._issue_api(issue_id, "/labels"), self._api_headers(), method="POST", payload={"labels": labels})
+        return {"forge": "forgejo", "via": "rest", "issue_id": issue_id, "labels": labels}
+
+    def close_issue(self, issue_id: str) -> dict[str, Any]:
+        _http_json(self._issue_api(issue_id), self._api_headers(), method="PATCH", payload={"state": "closed"})
+        return {"forge": "forgejo", "via": "rest", "issue_id": issue_id, "state": "closed"}
 
 
 def create_forge_adapter(
