@@ -48,6 +48,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "auto_close_min_confidence": 0.97,  # closing a duplicate automatically needs more certainty than commenting
     "daily_llm_calls": None,  # None: unlimited; else LLM calls per UTC day, then jobs wait for midnight
     "daily_llm_tokens": None,
+    "sla_hours": 0,
     "llm_price_in": 0.0,
     "llm_price_out": 0.0,
     "daily_llm_cost": None,
@@ -108,7 +109,7 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     for key, allowed in _ENUMS.items():
         if out[key] not in allowed:
             raise ValueError(f"policy.{key} must be one of {', '.join(allowed)}")
-    for key, lo, hi in (("window_days", 1, 3650), ("suggest_reviewers", 0, 10), ("max_diff_bytes", 1_000, 10_000_000), ("stale_days", 0, 3650), ("stale_close_days", 0, 3650), ("sync_hours", 0, 8760), ("poll_minutes", 0, 1440)):
+    for key, lo, hi in (("window_days", 1, 3650), ("suggest_reviewers", 0, 10), ("max_diff_bytes", 1_000, 10_000_000), ("stale_days", 0, 3650), ("stale_close_days", 0, 3650), ("sync_hours", 0, 8760), ("poll_minutes", 0, 1440), ("sla_hours", 0, 8760)):
         if isinstance(out[key], bool) or not isinstance(out[key], int) or not lo <= out[key] <= hi:
             raise ValueError(f"policy.{key} must be an integer between {lo} and {hi}")
     rd = out["retention_days"]

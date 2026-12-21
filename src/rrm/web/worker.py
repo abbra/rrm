@@ -247,6 +247,23 @@ class Worker:
             self.db.record_event(pid, "poll:start", "other", "other", "", "ignored", "polling started")
         return made
 
+    def check_sla(self) -> int:
+        """Raise `sla_breach` once for each result that has waited for a decision longer than the project's sla_hours."""
+        made = 0
+        for project in self.db.list_projects():
+            hours = project["policy"]["sla_hours"]
+            if not project["enabled"] or hours <= 0:
+                continue
+            cutoff = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - hours * 3600))
+            for r in self.db.q("SELECT id, kind, target_ref, target_title, target_url, created_at FROM outbox WHERE project_id=? AND status='pending' "
+                               "AND created_at < ? AND json_extract(detail_json, '$.sla_alerted') IS NULL LIMIT 100", (project["id"], cutoff)):
+                self.db.x("UPDATE outbox SET detail_json = json_set(detail_json, '$.sla_alerted', ?) WHERE id=?", (now_iso(), r["id"]))
+                self.notifier.emit("sla_breach", project, f"[{project['slug']}] waiting more than {hours} h for a decision",
+                                   f"{r['target_title'] or r['target_ref']}\nQueued since {r['created_at']}\n{r['target_url']}",
+                                   {"outbox_id": r["id"], "ref": r["target_ref"], "url": r["target_url"]})
+                made += 1
+        return made
+
     def nudge_stale(self) -> int:
         """Queue a reminder for each open issue idle longer than the project's stale_days (never auto-published)."""
         made = 0
@@ -321,6 +338,7 @@ class Worker:
                 self.cleanup()
                 self.nudge_stale()
                 self.close_stale()
+                self.check_sla()
                 self.schedule_syncs()
                 self.scheduled_backup()
         finally:

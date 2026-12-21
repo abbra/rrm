@@ -291,7 +291,8 @@ function trendChart(label, days, values) {
 async function viewDashboard() {
   const body = h('div');
   const paint = async () => {
-    const [d, fb, tr] = await Promise.all([api('GET', '/api/dashboard'), api('GET', '/api/stats/feedback'), api('GET', '/api/stats/trends?days=30')]);
+    const [d, fb, tr, pr] = await Promise.all([api('GET', '/api/dashboard'), api('GET', '/api/stats/feedback'), api('GET', '/api/stats/trends?days=30'), api('GET', '/api/stats/process?days=30')]);
+    const hours = (x) => (x == null ? '-' : x < 1 ? `${Math.round(x * 60)} min` : x < 48 ? `${x.toFixed(1)} h` : `${(x / 24).toFixed(1)} d`);
     const rate = (n, of) => (of ? pct(n / of) : '-');
     const stat = (n, label, href, bad) => h('a', { class: `stat${bad && n > 0 ? ' attn' : ''}`, href },
       h('span', { class: 'num' }, n), h('span', { class: 'lbl' }, label));
@@ -305,6 +306,9 @@ async function viewDashboard() {
         stat(d.published_7d, 'Published (7 days)', '#/queue?status=published')),
       h('h2', null, 'Last 30 days'),
       h('div', { class: 'trends' }, ...TRENDS.map(([k, label]) => trendChart(label, tr.days, tr.series[k]))),
+      h('h2', null, 'Review process (30 days)'),
+      table(['Project', 'Decided', 'Median time to decision', '90th percentile', 'Median decision to publish', 'Pending', 'Oldest pending', 'SLA breaches'],
+        pr.projects.map((r) => [r.project, r.decided, hours(r.decision_p50), hours(r.decision_p90), hours(r.publish_p50), r.pending, hours(r.oldest_pending), r.sla_hours ? r.breaches : 'no SLA']), 'No results yet.'),
       h('h2', null, 'Recent webhook events'),
       eventRows(d.recent_events || [], false),
       h('h2', null, 'How results are treated'),
@@ -604,7 +608,7 @@ const DEFAULT_POLICY = {
   ignore_authors: [], ignore_labels: [],
   publish: { pr_review: 'manual', issue_triage: 'manual' },
   allowed_verdicts: [...VERDICTS], auto_publish_verdicts: ['approve'],
-  duplicate_threshold: 0.85, auto_publish_min_confidence: 0.8, auto_close_min_confidence: 0.97, skip_paths: [], manual_paths: [], suggest_reviewers: 0, pr_memory: true, mail_reply_cc: [], assign_reviewers: false, cross_project_duplicates: [], suppress_after_dismissals: 0, check_linked_issues: false, require_linked_issue: false, ci_context: false, patch_hygiene: false, require_signoff: false, incremental_review: false, inline_comments: true, review_commands: true, review_guidelines: '', ignore_patterns: [], min_severity: 'info', chunk_large_diffs: true, auto_publish_max_findings: null, daily_llm_calls: null, daily_llm_tokens: null, llm_price_in: 0, llm_price_out: 0, daily_llm_cost: null,
+  duplicate_threshold: 0.85, auto_publish_min_confidence: 0.8, auto_close_min_confidence: 0.97, skip_paths: [], manual_paths: [], suggest_reviewers: 0, pr_memory: true, mail_reply_cc: [], assign_reviewers: false, cross_project_duplicates: [], suppress_after_dismissals: 0, check_linked_issues: false, require_linked_issue: false, ci_context: false, patch_hygiene: false, require_signoff: false, incremental_review: false, inline_comments: true, review_commands: true, review_guidelines: '', ignore_patterns: [], min_severity: 'info', chunk_large_diffs: true, auto_publish_max_findings: null, daily_llm_calls: null, daily_llm_tokens: null, sla_hours: 0, llm_price_in: 0, llm_price_out: 0, daily_llm_cost: null,
   duplicate_action: 'comment', duplicate_label: 'duplicate',
   triage_labels: true, label_vocabulary: [], ask_missing_info: false, needs_info_label: 'needs-info', labels_from_history: false, comment_on_non_duplicates: false, dry_run: false,
   poll_minutes: 0, sync_hours: 0, stale_days: 0, stale_message: 'This issue has had no activity for {days} days. Is it still relevant?', stale_label: 'stale', stale_close_days: 0, stale_close_message: 'Closing this issue after {days} days without activity. Feel free to reopen it if it is still relevant.', spam_action: 'off', spam_label: 'spam', priority_rules: [],
@@ -635,6 +639,7 @@ const POLICY_SECTIONS = [
     ['skip_paths', 'list', 'Skip PRs touching only these paths', 'Comma-separated globs, e.g. docs/*, *.md. The PR is not reviewed when every changed file matches.'],
     ['manual_paths', 'list', 'Always require approval for paths', 'Comma-separated globs, e.g. security/*. A PR touching any of them is never auto-published.'],
     ['auto_close_min_confidence', 'float', 'Auto-close min confidence (0–1)', 'Duplicates that would also be closed need at least this confidence to publish automatically.'],
+    ['sla_hours', 'int', 'Decision SLA (hours)', 'A result still pending after this long raises an sla_breach notification, once. 0: off.'],
     ['daily_llm_calls', 'optint', 'Daily LLM calls', 'Calls per UTC day; then reviews and triage wait until midnight. Blank: unlimited.'],
     ['llm_price_in', 'money', 'Price per million input tokens', 'In your own currency unit; 0 = unpriced. Used to show spend and to enforce the daily cost limit.'],
     ['llm_price_out', 'money', 'Price per million output tokens', 'Same unit as the input price.'],

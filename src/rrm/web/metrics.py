@@ -134,6 +134,13 @@ def render(db: WebDB, counters: WebhookCounters, timings: Timings | None = None)
     priced = {p["id"]: p["policy"] for p in db.list_projects() if p["policy"]["llm_price_in"] or p["policy"]["llm_price_out"]}
     _family(out, "rrm_llm_cost_today", "gauge", "LLM spend today (UTC) in the policy's price unit, for projects with prices set.",
             [({"project": slugs.get(u["project_id"], "")}, round(budget_cost(priced[u["project_id"]], u["tokens_in"], u["tokens_out"]), 6)) for u in use if u["project_id"] in priced])
+    now = datetime.now(timezone.utc)
+    pend = [(p["slug"], p["policy"]["sla_hours"], [r["created_at"] for r in db.q("SELECT created_at FROM outbox WHERE project_id=? AND status='pending'", (p["id"],))])
+            for p in db.list_projects()]
+    _family(out, "rrm_outbox_oldest_pending_age_seconds", "gauge", "Age of the oldest result waiting for a decision (0 when none).",
+            [({"project": s}, max((now - datetime.fromisoformat(t)).total_seconds() for t in ts) if ts else 0) for s, _, ts in pend])
+    _family(out, "rrm_outbox_sla_breached", "gauge", "Pending results older than the project's decision SLA.",
+            [({"project": s}, sum(1 for t in ts if (now - datetime.fromisoformat(t)).total_seconds() > sla * 3600) if sla else 0) for s, sla, ts in pend])
     _family(out, "rrm_llm_calls_today", "gauge", "LLM calls made today (UTC) by project.",
             [({"project": slugs.get(u["project_id"], "")}, u["calls"]) for u in use])
     return "\n".join(out) + "\n"

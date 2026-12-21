@@ -281,6 +281,7 @@ class App:
         r("POST", r"/api/deliveries/(\d+)/redeliver", self.redeliver)
         r("GET", "/api/stats/feedback", self.feedback_stats)
         r("GET", "/api/stats/trends", self.trends)
+        r("GET", "/api/stats/process", self.process_stats)
         r("GET", "/api/channels", lambda c: {"items": [self._channel_public(x) for x in self.db.list_channels()],
                                              "events": list(EVENTS), "kinds": list(KINDS)})
         r("POST", "/api/channels", self.channel_save)
@@ -755,6 +756,28 @@ class App:
                 if r["day"] in series[key]:
                     series[key][r["day"]] = r["n"]
         return {"days": span, "series": {k: [v[d] for d in span] for k, v in series.items()}}
+
+    def process_stats(self, c: "Request") -> dict[str, Any]:
+        """Per project over the last `days`: hours from result to decision (median, 90th percentile), decision to publish, backlog age, SLA breaches."""
+        days = _int(c.query.get("days"), 30, 1, 365)
+        since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - days * 86400))
+        now = datetime.now(timezone.utc)
+        hrs = lambda a, b: (datetime.fromisoformat(b) - datetime.fromisoformat(a)).total_seconds() / 3600  # noqa: E731
+
+        def pick(xs: list[float], q: float) -> float | None:
+            return round(sorted(xs)[min(len(xs) - 1, int(q * len(xs)))], 2) if xs else None
+
+        out = []
+        for p in self.db.list_projects():
+            rows = self.db.q("SELECT created_at, decided_at, published_at, status, auto, json_extract(detail_json, '$.sla_alerted') AS alerted "
+                             "FROM outbox WHERE project_id = ? AND created_at >= ?", (p["id"], since))
+            made = [hrs(r["created_at"], r["decided_at"]) for r in rows if r["decided_at"] and not r["auto"]]
+            publish = [hrs(r["decided_at"], r["published_at"]) for r in rows if r["decided_at"] and r["published_at"]]
+            pending = [hrs(r["created_at"], now.isoformat()) for r in rows if r["status"] == "pending"]
+            out.append({"project": p["slug"], "decided": len(made), "decision_p50": pick(made, 0.5), "decision_p90": pick(made, 0.9),
+                        "publish_p50": pick(publish, 0.5), "pending": len(pending), "oldest_pending": round(max(pending), 2) if pending else None,
+                        "sla_hours": p["policy"]["sla_hours"], "breaches": sum(1 for r in rows if r["alerted"])})
+        return {"days": days, "projects": out}
 
     def feedback_stats(self, c: "Request") -> dict[str, Any]:
         """How admins treat generated results: kept as-is, edited first, or dropped; per project and verdict."""
