@@ -56,3 +56,11 @@ def test_lease_goes_to_one_instance_until_it_expires(tmp_path: Path) -> None:
     assert a.lease("maintenance", 60)  # the holder may renew
     a.x("UPDATE leases SET until = 0")
     assert b.lease("maintenance", 60) and not a.lease("maintenance", 60)
+
+
+def test_live_updates_notice_another_instances_writes(tmp_path: Path) -> None:
+    a, b, pid = pair(tmp_path)
+    seen = a.wait_change(-1, 0)  # settle the baseline
+    assert a.wait_change(seen, 0.01) == seen
+    b.enqueue_job(pid, "sync_issues")
+    assert a.wait_change(seen, 0.01) > seen
