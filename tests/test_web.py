@@ -354,3 +354,68 @@ def test_oversized_webhook_is_logged_as_rejected(web: Harness, monkeypatch: pyte
     assert web.hook(p, "pull_request", pr_payload(), "big")[0] == 413
     row = web.req("GET", "/api/deliveries")[1]["items"][0]
     assert (row["outcome"], row["http_status"]) == ("rejected", 413)
+
+
+def scrape(web: Harness, token: str | None = "s3cret") -> tuple[int, dict[str, float], str]:
+    r = urllib.request.Request(web.base + "/metrics", headers={"Authorization": f"Bearer {token}"} if token else {})
+    try:
+        resp = urllib.request.urlopen(r)
+    except urllib.error.HTTPError as e:
+        resp = e
+    text = resp.read().decode()
+    samples = {}
+    for line in text.splitlines() if resp.status == 200 else []:
+        if line and not line.startswith("#"):
+            key, value = line.rsplit(" ", 1)
+            samples[key] = float(value)
+    return resp.status, samples, resp.headers.get("Content-Type", "")
+
+
+def test_metrics_disabled_without_token_and_auth_with_one(web: Harness) -> None:
+    assert scrape(web)[0] == 404  # no token configured: endpoint does not exist
+    web.app.metrics_token = "s3cret"
+    assert scrape(web, None)[0] == 401
+    assert scrape(web, "wrong")[0] == 401
+    status, _, ctype = scrape(web)
+    assert status == 200 and ctype.startswith("text/plain; version=0.0.4")
+
+
+def test_metrics_report_queue_outbox_and_webhook_outcomes(web: Harness) -> None:
+    web.app.metrics_token = "s3cret"
+    p = make_project(web)
+    _, m, _ = scrape(web)
+    # idle project: every series exists at 0
+    assert m['rrm_jobs{project="demo",status="failed"}'] == 0 and m["rrm_queue_depth"] == 0
+    assert m["rrm_oldest_queued_job_age_seconds"] == 0
+
+    web.hook(p, "pull_request", pr_payload(), "d1")
+    web.hook(p, "pull_request", pr_payload(), "d1")                      # duplicate
+    web.hook(p, "pull_request", pr_payload(), "d2", secret="wrong-secret-value")  # rejected
+    web.hook(p, "push", {}, "d3")                                         # ignored
+    _, m, _ = scrape(web)
+    assert m['rrm_webhook_deliveries_total{project="demo",outcome="queued"}'] == 1
+    assert m['rrm_webhook_deliveries_total{project="demo",outcome="duplicate"}'] == 1
+    assert m['rrm_webhook_deliveries_total{project="demo",outcome="rejected"}'] == 1
+    assert m['rrm_webhook_deliveries_total{project="demo",outcome="ignored"}'] == 1
+    assert m["rrm_queue_depth"] == 1 and m['rrm_jobs{project="demo",status="queued"}'] == 1
+    assert m["rrm_oldest_queued_job_age_seconds"] >= 0
+
+    web.drain()
+    _, m, _ = scrape(web)
+    assert m["rrm_queue_depth"] == 0 and m['rrm_jobs{project="demo",status="done"}'] == 1
+    assert m['rrm_outbox_items{project="demo",status="pending"}'] == 1
+    item = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
+    web.req("POST", f"/api/outbox/{item['id']}/drop")
+    _, m, _ = scrape(web)
+    assert m['rrm_outbox_items{project="demo",status="pending"}'] == 0
+    assert m['rrm_outbox_items{project="demo",status="dropped"}'] == 1
+    assert m["rrm_projects"] == 1
+
+
+def test_metrics_escape_label_values(web: Harness) -> None:
+    from rrm.web.metrics import WebhookCounters, render
+
+    c = WebhookCounters()
+    c.inc('we"ird\\slug\n', "queued")  # a deleted project's slug could contain anything that was once valid
+    text = render(web.db, c)
+    assert 'project="we\\"ird\\\\slug\\n"' in text
