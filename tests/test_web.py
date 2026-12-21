@@ -3376,3 +3376,36 @@ def test_digest_is_sent_once_per_period_and_summarises_the_project(web: Harness,
     web.db.x("UPDATE audit SET at=? WHERE action='digest'", (_ago(9),))
     assert web.worker.send_digests() == 0
     assert web.req("PUT", f"/api/projects/{p['id']}", {"policy": {"digest": "hourly"}})[0] == 400
+
+
+def test_teams_own_projects_with_quota_budget_and_member_roles(web: Harness) -> None:
+    from rrm.web.budget import BudgetExceeded, check
+    web.db.create_user("tina", "correct horse", "viewer")
+    s, team = web.req("POST", "/api/teams", {"name": "platform", "max_projects": 1, "daily_llm_tokens": 1000})
+    assert s == 200 and team["projects"] == []
+    assert web.req("POST", "/api/teams", {"name": "platform"})[0] == 400  # names are unique
+    assert web.req("POST", "/api/teams", {"name": "x", "max_projects": -1})[0] == 400
+    tid = team["id"]
+    p = make_project(web)
+    assert web.req("PUT", f"/api/projects/{p['id']}", {"team_id": 999})[0] == 400
+    assert web.req("PUT", f"/api/projects/{p['id']}", {"team_id": tid})[1]["team_id"] == tid
+    other = {"slug": "second", "name": "Second", "forge": "github", "repo": "acme/second", "team_id": tid}
+    s, out = web.req("POST", "/api/projects", other)
+    assert s == 400 and "quota" in out["error"]
+    assert web.req("POST", "/api/projects", {**other, "team_id": None})[0] == 200  # not in the team: no quota
+    # members of the team hold their team role on the team's projects, and only there
+    assert web.db.member_roles(web.db.one("SELECT id FROM users WHERE username='tina'")["id"]) == {}  # type: ignore[index]
+    assert web.req("PUT", f"/api/teams/{tid}/members", {"username": "tina", "role": "approver"})[1]["members"] == [{"username": "tina", "role": "approver"}]
+    uid = web.db.one("SELECT id FROM users WHERE username='tina'")["id"]  # type: ignore[index]
+    assert web.db.member_roles(uid) == {p["id"]: "approver"}
+    # the team's token budget is shared by its projects
+    proj = web.db.get_project(p["id"])
+    web.db.usage_add(p["id"], 600, 300)
+    check(web.db, proj)
+    web.db.usage_add(p["id"], 100, 100)
+    with pytest.raises(BudgetExceeded, match="team platform"):
+        check(web.db, web.db.get_project(p["id"]))
+    assert web.req("DELETE", f"/api/teams/{tid}/members/tina")[1]["members"] == []
+    assert web.req("DELETE", f"/api/teams/{tid}")[0] == 200
+    assert web.db.get_project(p["id"])["team_id"] is None  # type: ignore[index]
+    check(web.db, web.db.get_project(p["id"]))  # the budget went with the team
