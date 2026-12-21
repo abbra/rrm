@@ -3,7 +3,7 @@
 `rrm web serve` runs three things in one process (stdlib only, no extra dependencies):
 
 1. an admin web UI (`/`) and JSON API (`/api/*`),
-2. webhook endpoints (`/hooks/<project-slug>`) for GitHub, GitLab and Forgejo/Gitea,
+2. webhook endpoints (`/hooks/<project-slug>`) for GitHub, GitLab, Forgejo/Gitea and Bitbucket Cloud,
 3. a background worker that reviews PRs and triages issues, then queues the results in an **outbox**.
 
 Nothing is posted to a forge until an administrator approves it, unless the project policy explicitly allows auto-publishing.
@@ -109,3 +109,7 @@ Admins add Slack (incoming-webhook URL) or email channels under **Notifications*
 ### Outbound webhooks
 
 A channel of kind `webhook` POSTs JSON (`event`, `project`, `subject`, `text`, ids/urls, `sent_at`) to your URL for the subscribed events. Each request carries `X-RRM-Event`, `X-RRM-Delivery` and `X-RRM-Signature: sha256=<HMAC-SHA256 of the raw body with the channel secret>`; verify it before trusting the payload. A signing secret (16+ characters) is mandatory and is never returned by the API. There are no retries.
+
+### Bitbucket and Gitea
+
+Projects may use forge `bitbucket` (Bitbucket Cloud REST 2.0; token is a repository/workspace access token sent as a Bearer token; webhook secret is verified via `X-Hub-Signature`; events `pullrequest:created|updated|fulfilled|rejected` and `issue:created|updated`). Bitbucket issues have no labels, so label actions are skipped when publishing. Forge `gitea` is accepted and stored as `forgejo` (same API and webhook format).

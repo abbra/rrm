@@ -18,7 +18,7 @@ from .secretbox import SecretBox
 
 SESSION_TTL = timedelta(days=7)
 SLUG_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-")
-FORGES = ("github", "gitlab", "forgejo")
+FORGES = ("github", "gitlab", "forgejo", "bitbucket")
 OUTBOX_STATUSES = ("pending", "approved", "publishing", "published", "dropped", "failed")
 DELIVERY_KEEP = 500
 MAX_ATTEMPTS = 3
@@ -371,6 +371,7 @@ class WebDB:
             raise ValueError("slug must be 1-40 chars of a-z, 0-9, '-'")
         name = str(data.get("name") or slug).strip()
         forge = str(data.get("forge", existing["forge"] if existing else "")).lower()
+        forge = "forgejo" if forge == "gitea" else forge  # same API and webhooks
         if forge not in FORGES:
             raise ValueError(f"forge must be one of {', '.join(FORGES)}")
         repo = str(data.get("repo", existing["repo"] if existing else "")).strip().strip("/")

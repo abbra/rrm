@@ -43,7 +43,7 @@ def verify_signature(forge: str, headers: Mapping[str, str], body: bytes, secret
         ok = hmac.compare_digest(supplied.encode(), secret.encode())
     else:
         # GitHub sends "sha256=<hex>"; Forgejo/Gitea send bare hex (and also the GitHub-style header).
-        supplied = (h.get("x-hub-signature-256") or h.get("x-forgejo-signature") or h.get("x-gitea-signature") or "")
+        supplied = (h.get("x-hub-signature-256") or h.get("x-hub-signature") or h.get("x-forgejo-signature") or h.get("x-gitea-signature") or "")
         supplied = supplied.removeprefix("sha256=")
         ok = hmac.compare_digest(supplied.encode(), _hmac_hex(secret, body).encode())
     if not ok:
@@ -62,13 +62,14 @@ _ISSUE_ACTIONS = {"opened": "opened", "reopened": "reopened", "edited": "edited"
 def delivery_meta(headers: Mapping[str, str]) -> tuple[str, str]:
     """(event name, delivery id) from forge headers, best effort; used to log deliveries that fail verification."""
     h = {k.lower(): v for k, v in headers.items()}
-    event = h.get("x-github-event") or h.get("x-forgejo-event") or h.get("x-gitea-event") or h.get("x-gitlab-event") or ""
+    event = (h.get("x-github-event") or h.get("x-forgejo-event") or h.get("x-gitea-event") or h.get("x-gitlab-event")
+             or h.get("x-event-key") or "")
     delivery = (h.get("x-github-delivery") or h.get("x-forgejo-delivery") or h.get("x-gitea-delivery")
-                or h.get("x-gitlab-event-uuid") or "")
+                or h.get("x-gitlab-event-uuid") or h.get("x-request-uuid") or "")
     return event, delivery
 
 
-_FORGE_HEADER_PREFIXES = ("x-github-", "x-forgejo-", "x-gitea-", "x-gitlab-")
+_FORGE_HEADER_PREFIXES = ("x-github-", "x-forgejo-", "x-gitea-", "x-gitlab-", "x-event-key", "x-request-uuid")
 _AUTH_HEADERS = ("x-hub-signature", "x-hub-signature-256", "x-gitea-signature", "x-forgejo-signature", "x-gitlab-token")
 
 
@@ -89,6 +90,8 @@ def parse_event(forge: str, headers: Mapping[str, str], body: bytes) -> WebhookE
         raise WebhookError("body must be a JSON object")
     if forge == "gitlab":
         return _parse_gitlab(h, data, body)
+    if forge == "bitbucket":
+        return _parse_bitbucket(h, data, body)
     return _parse_github_like(forge, h, data, body)
 
 
@@ -154,3 +157,34 @@ def _parse_gitlab(h: dict[str, str], data: dict[str, Any], body: bytes) -> Webho
             },
         )
     return WebhookEvent("other", "other", delivery, raw_event=str(kind))
+
+
+_BB_PR = {"pullrequest:created": "opened", "pullrequest:updated": "updated", "pullrequest:fulfilled": "closed",
+          "pullrequest:rejected": "closed"}
+_BB_ISSUE = {"issue:created": "opened", "issue:updated": "edited"}
+
+
+def _parse_bitbucket(h: dict[str, str], data: dict[str, Any], body: bytes) -> WebhookEvent:
+    event = h.get("x-event-key", "")
+    delivery = h.get("x-request-uuid") or hashlib.sha256(body).hexdigest()
+    pr, it = data.get("pullrequest") or {}, data.get("issue") or {}
+    if event in _BB_PR:
+        return WebhookEvent(
+            "pull_request", _BB_PR[event], delivery, ref=str(pr.get("id") or ""), title=str(pr.get("title") or ""),
+            author=str((pr.get("author") or {}).get("nickname") or "").lower(), draft=bool(pr.get("draft")), raw_event=event,
+        )
+    if event in _BB_ISSUE:
+        author = str((it.get("reporter") or {}).get("nickname") or "")
+        closed = it.get("state") in ("resolved", "closed", "invalid", "duplicate", "wontfix")
+        return WebhookEvent(
+            "issue", "closed" if closed else _BB_ISSUE[event], delivery, ref=str(it.get("id") or ""),
+            title=str(it.get("title") or ""), author=author.lower(), raw_event=event,
+            issue={
+                "external_id": str(it.get("id") or ""), "title": str(it.get("title") or ""), "author": author,
+                "status": "closed" if closed else "open", "created_at": str(it.get("created_on") or ""),
+                "updated_at": str(it.get("updated_on") or ""),
+                "url": str(((it.get("links") or {}).get("html") or {}).get("href") or ""),
+                "body": str((it.get("content") or {}).get("raw") or ""), "labels": [],
+            },
+        )
+    return WebhookEvent("other", "other", delivery, raw_event=event)

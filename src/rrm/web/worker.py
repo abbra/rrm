@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import RRMConfig
-from ..forges import ForgeAdapter, create_forge_adapter, format_review_markdown
+from ..forges import BitbucketForgeAdapter, ForgeAdapter, create_forge_adapter, format_review_markdown
 from ..llm import create_llm_client
 from ..models import ForumItem
 from ..reviewer import ReviewEngine
@@ -53,6 +53,8 @@ def fetch_issue_item(adapter: ForgeAdapter, project: dict[str, Any], ref: str, c
     from ..forges import _http_json  # noqa: PLC0415  (shared REST helper)
 
     raw = _http_json(adapter._issue_api(ref), adapter._api_headers())  # type: ignore[attr-defined]
+    if project["forge"] == "bitbucket":
+        return BitbucketForgeAdapter.issue_item(raw, classifier)
     if project["forge"] == "gitlab":
         labels = [str(l) for l in raw.get("labels") or []]
         author, body, url, number = (raw.get("author") or {}).get("username", ""), raw.get("description") or "", raw.get("web_url", ""), raw.get("iid")

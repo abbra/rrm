@@ -451,7 +451,7 @@ async function outboxDetail(id, reload) {
 }
 
 // ---------------------------------------------------------------- projects
-const FORGES = ['github', 'gitlab', 'forgejo'];
+const FORGES = ['github', 'gitlab', 'forgejo', 'bitbucket'];
 const PROVIDERS = ['heuristic', 'openai', 'anthropic', 'ollama'];
 const VERDICTS = ['approve', 'comment', 'request_changes'];
 const DEFAULT_POLICY = {
@@ -595,6 +595,7 @@ async function viewProjects(q, args) {
 const HOWTO = {
   github: ['Repository → Settings → Webhooks → Add webhook.', 'Payload URL: the URL above. Content type: application/json.', 'Secret: the webhook secret above.', 'Events: "Let me select individual events" → Pull requests and Issues.'],
   forgejo: ['Repository → Settings → Webhooks → Add webhook → Forgejo.', 'Target URL: the URL above. POST content type: application/json.', 'Secret: the webhook secret above.', 'Trigger on: custom events → Pull request and Issues.'],
+  bitbucket: ['Repository → Repository settings → Webhooks → Add webhook.', 'URL: the URL above.', 'Secret: the webhook secret above (Bitbucket signs with X-Hub-Signature).', 'Triggers: Pull request (created, updated, merged, declined) and Issue (created, updated).'],
   gitlab: ['Project → Settings → Webhooks → Add new webhook.', 'URL: the URL above (GitLab always sends JSON).', 'Secret token: the webhook secret above.', 'Triggers: Merge request events and Issues events.'],
 };
 

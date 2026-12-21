@@ -85,7 +85,8 @@ def _http_json(url: str, headers: dict[str, str], *, method: str = "GET", payloa
     return json.loads(_urlopen_retry(req).decode("utf-8"))
 
 
-def _http_paged(url_for_page: Any, headers: dict[str, str], limit: int, per_page: int, keep: Any = None) -> list[Any]:
+def _http_paged(url_for_page: Any, headers: dict[str, str], limit: int, per_page: int, keep: Any = None,
+                unwrap: str = "") -> list[Any]:
     """Fetch page 1, 2, ... until `limit` kept items or a short page.
 
     `per_page` must not exceed the forge's own page-size cap, or a capped (short) page would end the listing early.
@@ -95,6 +96,8 @@ def _http_paged(url_for_page: Any, headers: dict[str, str], limit: int, per_page
     page = 1
     while len(out) < limit:
         batch = _http_json(url_for_page(page), headers)
+        if unwrap:
+            batch = batch.get(unwrap) or []
         out.extend(i for i in batch if keep is None or keep(i))
         if len(batch) < per_page:
             break
@@ -731,6 +734,105 @@ class ForgejoForgeAdapter(ForgeAdapter):
         return {"forge": "forgejo", "via": "rest", "issue_id": issue_id, "state": "closed"}
 
 
+class BitbucketForgeAdapter(ForgeAdapter):
+    """Bitbucket Cloud REST API 2.0 (token-authenticated; no CLI)."""
+
+    forge_name = "bitbucket"
+
+    def _api_base(self) -> str:
+        host = (self.host or "").strip()
+        if host.startswith(("http://", "https://")):
+            return f"{host.rstrip('/')}/2.0"
+        return f"https://{host or 'api.bitbucket.org'}/2.0"
+
+    def _api_headers(self) -> dict[str, str]:
+        tok = self.token or os.environ.get("BITBUCKET_TOKEN", "")
+        h = {"User-Agent": "rrm/0.1", "Content-Type": "application/json"}
+        if tok:
+            h["Authorization"] = f"Bearer {tok}"
+        return h
+
+    def _need_repo(self) -> None:
+        if not self.repo:
+            raise RuntimeError("Pass --forge-repo workspace/repo for the Bitbucket REST API.")
+
+    def fetch_submission(self, pr_id: str, classifier: TopicClassifier) -> Submission:
+        self._need_repo()
+        pr_url = f"{self._api_base()}/repositories/{self.repo}/pullrequests/{pr_id}"
+        pr = _http_json(pr_url, self._api_headers())
+        diff_text = _http_text(f"{pr_url}/diff", self._api_headers())
+        author = pr.get("author") or {}
+        name = str(author.get("nickname") or author.get("display_name") or "unknown")
+        files = extract_diff_files(diff_text)
+        title, description = str(pr.get("title") or f"PR #{pr_id}"), str(pr.get("description") or "")
+        return Submission(
+            submission_id=f"bitbucket-pr-{pr.get('id', pr_id)}",
+            source_kind="bitbucket_pr",
+            title=title,
+            author_name=name,
+            author_email=f"{name}@users.noreply.bitbucket.local",
+            created_at=str(pr.get("created_on") or _now_iso()),
+            diff_text=diff_text,
+            description=description,
+            files_changed=files,
+            topics=classifier.classify(paths=files, text=f"{title}\n{description}", labels=[]),
+            url=str(((pr.get("links") or {}).get("html") or {}).get("href") or ""),
+            base_ref=str(((pr.get("destination") or {}).get("branch") or {}).get("name") or ""),
+            head_ref=str(((pr.get("source") or {}).get("branch") or {}).get("name") or ""),
+            metadata={"forge": "bitbucket", "via": "rest", "labels": [], "number": pr.get("id", pr_id)},
+        )
+
+    def fetch_issues(self, classifier: TopicClassifier, *, state: str = "all", limit: int = 50) -> list[ForumItem]:
+        self._need_repo()
+        per_page = min(limit, 100)
+        q = {"open": "&q=" + urllib.parse.quote('state="new" OR state="open"'), "closed": "&q=" + urllib.parse.quote('state="resolved" OR state="closed"')}.get(state, "")
+        # Bitbucket pages are {"values": [...], "next": url}; _http_paged only needs the list, so unwrap per page.
+        raw = _http_paged(
+            lambda n: f"{self._api_base()}/repositories/{self.repo}/issues?pagelen={per_page}&page={n}{q}",
+            self._api_headers(), limit, per_page, unwrap="values",
+        )
+        return [self.issue_item(it, classifier) for it in raw]
+
+    @staticmethod
+    def issue_item(it: dict[str, Any], classifier: TopicClassifier) -> ForumItem:
+        title, body = str(it.get("title") or ""), str((it.get("content") or {}).get("raw") or "")
+        return ForumItem(
+            source_kind="bitbucket_issue",
+            external_id=str(it.get("id")),
+            title=title,
+            author=str((it.get("reporter") or {}).get("nickname") or ""),
+            status="closed" if it.get("state") in ("resolved", "closed", "invalid", "duplicate", "wontfix") else "open",
+            created_at=str(it.get("created_on") or _now_iso()),
+            updated_at=str(it.get("updated_on") or it.get("created_on") or _now_iso()),
+            url=str(((it.get("links") or {}).get("html") or {}).get("href") or ""),
+            body=body,
+            labels=[],
+            topics=classifier.classify(text=f"{title}\n{body}"),
+        )
+
+    def post_review_body(self, pr_id: str, body: str, verdict: str = "comment") -> dict[str, Any]:
+        self._need_repo()
+        res = _http_json(f"{self._api_base()}/repositories/{self.repo}/pullrequests/{pr_id}/comments",
+                         self._api_headers(), method="POST", payload={"content": {"raw": body}})
+        return {"forge": "bitbucket", "via": "rest", "pr_id": pr_id, "id": res.get("id")}
+
+    def _issue_api(self, issue_id: str, suffix: str = "") -> str:
+        return f"{self._api_base()}/repositories/{self.repo}/issues/{issue_id}{suffix}"
+
+    def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
+        res = _http_json(self._issue_api(issue_id, "/comments"), self._api_headers(), method="POST",
+                         payload={"content": {"raw": body}})
+        return {"forge": "bitbucket", "via": "rest", "issue_id": issue_id, "id": res.get("id")}
+
+    def add_issue_labels(self, issue_id: str, labels: list[str]) -> dict[str, Any]:
+        # shortcut: Bitbucket issues have no free-form labels (only fixed kind/priority/component); labels are skipped.
+        return {"forge": "bitbucket", "issue_id": issue_id, "skipped": "bitbucket issues have no labels", "labels": []}
+
+    def close_issue(self, issue_id: str) -> dict[str, Any]:
+        _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"state": "closed"})
+        return {"forge": "bitbucket", "via": "rest", "issue_id": issue_id, "state": "closed"}
+
+
 def create_forge_adapter(
     forge: str,
     *,
@@ -748,4 +850,6 @@ def create_forge_adapter(
         return GitLabForgeAdapter(repo=repo, host=host, remote=remote, cwd=cwd, token=token, use_cli=use_cli)
     if name in ("fj", "forgejo", "gitea"):
         return ForgejoForgeAdapter(repo=repo, host=host, remote=remote, cwd=cwd, token=token, use_cli=use_cli)
-    raise ValueError(f"Unsupported forge: {forge!r} (expected github|gh, gitlab|glab, forgejo|fj|gitea)")
+    if name == "bitbucket":
+        return BitbucketForgeAdapter(repo=repo, host=host, remote=remote, cwd=cwd, token=token, use_cli=use_cli)
+    raise ValueError(f"Unsupported forge: {forge!r} (expected github|gh, gitlab|glab, forgejo|fj|gitea, bitbucket)")
