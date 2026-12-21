@@ -1,0 +1,137 @@
+"""Webhook authentication and normalisation for GitHub, GitLab and Forgejo/Gitea deliveries."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+from dataclasses import dataclass, field
+from typing import Any, Mapping
+
+
+class WebhookError(Exception):
+    """Delivery rejected (bad signature, malformed body)."""
+
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass
+class WebhookEvent:
+    kind: str  # pull_request | issue | ping | other
+    action: str  # opened | updated | reopened | closed | edited | other
+    delivery_id: str
+    ref: str = ""
+    title: str = ""
+    author: str = ""
+    labels: list[str] = field(default_factory=list)
+    draft: bool = False
+    issue: dict[str, Any] = field(default_factory=dict)  # normalised issue fields, kind == issue
+    raw_event: str = ""
+
+
+def _hmac_hex(secret: str, body: bytes) -> str:
+    return hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+
+
+def verify_signature(forge: str, headers: Mapping[str, str], body: bytes, secret: str) -> None:
+    """Raise WebhookError(401) unless the delivery is authentic for `secret`."""
+    h = {k.lower(): v for k, v in headers.items()}
+    if forge == "gitlab":
+        supplied = h.get("x-gitlab-token", "")
+        ok = hmac.compare_digest(supplied.encode(), secret.encode())
+    else:
+        # GitHub sends "sha256=<hex>"; Forgejo/Gitea send bare hex (and also the GitHub-style header).
+        supplied = (h.get("x-hub-signature-256") or h.get("x-forgejo-signature") or h.get("x-gitea-signature") or "")
+        supplied = supplied.removeprefix("sha256=")
+        ok = hmac.compare_digest(supplied.encode(), _hmac_hex(secret, body).encode())
+    if not ok:
+        raise WebhookError("invalid webhook signature", 401)
+
+
+def _labels(objs: Any, key: str) -> list[str]:
+    return [str(o[key]) for o in (objs or []) if isinstance(o, dict) and o.get(key)]
+
+
+_PR_ACTIONS = {"opened": "opened", "reopened": "reopened", "synchronize": "updated", "synchronized": "updated",
+               "ready_for_review": "updated", "closed": "closed", "edited": "edited"}
+_ISSUE_ACTIONS = {"opened": "opened", "reopened": "reopened", "edited": "edited", "closed": "closed"}
+
+
+def parse_event(forge: str, headers: Mapping[str, str], body: bytes) -> WebhookEvent:
+    """Normalise a verified delivery. Unsupported event types become kind='other' (ignored upstream)."""
+    h = {k.lower(): v for k, v in headers.items()}
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise WebhookError("body is not valid JSON") from None
+    if not isinstance(data, dict):
+        raise WebhookError("body must be a JSON object")
+    if forge == "gitlab":
+        return _parse_gitlab(h, data, body)
+    return _parse_github_like(forge, h, data, body)
+
+
+def _parse_github_like(forge: str, h: dict[str, str], data: dict[str, Any], body: bytes) -> WebhookEvent:
+    event = h.get("x-github-event") or h.get("x-forgejo-event") or h.get("x-gitea-event") or ""
+    delivery = (h.get("x-github-delivery") or h.get("x-forgejo-delivery") or h.get("x-gitea-delivery")
+                or hashlib.sha256(body).hexdigest())
+    if event == "ping":
+        return WebhookEvent("ping", "other", delivery, raw_event=event)
+    action = str(data.get("action", ""))
+    if event == "pull_request":
+        pr = data.get("pull_request") or {}
+        return WebhookEvent(
+            "pull_request", _PR_ACTIONS.get(action, "other"), delivery, ref=str(data.get("number") or pr.get("number") or ""),
+            title=str(pr.get("title") or ""), author=str((pr.get("user") or {}).get("login") or "").lower(),
+            labels=_labels(pr.get("labels"), "name"), draft=bool(pr.get("draft")), raw_event=event,
+        )
+    if event == "issues":
+        it = data.get("issue") or {}
+        if it.get("pull_request"):
+            return WebhookEvent("other", "other", delivery, raw_event=event)
+        return WebhookEvent(
+            "issue", _ISSUE_ACTIONS.get(action, "other"), delivery, ref=str(it.get("number") or ""),
+            title=str(it.get("title") or ""), author=str((it.get("user") or {}).get("login") or "").lower(),
+            labels=_labels(it.get("labels"), "name"), raw_event=event,
+            issue={
+                "external_id": str(it.get("number") or ""), "title": str(it.get("title") or ""),
+                "author": str((it.get("user") or {}).get("login") or ""), "status": str(it.get("state") or "open").lower(),
+                "created_at": str(it.get("created_at") or ""), "updated_at": str(it.get("updated_at") or ""),
+                "url": str(it.get("html_url") or ""), "body": str(it.get("body") or ""),
+                "labels": _labels(it.get("labels"), "name"),
+            },
+        )
+    return WebhookEvent("other", "other", delivery, raw_event=event)
+
+
+def _parse_gitlab(h: dict[str, str], data: dict[str, Any], body: bytes) -> WebhookEvent:
+    delivery = h.get("x-gitlab-event-uuid") or hashlib.sha256(body).hexdigest()
+    kind = data.get("object_kind", "")
+    attrs = data.get("object_attributes") or {}
+    action = str(attrs.get("action", ""))
+    labels = _labels(data.get("labels") or attrs.get("labels"), "title")
+    author = str((data.get("user") or {}).get("username") or "").lower()
+    if kind == "merge_request":
+        if action == "update":  # GitLab fires `update` for any edit; only a new head commit is a new revision
+            action = "updated" if attrs.get("oldrev") else "edited"
+        mapped = {"open": "opened", "reopen": "reopened", "close": "closed", "merge": "closed"}.get(action, action)
+        return WebhookEvent(
+            "pull_request", mapped if mapped in ("opened", "reopened", "updated", "closed", "edited") else "other", delivery,
+            ref=str(attrs.get("iid") or ""), title=str(attrs.get("title") or ""), author=author, labels=labels,
+            draft=bool(attrs.get("draft") or attrs.get("work_in_progress")), raw_event="Merge Request Hook",
+        )
+    if kind == "issue":
+        mapped = {"open": "opened", "reopen": "reopened", "close": "closed", "update": "edited"}.get(action, "other")
+        return WebhookEvent(
+            "issue", mapped, delivery, ref=str(attrs.get("iid") or ""), title=str(attrs.get("title") or ""),
+            author=author, labels=labels, raw_event="Issue Hook",
+            issue={
+                "external_id": str(attrs.get("iid") or ""), "title": str(attrs.get("title") or ""), "author": author,
+                "status": "closed" if attrs.get("state") == "closed" else "open",
+                "created_at": str(attrs.get("created_at") or ""), "updated_at": str(attrs.get("updated_at") or ""),
+                "url": str(attrs.get("url") or ""), "body": str(attrs.get("description") or ""), "labels": labels,
+            },
+        )
+    return WebhookEvent("other", "other", delivery, raw_event=str(kind))

@@ -1,0 +1,61 @@
+"""Webhook intake: authenticate, normalise, apply the project's policy, and enqueue jobs."""
+
+from __future__ import annotations
+
+from typing import Any, Mapping
+
+from .db import WebDB
+from .webhooks import WebhookError, WebhookEvent, parse_event, verify_signature
+
+
+def _skip_reason(project: dict[str, Any], ev: WebhookEvent) -> str:
+    policy = project["policy"]
+    if ev.author and (ev.author in policy["ignore_authors"] or ev.author == project["bot_login"].lower()):
+        return f"author {ev.author} is ignored"
+    hit = {l.lower() for l in ev.labels} & set(policy["ignore_labels"])
+    if hit:
+        return f"label {sorted(hit)[0]} is ignored"
+    return ""
+
+
+def _decide(project: dict[str, Any], ev: WebhookEvent) -> tuple[str, str, str]:
+    """-> (status, reason, job_kind). job_kind '' means no job."""
+    policy = project["policy"]
+    if ev.kind == "ping":
+        return "ignored", "ping", ""
+    if ev.kind == "pull_request":
+        if ev.action not in ("opened", "reopened", "updated"):
+            return "ignored", f"pull request action {ev.action!r} does not trigger a review", ""
+        if ev.action == "updated" and not policy["review_on_update"]:
+            return "ignored", "review_on_update is off", ""
+        if not policy["review_prs"]:
+            return "ignored", "PR review is disabled", ""
+        if ev.draft and policy["skip_draft_prs"]:
+            return "ignored", "draft pull request", ""
+        reason = _skip_reason(project, ev)
+        return ("ignored", reason, "") if reason else ("queued", "", "review_pr")
+    if ev.kind == "issue":
+        if ev.action == "opened" and policy["triage_issues"] and not _skip_reason(project, ev):
+            return "queued", "", "triage_issue"
+        if ev.action in ("opened", "reopened", "edited", "closed"):
+            return "queued", "memory update only", "ingest_issue"
+        return "ignored", f"issue action {ev.action!r} is not handled", ""
+    return "ignored", f"unsupported event {ev.raw_event or ev.kind!r}", ""
+
+
+def handle_webhook(db: WebDB, project: dict[str, Any], headers: Mapping[str, str], body: bytes) -> dict[str, Any]:
+    """Process one delivery. Raises WebhookError for unauthenticated or malformed requests."""
+    verify_signature(project["forge"], headers, body, project["webhook_secret"])
+    if not project["enabled"]:
+        return {"status": "ignored", "reason": "project disabled"}
+    ev = parse_event(project["forge"], headers, body)
+    status, reason, job_kind = _decide(project, ev)
+    if not db.record_event(project["id"], ev.delivery_id, ev.kind, ev.action, ev.ref, status, reason):
+        return {"status": "duplicate"}
+    out: dict[str, Any] = {"status": status, "reason": reason}
+    if job_kind:
+        out["job_id"] = db.enqueue_job(project["id"], job_kind, ev.ref, {"issue": ev.issue} if ev.issue else {})
+    return out
+
+
+__all__ = ["WebhookError", "handle_webhook"]
