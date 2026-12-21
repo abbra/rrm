@@ -70,3 +70,32 @@ def test_load_box_uses_env_then_creates_a_private_key_file(tmp_path: Path, monke
     monkeypatch.setenv("RRM_SECRET_KEY", "an-environment-provided-key")
     with pytest.raises(SecretBoxError):
         load_box(tmp_path).open(sealed)
+
+
+def test_rotate_key_reencrypts_everything_and_swaps_key_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm.web.rotate import rotate
+
+    monkeypatch.delenv("RRM_SECRET_KEY", raising=False)
+    db = WebDB(tmp_path / "web.db", load_box(tmp_path))
+    pid = db.save_project(PROJECT)
+    cid = db.save_channel({"name": "n", "kind": "webhook", "target": "https://h/x", "events": ["job_failed"],
+                           "project_id": None, "enabled": True, "secret": "sig-secret"})
+    old_key = (tmp_path / "secret.key").read_text()
+    before = raw_row(tmp_path / "web.db")
+    db.close()
+
+    count, new_key = rotate(tmp_path)
+    assert count >= 5 and new_key != old_key
+    assert (tmp_path / "secret.key").read_text() == new_key and (tmp_path / "secret.key.prev").read_text() == old_key
+    assert raw_row(tmp_path / "web.db") != before
+    db = WebDB(tmp_path / "web.db", load_box(tmp_path))  # reopened with the new key file
+    p = db.get_project(pid)
+    assert (p["token"], p["webhook_secret"], p["llm"]["api_key"]) == ("ghp_secret_token", "hook-secret-1", "sk-secret")
+    assert [(c["target"], c["secret"]) for c in db.list_channels()] == [("https://h/x", "sig-secret")]
+    # a wrong key aborts without touching anything
+    with pytest.raises(SecretBoxError):
+        db.box = SecretBox(b"another-key-another-key-another!")
+        db.rotate_key(SecretBox(KEY))
+    db.box = load_box(tmp_path)
+    assert db.get_project(pid)["token"] == "ghp_secret_token"
+    db.close()
