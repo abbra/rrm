@@ -20,7 +20,7 @@ from ..models import ForumItem, ReviewFinding, Submission
 from ..reviewer import ReviewEngine
 from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
-from . import backup, repoctx, sarif
+from . import backup, consensus, repoctx, sarif
 
 from .db import MAX_ATTEMPTS, WebDB, now_iso
 from .metrics import TimedLLM, Timings
@@ -64,9 +64,9 @@ def project_adapter(project: dict[str, Any]) -> ForgeAdapter:
     return create_forge_adapter(project["forge"], repo=project["repo"], host=project["host"], token=token, use_cli=False)
 
 
-def project_llm(project: dict[str, Any]):
+def project_llm(project: dict[str, Any], model: str = ""):
     llm = project["llm"]
-    return create_llm_client(llm["provider"], model=llm["model"], api_key=llm["api_key"], base_url=llm["base_url"])
+    return create_llm_client(llm["provider"], model=model or llm["model"], api_key=llm["api_key"], base_url=llm["base_url"])
 
 
 def fetch_issue_item(adapter: ForgeAdapter, project: dict[str, Any], ref: str, classifier: TopicClassifier) -> ForumItem:
@@ -377,8 +377,8 @@ class Worker:
         return False
 
     # ---- jobs -----------------------------------------------------------------------
-    def _llm(self, project: dict[str, Any]) -> TimedLLM:
-        return TimedLLM(project_llm(project), self.timings, project["slug"], (self.db, project))
+    def _llm(self, project: dict[str, Any], model: str = "") -> TimedLLM:
+        return TimedLLM(project_llm(project, model), self.timings, project["slug"], (self.db, project))
 
     def _run_job(self, job: dict[str, Any]) -> None:
         project = self.db.get_project(job["project_id"])
@@ -501,6 +501,13 @@ class Worker:
             record = ReviewEngine(bundle, self._llm(project)).review(
                 submission, mode=policy["review_mode"], window_days=policy["window_days"],
                 guidelines=guidelines, chunk=policy["chunk_large_diffs"], context=context)
+            unconfirmed: list[ReviewFinding] = []
+            if policy["second_model"]:
+                second = ReviewEngine(bundle, self._llm(project, policy["second_model"])).review(
+                    submission, mode=policy["review_mode"], window_days=policy["window_days"], persist=False,
+                    guidelines=guidelines, chunk=policy["chunk_large_diffs"], context=context)
+                confirmed, unconfirmed, agreed = consensus.confirm(record, second)
+                record = dataclasses.replace(record, findings=confirmed, verdict=agreed)
             suggested = (suggest_reviewers(bundle, submission, exclude=policy["ignore_authors"], limit=policy["suggest_reviewers"])
                          if policy["suggest_reviewers"] else [])
             issues = linked_issues(submission) if policy["pr_memory"] or policy["check_linked_issues"] else []
@@ -538,8 +545,8 @@ class Worker:
             detail={"review_id": record.review_id, "summary": record.summary, "file_hashes": file_hashes, "carried_over": len(carried),
                     "findings": [dataclasses.asdict(f) for f in record.findings], "inline": inline_comments(record.findings, submission.diff_text) if policy["inline_comments"] else [],
                     "model": record.model, "mode": record.mode, "notes": notes, "dismissed": [],
-                    "mail": {k: mail_in[k] for k in ("from", "subject", "message_id")} if mail_in else None, "hygiene": problems, "ci": ci, "suppressed_patterns": muted, "paths": files, "linked_problems": link_problems, "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related, "injection": tripwires},
-            auto=should_auto_publish(policy, "pr_review", verdict=verdict, findings=len(record.findings), paths=files) and not tripwires,
+                    "mail": {k: mail_in[k] for k in ("from", "subject", "message_id")} if mail_in else None, "hygiene": problems, "ci": ci, "suppressed_patterns": muted, "unconfirmed": [dataclasses.asdict(f) for f in unconfirmed], "paths": files, "linked_problems": link_problems, "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related, "injection": tripwires},
+            auto=should_auto_publish(policy, "pr_review", verdict=verdict, findings=len(record.findings), paths=files) and not tripwires and not unconfirmed,
         )
         return ""
 

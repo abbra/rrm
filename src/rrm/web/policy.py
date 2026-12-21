@@ -50,6 +50,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "daily_llm_calls": None,  # None: unlimited; else LLM calls per UTC day, then jobs wait for midnight
     "daily_llm_tokens": None,
     "sla_hours": 0,
+    "second_model": "",  # model name (same provider and key) that reviews again; only findings both agree on are kept
     "suggested_changes": False,  # ask for one-click ```suggestion fixes on line comments (GitHub, GitLab; Forgejo shows them as code)
     "repo_context": False,  # also show the model the changed files as they are at the PR head (and likely test files)
     "repo_context_bytes": 24000,
@@ -158,6 +159,9 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(out["path_rules"], str) or len(out["path_rules"]) > 4000:
         raise ValueError("policy.path_rules must be text of at most 4000 characters")
     out["path_rules"] = out["path_rules"].strip()
+    if not isinstance(out["second_model"], str) or len(out["second_model"]) > 100:
+        raise ValueError("policy.second_model must be a model name of at most 100 characters (empty for none)")
+    out["second_model"] = out["second_model"].strip()
     for line in out["path_rules"].splitlines():
         if line.strip() and not (":" in line and line.split(":", 1)[0].strip() and line.split(":", 1)[1].strip()):
             raise ValueError(f"policy.path_rules line needs the form `glob: guideline`: {line.strip()[:60]}")

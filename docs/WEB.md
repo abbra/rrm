@@ -432,3 +432,7 @@ With the policy switch `suggested_changes`, the reviewer is asked to end a findi
 ## Review evaluation
 
 `rrm web eval-review dataset.json [--provider heuristic|openai|anthropic|ollama --model M --api-key K --guidelines "..."]` reviews labelled diffs and reports recall (expected findings met), precision (findings that met an expectation) and verdict accuracy, per case and overall. Run it before and after changing guidelines or the model to compare. The format is in `rrm.web.evalreview`; `docs/examples/review-eval.json` is a two-case sample. Matching is by file and keyword, so it measures whether known problems are caught, not whether other findings are wrong: a real defect outside the labels counts against precision.
+
+## Second opinion
+
+Setting the policy `second_model` (another model name on the project's provider and key) reviews each PR twice. A finding is kept only when the second review reports one in the same file and category; the verdict is the milder of the two; findings the second model did not confirm are listed in the item's detail and the item is never auto-published. Costs twice the LLM calls (the budget counts both). The first review is the one stored in the review memory; the second is not persisted.
