@@ -14,7 +14,8 @@ from typing import Any
 from ..config import RRMConfig
 from ..forges import BitbucketForgeAdapter, ForgeAdapter, ForgeUnsupported, bitbucket_issues_gone, create_forge_adapter, format_review_markdown
 from ..llm import create_llm_client
-from ..models import ForumItem
+import json
+from ..models import ForumItem, ReviewFinding
 from ..reviewer import ReviewEngine
 from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
@@ -28,6 +29,7 @@ from .policy import effective_verdict, filter_findings, matches_any, should_auto
 from .budget import BudgetExceeded
 from .github_app import installation_token
 from .triage import issue_to_forum_item, triage_comment, triage_issue
+from . import incremental
 from .intake import _process
 from .webhooks import WebhookEvent
 
@@ -45,6 +47,9 @@ def project_config(root: Path, project: dict[str, Any]) -> RRMConfig:
         cfg.origin_id = f"web-{project['slug']}"
         cfg.save()
     return cfg
+
+
+_FINDING_FIELDS = {f.name for f in dataclasses.fields(ReviewFinding)}
 
 
 def project_adapter(project: dict[str, Any]) -> ForgeAdapter:
@@ -384,6 +389,18 @@ class Worker:
         if len(submission.diff_text.encode()) > policy["max_diff_bytes"]:
             raise JobSkipped(f"diff larger than max_diff_bytes ({policy['max_diff_bytes']})")
         files = list(submission.files_changed)
+        carried: list[dict[str, Any]] = []
+        file_hashes = incremental.file_hashes(submission.diff_text)
+        if policy["incremental_review"] and not job["payload"].get("full"):
+            prev = self.db.one("SELECT detail_json FROM outbox WHERE project_id=? AND kind='pr_review' AND target_ref=? "
+                               "AND status IN ('pending','approved','published') ORDER BY id DESC LIMIT 1", (project["id"], job["ref"]))
+            plan = incremental.plan(json.loads(prev["detail_json"]) if prev else None, submission.diff_text)
+            if plan:
+                changed, carried = plan
+                if not changed:
+                    raise JobSkipped("no file changed since the last review")
+                submission = dataclasses.replace(submission, diff_text=incremental.only(submission.diff_text, changed),
+                                                 files_changed=[f for f in files if f in changed])
         if files and policy["skip_paths"] and all(matches_any(f, policy["skip_paths"]) for f in files):
             raise JobSkipped("every changed file matches policy.skip_paths")
         with StoreBundle(cfg) as bundle:
@@ -398,12 +415,20 @@ class Worker:
             raise JobSkipped("superseded by a newer push while reviewing")
         kept = filter_findings(policy, record.findings)
         verdict = effective_verdict(policy, "approve" if record.findings and not kept else record.verdict)  # all of them were ignorable
-        record = dataclasses.replace(record, verdict=verdict, findings=kept)
+        summary = record.summary
+        if carried:
+            kept = kept + [ReviewFinding(**{k: v for k, v in f.items() if k in _FINDING_FIELDS}) for f in carried]
+            rank = {"approve": 0, "comment": 1, "request_changes": 2}
+            verdict = effective_verdict(policy, max((verdict, "comment"), key=lambda v: rank.get(v, 1)))  # open findings keep it from approving
+            summary = f"Incremental review of {len(submission.files_changed)} changed file(s); {len(carried)} earlier finding(s) on unchanged files carried over. {summary}"
+        elif len(submission.files_changed) < len(files):
+            summary = f"Incremental review of {len(submission.files_changed)} changed file(s). {summary}"
+        record = dataclasses.replace(record, verdict=verdict, findings=kept, summary=summary)
         notes = memory_note(issues, related) + reviewers_note(suggested)
         self._queue(
             project, job, "pr_review", job["ref"], verdict=verdict, body=format_review_markdown(record) + notes,
             title=submission.title, url=submission.url,
-            detail={"review_id": record.review_id, "summary": record.summary,
+            detail={"review_id": record.review_id, "summary": record.summary, "file_hashes": file_hashes, "carried_over": len(carried),
                     "findings": [dataclasses.asdict(f) for f in record.findings], "inline": inline_comments(record.findings, submission.diff_text) if policy["inline_comments"] else [],
                     "model": record.model, "mode": record.mode, "notes": notes, "dismissed": [],
                     "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related},

@@ -25,6 +25,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "min_severity": "info",  # findings below this severity are dropped
     "chunk_large_diffs": True,  # review diffs larger than one prompt file by file instead of truncating them
     "review_commands": True,  # a maintainer comment `/rrm review` on a PR queues a fresh review
+    "incremental_review": False,  # after a push, review only files whose diff changed and carry over earlier findings
     "inline_comments": True,  # attach findings to the changed lines when the forge supports it
     "pr_memory": True,  # note linked issues ("fixes #N") and similar earlier PRs in the review
     "skip_paths": [],  # globs: a PR whose changed files ALL match is not reviewed (docs-only, generated code...)
@@ -57,7 +58,7 @@ DEFAULT_POLICY: dict[str, Any] = {
 }
 
 _BOOLS = ("review_prs", "review_on_update", "triage_issues", "skip_draft_prs", "triage_labels", "labels_from_history",
-          "comment_on_non_duplicates", "dry_run", "pr_memory", "inline_comments", "chunk_large_diffs", "review_commands", "ask_missing_info")
+          "comment_on_non_duplicates", "dry_run", "pr_memory", "incremental_review", "inline_comments", "chunk_large_diffs", "review_commands", "ask_missing_info")
 _ENUMS = {
     "review_mode": ("context", "tools", "hybrid"),
     "duplicate_action": ("comment", "comment_label", "comment_close"),

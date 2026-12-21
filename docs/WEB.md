@@ -304,3 +304,7 @@ For a server the forge cannot reach (no public webhook URL), set the policy `pol
 ## Container smoke test
 
 `deploy/smoke.sh` builds `deploy/Containerfile` with podman or docker, starts it, and checks `/healthz`, the admin login, project creation, a signed webhook and that `openssl` (needed for GitHub App signing) is in the image. It needs a container runtime and network for the base image, so it is not part of the pytest suite.
+
+## Incremental re-review
+
+With the policy `incremental_review` on, a re-review after a push compares each file's diff with the one the last review recorded (`file_hashes` in the queue item). Only files whose diff changed go to the model; findings on unchanged files are carried over (and keep the verdict from becoming `approve`), and the summary says so. A push that changes nothing is skipped ("no file changed since the last review"). The first review of a PR, and every `/rrm review` comment, cover the whole diff. A rebase onto a moved base alters the diffs of otherwise untouched files, so those are reviewed again, which costs more but is never wrong.
