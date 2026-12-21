@@ -298,3 +298,52 @@ def test_bitbucket_pr_issue_operations(mock: MockForge) -> None:
     assert ("POST", f"{base}/pullrequests/3/comments", {"content": {"raw": "hi"}}) in sent
     assert ("PUT", f"{base}/issues/1", {"state": "closed"}) in sent
     assert mock.requests[0]["headers"]["Authorization"] == "Bearer tok-123"
+
+
+def test_gitlab_ratelimit_reset_header_without_x_prefix(mock: MockForge, sleeps: list[float]) -> None:
+    import time
+
+    mock.responses[("GET", "/api/v4/projects/g%2Fp/issues")] = []
+    mock.failures = [(403, {"RateLimit-Remaining": "0", "RateLimit-Reset": str(int(time.time()) + 9)})]
+    adapter("gitlab", mock, "g/p").fetch_issues(TopicClassifier(), state="open", limit=5)
+    assert len(sleeps) == 1 and 7 <= sleeps[0] <= 9
+
+
+def _fake_cli(monkeypatch: pytest.MonkeyPatch, replies: list[Any], calls: list[list[str]]) -> None:
+    import subprocess
+
+    from rrm import forges
+
+    def run(cmd: list[str], **kw: Any) -> Any:
+        calls.append(cmd)
+        r = replies.pop(0)
+        if isinstance(r, str) and r.startswith("ERR:"):
+            raise subprocess.CalledProcessError(1, cmd, output="", stderr=r[4:])
+        return subprocess.CompletedProcess(cmd, 0, stdout=r, stderr="")
+
+    monkeypatch.setattr(forges.subprocess, "run", run)
+    monkeypatch.setattr(forges.shutil, "which", lambda name: "/bin/" + name)
+
+
+def test_cli_retries_rate_limits_but_not_other_errors(monkeypatch: pytest.MonkeyPatch, sleeps: list[float]) -> None:
+    import subprocess
+
+    from rrm.forges import _run_cli
+
+    calls: list[list[str]] = []
+    _fake_cli(monkeypatch, ["ERR:HTTP 429: API rate limit exceeded", "ERR:too many requests", "ok"], calls)
+    assert _run_cli(["gh", "x"]) == "ok" and sleeps == [1.0, 2.0] and len(calls) == 3
+    _fake_cli(monkeypatch, ["ERR:HTTP 404: Not Found", "ok"], calls := [])
+    with pytest.raises(subprocess.CalledProcessError):
+        _run_cli(["gh", "x"])
+    assert len(calls) == 1
+
+
+def test_glab_cli_issue_listing_paginates(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = lambda a, b: json.dumps([{"iid": n, "title": f"t{n}", "state": "opened", "labels": [], "author": {"username": "u"}}
+                                    for n in range(a, b)])
+    calls: list[list[str]] = []
+    _fake_cli(monkeypatch, [page(1, 101), page(101, 131)], calls)
+    got = create_forge_adapter("gitlab", repo="g/p").fetch_issues(TopicClassifier(), state="open", limit=500)
+    assert len(got) == 130
+    assert [c[c.index("--page") + 1] for c in calls] == ["1", "2"] and "100" in calls[0]
