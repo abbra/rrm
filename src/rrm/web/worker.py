@@ -15,7 +15,8 @@ from ..config import RRMConfig
 from ..forges import BitbucketForgeAdapter, ForgeAdapter, ForgeUnsupported, bitbucket_issues_gone, create_forge_adapter, format_review_markdown
 from ..llm import create_llm_client
 import json
-from ..models import ForumItem, ReviewFinding
+from ..ingestors.submission_parser import extract_diff_files
+from ..models import ForumItem, ReviewFinding, Submission
 from ..reviewer import ReviewEngine
 from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
@@ -29,7 +30,7 @@ from .policy import dismissed_patterns, effective_verdict, filter_findings, matc
 from .budget import BudgetExceeded
 from .github_app import installation_token
 from .triage import issue_to_forum_item, looks_like_spam, priority_label, triage_comment, triage_issue
-from . import hygiene, incremental
+from . import hygiene, incremental, mail
 from .intake import _process
 from .webhooks import WebhookEvent
 
@@ -412,7 +413,16 @@ class Worker:
             raise JobSkipped("superseded by a newer push")
         cfg = project_config(self.root, project)
         classifier = TopicClassifier(cfg.topic_rules)
-        submission = project_adapter(project).fetch_submission(job["ref"], classifier)
+        mail_in = job["payload"].get("mail")
+        if mail_in:
+            files = extract_diff_files(mail_in["diff"])
+            text = f"{mail_in['subject']}\n{mail_in['description']}"
+            submission = Submission(submission_id=job["ref"], source_kind="mail_patch", title=mail_in["subject"],
+                                    author_name=mail_in["name"], author_email=mail_in["from"], created_at=now_iso(),
+                                    diff_text=mail_in["diff"], description=mail_in["description"], files_changed=files,
+                                    topics=classifier.classify(paths=files, text=text, labels=[]))
+        else:
+            submission = project_adapter(project).fetch_submission(job["ref"], classifier)
         log.info("fetched PR %s: %r, %d files, %d diff bytes", job["ref"], submission.title,
                  len(submission.files_changed), len(submission.diff_text))
         if len(submission.diff_text.encode()) > policy["max_diff_bytes"]:
@@ -421,7 +431,7 @@ class Worker:
         carried: list[dict[str, Any]] = []
         full_diff = submission.diff_text
         file_hashes = incremental.file_hashes(submission.diff_text)
-        if policy["incremental_review"] and not job["payload"].get("full"):
+        if policy["incremental_review"] and not job["payload"].get("full") and not mail_in:
             prev = self.db.one("SELECT detail_json FROM outbox WHERE project_id=? AND kind='pr_review' AND target_ref=? "
                                "AND status IN ('pending','approved','published') ORDER BY id DESC LIMIT 1", (project["id"], job["ref"]))
             plan = incremental.plan(json.loads(prev["detail_json"]) if prev else None, submission.diff_text)
@@ -435,7 +445,7 @@ class Worker:
             raise JobSkipped("every changed file matches policy.skip_paths")
         ci: list[dict[str, str]] = []
         guidelines = policy["review_guidelines"]
-        if policy["ci_context"]:
+        if policy["ci_context"] and not mail_in:
             try:
                 ci = project_adapter(project).fetch_ci(job["ref"])
             except (NotImplementedError, ForgeUnsupported):
@@ -475,7 +485,8 @@ class Worker:
         elif len(submission.files_changed) < len(files):
             summary = f"Incremental review of {len(submission.files_changed)} changed file(s). {summary}"
         record = dataclasses.replace(record, verdict=verdict, findings=kept, summary=summary)
-        problems = hygiene.run(project_adapter(project), job["ref"], full_diff, policy) if policy["patch_hygiene"] else []
+        problems = ((hygiene.check_diff(full_diff) if mail_in else hygiene.run(project_adapter(project), job["ref"], full_diff, policy))
+                    if policy["patch_hygiene"] else [])
         notes = (memory_note(issues, related) + reviewers_note(suggested) + hygiene.note(problems) + hygiene.ci_note(ci) + hygiene.linked_note(link_problems)
                  + (f"\n\n_Left out because admins keep dismissing them: {', '.join(sorted(muted))}._" if muted else ""))
         self._queue(
@@ -484,7 +495,7 @@ class Worker:
             detail={"review_id": record.review_id, "summary": record.summary, "file_hashes": file_hashes, "carried_over": len(carried),
                     "findings": [dataclasses.asdict(f) for f in record.findings], "inline": inline_comments(record.findings, submission.diff_text) if policy["inline_comments"] else [],
                     "model": record.model, "mode": record.mode, "notes": notes, "dismissed": [],
-                    "hygiene": problems, "ci": ci, "suppressed_patterns": muted, "paths": files, "linked_problems": link_problems, "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related},
+                    "mail": {k: mail_in[k] for k in ("from", "subject", "message_id")} if mail_in else None, "hygiene": problems, "ci": ci, "suppressed_patterns": muted, "paths": files, "linked_problems": link_problems, "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related},
             auto=should_auto_publish(policy, "pr_review", verdict=verdict, findings=len(record.findings), paths=files),
         )
         return ""
@@ -592,6 +603,13 @@ class Worker:
                 raise RuntimeError("project deleted")
             if project["policy"]["dry_run"]:
                 result["dry_run"] = True
+            elif item["kind"] == "pr_review" and (item["detail"] or {}).get("mail"):
+                m = item["detail"]["mail"]
+                if "mail" not in done:
+                    subj = m["subject"] if m["subject"].lower().startswith("re:") else f"Re: {m['subject']}"
+                    mail.send([m["from"], *project["policy"]["mail_reply_cc"]], subj, item["body"], in_reply_to=m["message_id"])
+                    result["mail"] = {"to": [m["from"], *project["policy"]["mail_reply_cc"]]}
+                    done.append("mail")
             else:
                 adapter = project_adapter(project)
                 ref = item["target_ref"]

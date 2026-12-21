@@ -5,6 +5,9 @@ from __future__ import annotations
 import dataclasses
 from typing import Any, Mapping
 
+import hashlib
+
+from . import mail
 from .db import WebDB
 from .webhooks import WebhookError, WebhookEvent, parse_event, verify_signature
 
@@ -61,10 +64,25 @@ def _process(db: WebDB, project: dict[str, Any], ev: WebhookEvent) -> dict[str, 
         return {"status": "duplicate"}
     out: dict[str, Any] = {"status": status, "reason": reason}
     if job_kind:
-        payload = {"issue": ev.issue} if ev.issue else {"full": True} if ev.kind == "command" else {}
+        payload = {"issue": ev.issue} if ev.issue else {"full": True} if ev.kind == "command" else dict(ev.extra)
         out["job_id"] = db.enqueue_job(project["id"], job_kind, ev.ref, payload)
         db.link_event_job(project["id"], ev.delivery_id, out["job_id"])
     return out
+
+
+def handle_mail(db: WebDB, project: dict[str, Any], headers: Mapping[str, str], body: bytes) -> dict[str, Any]:
+    """A patch mail (raw RFC 822 message, signed with X-RRM-Signature): queue a review when it carries a patch."""
+    mail.verify(headers, body, project["webhook_secret"])
+    if not project["enabled"]:
+        return {"status": "ignored", "reason": "project disabled"}
+    m = mail.parse_mail(body)
+    ref = f"mail:{m['message_id'] or hashlib.sha256(body).hexdigest()[:24]}"
+    ev = WebhookEvent("pull_request", "opened", ref, ref=ref, title=m["subject"], author=m["from"], raw_event="mail",
+                      extra={"mail": m})
+    if m["is_reply"] or not m["diff"]:
+        db.record_event(project["id"], ref, "pull_request", "opened", ref, "ignored", "reply" if m["is_reply"] else "no patch in the message")
+        return {"status": "ignored", "reason": "reply" if m["is_reply"] else "no patch in the message"}
+    return _process(db, project, ev)
 
 
 def handle_webhook(db: WebDB, project: dict[str, Any], headers: Mapping[str, str], body: bytes) -> dict[str, Any]:
@@ -83,4 +101,4 @@ def replay_webhook(db: WebDB, project: dict[str, Any], headers: Mapping[str, str
     return _process(db, project, ev)
 
 
-__all__ = ["WebhookError", "handle_webhook", "replay_webhook"]
+__all__ = ["WebhookError", "handle_mail", "handle_webhook", "replay_webhook"]

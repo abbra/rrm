@@ -25,6 +25,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "min_severity": "info",  # findings below this severity are dropped
     "chunk_large_diffs": True,  # review diffs larger than one prompt file by file instead of truncating them
     "review_commands": True,  # a maintainer comment `/rrm review` on a PR queues a fresh review
+    "mail_reply_cc": [],  # extra recipients of review replies to patches received by e-mail (the mailing list)
     "assign_reviewers": False,  # when a review is published, also request the suggested reviewers (needs suggest_reviewers)
     "cross_project_duplicates": [],  # slugs of other projects whose issues also count as duplicate candidates
     "suppress_after_dismissals": 0,  # 0 = off; a pattern admins dismissed in this many reviews is left out of new ones
@@ -125,7 +126,7 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:
             raise ValueError(f"policy.{key} must be a number between 0 and 1")
         out[key] = float(v)
-    for key in ("ignore_authors", "ignore_labels", "skip_paths", "manual_paths", "ignore_patterns", "cross_project_duplicates", "priority_rules", "allowed_verdicts", "auto_publish_verdicts", "label_vocabulary"):
+    for key in ("ignore_authors", "ignore_labels", "skip_paths", "manual_paths", "ignore_patterns", "cross_project_duplicates", "mail_reply_cc", "priority_rules", "allowed_verdicts", "auto_publish_verdicts", "label_vocabulary"):
         out[key] = _str_list(out[key], key)
     for key in ("allowed_verdicts", "auto_publish_verdicts"):
         bad = [v for v in out[key] if v not in VERDICTS]

@@ -342,3 +342,9 @@ With `suggest_reviewers` above 0 and `assign_reviewers` on, publishing a PR revi
 - `spam_action` (`off`, `label`, `close`): a new issue with spam vocabulary, or three or more links and little text, is not duplicate-checked. It gets a silent queue item (verdict `spam`) that applies `spam_label` and, with `close`, closes the issue. These items are never auto-published, so an admin always confirms. It is a heuristic with no model behind it; expect false positives on link-heavy reports.
 - `priority_rules`: entries `label:keyword|keyword`, for example `priority-high:crash|data loss`. The first rule whose keyword occurs in the title or body adds its label to the triage result.
 - `stale_close_days`: an open issue that was nudged (stale reminder published) and is still idle after this many days gets a close proposal (verdict `stale_close`, message `stale_close_message`). Never auto-published; once per idle period.
+
+## Patches by e-mail
+
+`POST /hooks/<slug>/mail` takes a raw RFC 822 message (for example from a procmail or `mailman` pipe) signed with the project's webhook secret: header `X-RRM-Signature: sha256=<hmac-sha256 of the body>`. A message with a plain-text patch and no `In-Reply-To` queues a PR review keyed by its Message-ID; replies and mails without a patch are logged as ignored.
+
+The review goes through the normal queue and policy. On approval it is sent (it is not posted to a forge) as a reply to the sender, with `mail_reply_cc` (for example the list) in copy. It uses the `RRM_SMTP_*` settings of the e-mail channels. Incremental review and CI context do not apply; hygiene checks run on the diff only. Each message is reviewed alone, so a patch series gets one review per patch, and only plain-text bodies are read.

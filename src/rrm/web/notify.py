@@ -6,16 +6,15 @@ import hashlib
 import hmac
 import json
 import logging
-import os
 import queue
-import smtplib
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
-from email.message import EmailMessage
 from typing import Any
+
+from . import mail
 
 log = logging.getLogger("rrm.web.notify")
 
@@ -60,22 +59,7 @@ def _send_slack(ch: dict[str, Any], subject: str, text: str, data: dict[str, Any
 
 
 def _send_email(ch: dict[str, Any], subject: str, text: str, data: dict[str, Any]) -> None:
-    host = os.environ.get("RRM_SMTP_HOST", "")
-    if not host:
-        raise RuntimeError("RRM_SMTP_HOST is not set")
-    sender = os.environ.get("RRM_SMTP_FROM", "rrm@localhost")
-    security = os.environ.get("RRM_SMTP_SECURITY", "starttls")  # starttls | ssl | none
-    port = int(os.environ.get("RRM_SMTP_PORT", "465" if security == "ssl" else "587"))
-    msg = EmailMessage()
-    msg["From"], msg["To"], msg["Subject"] = sender, ch["target"], subject
-    msg.set_content(text)
-    cls = smtplib.SMTP_SSL if security == "ssl" else smtplib.SMTP
-    with cls(host, port, timeout=TIMEOUT) as smtp:
-        if security == "starttls":
-            smtp.starttls()
-        if os.environ.get("RRM_SMTP_USER"):
-            smtp.login(os.environ["RRM_SMTP_USER"], os.environ.get("RRM_SMTP_PASSWORD", ""))
-        smtp.send_message(msg)
+    mail.send([ch["target"]], subject, text)
 
 
 SENDERS = {"slack": _send_slack, "email": _send_email, "webhook": _send_webhook}

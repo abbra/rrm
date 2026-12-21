@@ -29,6 +29,7 @@ class WebhookEvent:
     draft: bool = False
     issue: dict[str, Any] = field(default_factory=dict)  # normalised issue fields, kind == issue
     raw_event: str = ""
+    extra: dict[str, Any] = field(default_factory=dict)  # copied into the job payload
 
 
 def _hmac_hex(secret: str, body: bytes) -> str:

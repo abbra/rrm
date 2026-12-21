@@ -30,7 +30,7 @@ from ..topics import TopicClassifier
 from . import totp
 from .db import OUTBOX_STATUSES, ROLES, WebDB, now_iso
 from .oidc import OIDC, OIDCError, STATE_TTL
-from .intake import handle_webhook, replay_webhook
+from .intake import handle_mail, handle_webhook, replay_webhook
 from .metrics import CONTENT_TYPE, WebhookCounters, render as render_metrics
 from .webhooks import WebhookError, delivery_meta, replay_headers
 from .notify import EVENTS, KINDS, validate_target
@@ -288,6 +288,7 @@ class App:
         r("GET", "/api/audit/export", self.audit_export)
         r("POST", "/api/maintenance/cleanup", self.cleanup_now)
         r("POST", r"/hooks/([a-z0-9-]+)", self.webhook, auth=False)
+        r("POST", r"/hooks/([a-z0-9-]+)/mail", lambda c, slug: self.webhook(c, slug, handle_mail), auth=False)
 
     MAX_STREAMS = 64
 
@@ -1075,7 +1076,7 @@ class App:
         return {"updated": done}
 
     # ---- webhooks ---------------------------------------------------------------------
-    def webhook(self, c: "Request", slug: str) -> dict[str, Any]:
+    def webhook(self, c: "Request", slug: str, handler: Any = handle_webhook) -> dict[str, Any]:
         p = self.db.get_project_by_slug(slug)
         if not p:
             raise ApiError(404, "unknown project")
@@ -1083,7 +1084,7 @@ class App:
         size = _int(c.headers.get("Content-Length"), 0, 0, 10**12)
         try:
             body = c.body(MAX_HOOK_BODY)
-            result = handle_webhook(self.db, p, c.headers, body)
+            result = handler(self.db, p, c.headers, body)
         except (WebhookError, ApiError) as exc:
             status, msg = exc.status, str(exc) if isinstance(exc, WebhookError) else exc.message
             log.warning("webhook for %s rejected: %s", slug, msg)
