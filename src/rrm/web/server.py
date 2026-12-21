@@ -132,6 +132,7 @@ class App:
         r("POST", r"/api/projects/(\d+)/sync", self.project_sync)
         r("POST", r"/api/projects/(\d+)/enqueue", self.project_enqueue)
         r("POST", r"/api/projects/(\d+)/redeliver-selected", self.redeliver_selected)
+        r("POST", r"/api/projects/(\d+)/redeliver-all", self.redeliver_all)
         r("POST", r"/api/projects/(\d+)/redeliver-failed", self.redeliver_failed)
         r("POST", r"/api/projects/(\d+)/redeliver-ignored", self.redeliver_ignored)
         r("GET", r"/api/projects/(\d+)/memory", self.project_memory)
@@ -497,6 +498,27 @@ class App:
         out["more"] = len(rows) > BULK_REDELIVER_MAX
         self.db.audit(c.user["username"], "webhook_redeliver_failed",
                       f"{p['slug']}: " + ", ".join(f"{k}={v}" for k, v in out.items()))
+        return out
+
+    def redeliver_all(self, c: "Request", pid: str) -> dict[str, Any]:
+        """Replay every original stored payload (not earlier replays), oldest first, one page per call.
+
+        Pass the returned `next_after` as `after` to continue; it is absent on the last page."""
+        p = self._project(pid)
+        after = c.json().get("after", 0)
+        if isinstance(after, bool) or not isinstance(after, int) or after < 0:
+            raise ApiError(400, "after must be a non-negative integer")
+        if not p["enabled"]:
+            raise ApiError(409, "project is disabled")
+        rows = self.db.q(
+            "SELECT id FROM deliveries WHERE project_id = ? AND id > ? AND payload IS NOT NULL "
+            "AND reason NOT LIKE 'redelivered #%' ORDER BY id LIMIT ?", (p["id"], after, BULK_REDELIVER_MAX + 1))
+        page = [r["id"] for r in rows[:BULK_REDELIVER_MAX]]
+        out = self._replay_many(c, p, page)
+        if len(rows) > BULK_REDELIVER_MAX:
+            out["next_after"] = page[-1]
+        self.db.audit(c.user["username"], "webhook_redeliver_all",
+                      f"{p['slug']} after #{after}: " + ", ".join(f"{k}={v}" for k, v in out.items()))
         return out
 
     def _replay_many(self, c: "Request", p: dict[str, Any], ids: list[int]) -> dict[str, Any]:

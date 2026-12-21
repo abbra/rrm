@@ -657,6 +657,19 @@ function projectActions(p) {
         const r = await api('POST', path('sync'));
         toast(`Sync job #${r.job_id} queued`, 'ok');
       }),
+      btn('Redeliver ALL webhooks', async () => {
+        if (!confirm('Replay EVERY stored webhook delivery of this project through its current policy? '
+          + 'This can queue many reviews and triage runs.')) return;
+        const total = { replayed: 0, queued: 0, ignored: 0, failed: 0 };
+        let after = 0;
+        while (after != null) {
+          const r = await api('POST', path('redeliver-all'), { after });
+          for (const k of Object.keys(total)) total[k] += r[k];
+          after = r.next_after ?? null;
+        }
+        toast(`Replayed ${total.replayed}: ${total.queued} queued, ${total.ignored} ignored` +
+          `${total.failed ? `, ${total.failed} failed` : ''}`, 'ok');
+      }, 'danger'),
       btn('Redeliver failed webhooks', async () => {
         if (!confirm('Re-run every webhook delivery whose job failed? Each creates a new job.')) return;
         const r = await api('POST', path('redeliver-failed'));
