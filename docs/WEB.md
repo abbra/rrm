@@ -91,3 +91,7 @@ webhook -> verify -> policy filter -> job queue -> worker (review / triage)
 ## Backup and restore
 
 `rrm --data-dir D web backup out.tar.gz` snapshots `web.db`, `secret.key` and all project memory (SQLite online backup, safe while serving; refuses to overwrite). The archive holds the encryption key and is created 0600. `rrm --data-dir D web restore out.tar.gz [--force]` unpacks it; stop the server first.
+
+## Review feedback stats
+
+The dashboard shows, per project and verdict, how many generated results were kept, edited before publishing, dropped, auto-published or are still pending (`GET /api/stats/feedback`). Edits are only counted for items edited after this feature was added.

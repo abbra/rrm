@@ -67,7 +67,7 @@ CREATE TABLE IF NOT EXISTS outbox (
     duplicate_of TEXT NOT NULL DEFAULT '', detail_json TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'pending', auto INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
     decided_by TEXT NOT NULL DEFAULT '', decided_at TEXT NOT NULL DEFAULT '', published_at TEXT NOT NULL DEFAULT '',
-    result_json TEXT NOT NULL DEFAULT 'null', error TEXT NOT NULL DEFAULT '');
+    result_json TEXT NOT NULL DEFAULT 'null', error TEXT NOT NULL DEFAULT '', edited INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, id);
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY, at TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '');
@@ -119,6 +119,8 @@ class WebDB:
             for col, typ in (("totp_secret", "TEXT NOT NULL DEFAULT ''"), ("totp_pending", "TEXT NOT NULL DEFAULT ''"),
                              ("totp_last", "INTEGER NOT NULL DEFAULT 0")):
                 self.conn.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
+        if "edited" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(outbox)")}:
+            self.conn.execute("ALTER TABLE outbox ADD COLUMN edited INTEGER NOT NULL DEFAULT 0")
         if "job_id" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(events)")}:  # pre-redeliver-failed DBs
             self.conn.execute("ALTER TABLE events ADD COLUMN job_id INTEGER")
         if "payload" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(deliveries)")}:  # pre-redeliver DBs

@@ -170,6 +170,7 @@ class App:
         r("GET", "/api/events", self.events_list)
         r("GET", "/api/deliveries", self.deliveries_list)
         r("POST", r"/api/deliveries/(\d+)/redeliver", self.redeliver)
+        r("GET", "/api/stats/feedback", self.feedback_stats)
         r("GET", "/api/users", lambda c: {
             "items": self.db.q("SELECT id, username, role, created_at FROM users ORDER BY id") if _is_admin(c) else [],
             "me": c.user["username"], "role": c.user["role"], "roles": list(ROLES)})
@@ -344,6 +345,18 @@ class App:
         return self._login_response(c, c.user)  # set_password revoked all sessions, including this one
 
     # ---- dashboard / lists ------------------------------------------------------------
+    def feedback_stats(self, c: "Request") -> dict[str, Any]:
+        """How admins treat generated results: kept as-is, edited first, or dropped; per project and verdict."""
+        def rows(by: str) -> list[dict[str, Any]]:
+            return self.db.q(
+                f"SELECT {by} AS key, COUNT(*) AS total, "
+                "SUM(status IN ('approved','publishing','published','failed') AND auto = 0) AS approved, "
+                "SUM(status = 'dropped') AS dropped, SUM(auto = 1) AS auto, "
+                "SUM(edited = 1 AND status != 'dropped') AS edited, SUM(status = 'pending') AS pending "
+                f"FROM outbox x GROUP BY {by} ORDER BY total DESC")
+        return {"projects": [{**r, "project": (self.db.get_project(r["key"]) or {}).get("slug", "")} for r in rows("project_id")],
+                "verdicts": rows("CASE WHEN verdict = '' THEN kind ELSE verdict END")}
+
     def dashboard(self, c: "Request") -> dict[str, Any]:
         n = lambda sql, *a: self.db.q(sql, a)[0]["n"]  # noqa: E731
         since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 7 * 86400))
@@ -482,8 +495,10 @@ class App:
         close = bool(b["close"]) if "close" in b else item["close"]
         if item["kind"] == "pr_review" and not body.strip():
             raise ApiError(400, "review body cannot be empty")
-        self.db.x("UPDATE outbox SET body=?, labels_json=?, close=? WHERE id=?",
-                  (body, json.dumps([x.strip() for x in labels if x.strip()]), int(close), item["id"]))
+        labels = [x.strip() for x in labels if x.strip()]
+        changed = (body, labels, bool(close)) != (item["body"], item["labels"], bool(item["close"]))
+        self.db.x("UPDATE outbox SET body=?, labels_json=?, close=?, edited = edited OR ? WHERE id=?",
+                  (body, json.dumps(labels), int(close), int(changed), item["id"]))
         self.db.audit(c.user["username"], "outbox_edit", oid)
         return self._outbox_public(self._outbox(oid))
 

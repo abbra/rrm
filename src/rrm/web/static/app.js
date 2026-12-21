@@ -249,7 +249,8 @@ const eventRows = (items, full) => table(
 async function viewDashboard() {
   const body = h('div');
   const paint = async () => {
-    const d = await api('GET', '/api/dashboard');
+    const [d, fb] = await Promise.all([api('GET', '/api/dashboard'), api('GET', '/api/stats/feedback')]);
+    const rate = (n, of) => (of ? pct(n / of) : '-');
     const stat = (n, label, href, bad) => h('a', { class: `stat${bad && n > 0 ? ' attn' : ''}`, href },
       h('span', { class: 'num' }, n), h('span', { class: 'lbl' }, label));
     body.replaceChildren(
@@ -261,7 +262,12 @@ async function viewDashboard() {
         stat(d.outbox_failed, 'Failed outbox', '#/queue?status=failed', true),
         stat(d.published_7d, 'Published (7 days)', '#/queue?status=published')),
       h('h2', null, 'Recent webhook events'),
-      eventRows(d.recent_events || [], false));
+      eventRows(d.recent_events || [], false),
+      h('h2', null, 'How results are treated'),
+      table(['Project', 'Results', 'Kept', 'Edited first', 'Dropped', 'Auto', 'Pending'],
+        fb.projects.map((r) => [r.project, r.total, r.approved, `${r.edited} (${rate(r.edited, r.approved + r.dropped + r.auto)})`,
+          `${r.dropped} (${rate(r.dropped, r.approved + r.dropped + r.auto)})`, r.auto, r.pending]), 'No results yet.'),
+      table(['Verdict / kind', 'Results', 'Kept', 'Dropped'], fb.verdicts.map((r) => [r.key, r.total, r.approved, r.dropped])));
   };
   await paint();
   state.refresh = paint;
