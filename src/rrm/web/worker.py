@@ -101,6 +101,40 @@ class Worker:
             self.db.audit("system", "retention_cleanup", ", ".join(f"{k}={v}" for k, v in sorted(removed.items())))
         return counts
 
+    def nudge_stale(self) -> int:
+        """Queue a reminder for each open issue idle longer than the project's stale_days (never auto-published)."""
+        made = 0
+        for project in self.db.list_projects():
+            days = project["policy"]["stale_days"]
+            if not project["enabled"] or not project["policy"]["triage_issues"] or days <= 0:
+                continue
+            try:
+                made += self._nudge_project(project, days)
+            except Exception:  # one broken project must not stop the others
+                log.exception("stale scan failed for %s", project["slug"])
+        return made
+
+    def _nudge_project(self, project: dict[str, Any], days: int) -> int:
+        policy = project["policy"]
+        cutoff = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - days * 86400))
+        with StoreBundle(project_config(self.root, project)) as bundle:
+            rows = bundle.forums.conn.execute(
+                "SELECT external_id, title, url FROM forum_items WHERE source_kind = ? AND status = 'open' "
+                "AND updated_at < ? ORDER BY updated_at LIMIT 50", (f"{project['forge']}_issue", cutoff)).fetchall()
+        made = 0
+        for r in rows:
+            ref = str(r["external_id"])
+            # one proposal per issue per idle period, whatever became of the last one
+            if self.db.one("SELECT 1 FROM outbox WHERE project_id=? AND kind='issue_triage' AND verdict='stale' "
+                           "AND target_ref=? AND created_at >= ?", (project["id"], ref, cutoff)):
+                continue
+            self.db.add_outbox(project["id"], None, "issue_triage", ref, title=r["title"], url=r["url"], verdict="stale",
+                               body=policy["stale_message"].replace("{days}", str(days)),
+                               labels=[policy["stale_label"]] if policy["stale_label"] else [],
+                               detail={"summary": f"No activity for {days}+ days"})
+            made += 1
+        return made
+
     def _maybe_cleanup(self) -> None:
         # Any worker thread may run it; the lock makes sure only one does per interval.
         if time.monotonic() < self._next_cleanup or not self._cleanup_lock.acquire(blocking=False):
@@ -109,6 +143,7 @@ class Worker:
             if time.monotonic() >= self._next_cleanup:
                 self._next_cleanup = time.monotonic() + self.cleanup_interval
                 self.cleanup()
+                self.nudge_stale()
         finally:
             self._cleanup_lock.release()
 

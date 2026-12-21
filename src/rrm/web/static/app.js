@@ -462,6 +462,7 @@ const DEFAULT_POLICY = {
   duplicate_threshold: 0.85, auto_publish_min_confidence: 0.8,
   duplicate_action: 'comment', duplicate_label: 'duplicate',
   triage_labels: true, labels_from_history: false, comment_on_non_duplicates: false, dry_run: false,
+  stale_days: 0, stale_message: 'This issue has had no activity for {days} days. Is it still relevant?', stale_label: 'stale',
   retention_days: null,
 };
 // [path, type, label, help]; type: bool | int | float | list | text | verdicts | enum:a,b,c
@@ -494,6 +495,11 @@ const POLICY_SECTIONS = [
     ['triage_labels', 'bool', 'Apply suggested labels', 'Apply topic labels suggested by triage.'],
     ['labels_from_history', 'bool', 'Label from author history', "When the issue text matches no topic, label it with the author's top topics from contributor memory."],
     ['comment_on_non_duplicates', 'bool', 'Comment on non-duplicates', 'Also post a triage comment when no duplicate was found.'],
+  ]],
+  ['Stale issues', [
+    ['stale_days', 'int', 'Nudge after (days)', 'Open synced issues idle this long get a reminder in the review queue (checked hourly). 0 disables.'],
+    ['stale_message', 'text', 'Reminder text', '{days} is replaced by the idle period.'],
+    ['stale_label', 'text', 'Stale label', 'Added with the reminder; blank for none.'],
   ]],
   ['Retention', [
     ['retention_days', 'optint', 'Keep finished data (days)', 'Finished jobs, published/dropped queue items, events and deliveries older than this are deleted. Blank: server default; 0: keep forever.'],
