@@ -204,3 +204,7 @@ Enabling two-factor shows ten single-use recovery codes once (`xxxxxx-xxxxxx`). 
 ### Diff in the queue
 
 A PR review item has a collapsible "Diff" section showing the diff the review was written against (from the project's review memory, first 300,000 characters), coloured by added/removed lines. It is loaded on demand from `GET /api/outbox/<id>/diff`.
+
+### Queue shortcuts and bulk labels
+
+On the queue page: `j`/`k` move between items, `x` selects, `Enter` opens details, `a`/`d` approve/drop the selection (approve still asks for confirmation). Shortcuts are ignored while typing in a field. "Add labels" appends labels to every selected pending item (marking them edited); bulk actions are capped at 200 items.

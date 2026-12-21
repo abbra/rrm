@@ -328,6 +328,16 @@ async function viewQueue(q) {
     toast(`${r.updated} item(s) updated`, 'ok');
     await load();
   };
+  const addLabels = inp('text', '', { placeholder: 'labels to add, comma separated', 'aria-label': 'Labels to add to selected items' });
+  const labelSelected = async () => {
+    const ids = selected();
+    const add = parseList(addLabels.value);
+    if (!ids.length || !add.length) throw new Error('Select items and enter labels');
+    const r = await api('POST', '/api/outbox/bulk', { ids, action: 'label', add });
+    toast(`${r.updated} item(s) labelled`, 'ok');
+    addLabels.value = '';
+    await load();
+  };
   const all = cbox(false, {
     onchange: () => list.querySelectorAll('input.sel').forEach((c) => { c.checked = all.checked; }),
   });
@@ -343,11 +353,41 @@ async function viewQueue(q) {
     h('div', { class: 'row' },
       h('label', null, all, ' Select all on page'),
       btn('Approve selected', bulk('approve'), 'primary small'),
-      btn('Drop selected', bulk('drop'), 'danger small')),
+      btn('Drop selected', bulk('drop'), 'danger small'),
+      addLabels, btn('Add labels', labelSelected, 'small'),
+      h('span', { class: 'muted' }, 'Keys: j/k move, x select, Enter details, a approve, d drop')),
     list, pg);
+  queueKeys(list, all, bulk);
   await load();
   state.refresh = load;
   return root;
+}
+
+// j/k move between cards, x selects, Enter opens details, a/d approve/drop the selection
+function queueKeys(list, all, bulk) {
+  const cards = () => [...list.querySelectorAll('article.card')];
+  const move = (step) => {
+    const cs = cards();
+    if (!cs.length) return;
+    const i = cs.indexOf(list.querySelector('article.card.focus'));
+    cs.forEach((c) => c.classList.remove('focus'));
+    const next = cs[Math.min(cs.length - 1, Math.max(0, i + step))];
+    next.classList.add('focus');
+    next.scrollIntoView({ block: 'nearest' });
+  };
+  const onkey = (e) => {
+    if (!list.isConnected) { document.removeEventListener('keydown', onkey); return; }
+    if (e.ctrlKey || e.metaKey || e.altKey || /^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(e.target.tagName)) return;
+    const cur = list.querySelector('article.card.focus');
+    if (e.key === 'j') move(1);
+    else if (e.key === 'k') move(-1);
+    else if (e.key === 'x' && cur) { const c = cur.querySelector('input.sel'); if (c) c.checked = !c.checked; }
+    else if (e.key === 'Enter' && cur) cur.querySelector('button').click();
+    else if (e.key === 'a' || e.key === 'd') bulk(e.key === 'a' ? 'approve' : 'drop')().catch((err) => toast(err.message, 'bad'));
+    else return;
+    e.preventDefault();
+  };
+  document.addEventListener('keydown', onkey);
 }
 
 function outboxCard(item, reload) {

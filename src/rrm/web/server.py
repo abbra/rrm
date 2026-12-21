@@ -785,12 +785,23 @@ class App:
     def outbox_bulk(self, c: "Request") -> dict[str, Any]:
         b = c.json()
         ids, action = b.get("ids"), b.get("action")
-        if action not in ("approve", "drop") or not isinstance(ids, list) or not all(isinstance(i, int) for i in ids):
-            raise ApiError(400, "ids must be a list of integers and action approve|drop")
+        if action not in ("approve", "drop", "label") or not isinstance(ids, list) or not all(isinstance(i, int) for i in ids):
+            raise ApiError(400, "ids must be a list of integers and action approve|drop|label")
+        add = b.get("add", [])
+        if action == "label" and (not isinstance(add, list) or not add or not all(isinstance(x, str) and x.strip() for x in add)):
+            raise ApiError(400, "label needs a non-empty list of labels in add")
         done = 0
-        for i in ids:
+        for i in ids[:200]:
             try:
-                self._decide(c, i, action)
+                if action == "label":  # add labels to pending/failed items, keeping what is already there
+                    item = self._outbox(str(i))
+                    if item["status"] not in ("pending", "failed"):
+                        continue
+                    labels = item["labels"] + [x.strip() for x in add if x.strip() not in item["labels"]]
+                    self.db.x("UPDATE outbox SET labels_json=?, edited = 1 WHERE id=?", (json.dumps(labels), i))
+                    self.db.audit(c.user["username"], "outbox_label", str(i))
+                else:
+                    self._decide(c, i, action)
                 done += 1
             except ApiError:
                 continue  # already decided by someone else; report only what changed

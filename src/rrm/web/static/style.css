@@ -126,3 +126,4 @@ pre.diff .add { color: var(--ok); background: var(--ok-bg); }
 pre.diff .del { color: var(--bad); background: var(--bad-bg); }
 pre.diff .hunk { color: var(--info); }
 pre.diff .meta { font-weight: 600; }
+article.card.focus { outline: 2px solid var(--accent); }
