@@ -1543,3 +1543,50 @@ def test_scheduled_backup_is_throttled_pruned_and_audited(web: Harness, tmp_path
     web.worker.backup_dir = str(web.worker.root / "inside")  # inside the data dir: refused, loudly, without crashing
     web.worker.scheduled_backup()
     assert web.db.one("SELECT COUNT(*) n FROM audit WHERE action='backup_failed'")["n"] == 1
+
+
+def test_notifications_retry_transient_failures_but_not_rejections(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+    import urllib.error
+
+    from rrm.web import notify
+
+    p = make_project(web)
+    _, ch = web.req("POST", "/api/channels", {"name": "ops", "kind": "slack", "target": "https://example.invalid/h", "events": ["job_failed"]})
+    calls: list[int] = []
+    failures: list[Exception] = []
+
+    def sender(channel, subject, text, data):
+        calls.append(1)
+        if failures:
+            raise failures.pop(0)
+
+    monkeypatch.setitem(notify.SENDERS, "slack", sender)
+    web.worker.notifier.delays = (0.0, 0.0)
+
+    def settle(n: int) -> dict:
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            row = web.db.one("SELECT last_at, last_error FROM channels WHERE id=?", (ch["id"],))
+            if len(calls) >= n and row["last_at"]:
+                return row
+            time.sleep(0.02)
+        raise AssertionError(f"only {len(calls)} attempts")
+
+    failures[:] = [OSError("boom"), OSError("boom")]  # two transient errors, then success
+    web.worker.notifier.emit("job_failed", p, "s", "t")
+    assert settle(3)["last_error"] == "" and len(calls) == 3
+
+    calls.clear()
+    web.db.x("UPDATE channels SET last_at=''")
+    failures[:] = [urllib.error.HTTPError("u", 404, "gone", {}, None)]  # rejected: not retried
+    web.worker.notifier.emit("job_failed", p, "s", "t")
+    assert "404" in settle(1)["last_error"]
+    time.sleep(0.1)
+    assert len(calls) == 1
+
+    calls.clear()
+    web.db.x("UPDATE channels SET last_at=''")
+    failures[:] = [OSError("down")] * 5  # still failing after the last retry: reported once, as the final error
+    web.worker.notifier.emit("job_failed", p, "s", "t")
+    assert "down" in settle(3)["last_error"] and len(calls) == 3
