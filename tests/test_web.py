@@ -45,6 +45,10 @@ class FakeAdapter:
         self.inline: list[dict[str, Any]] = []
 
     diff_text = BAD_DIFF
+    commits: list[dict[str, str]] = []
+
+    def fetch_commits(self, pr_id: str) -> list[dict[str, str]]:
+        return self.commits
 
     def fetch_submission(self, pr_id: str, classifier: TopicClassifier):
         return parse_diff_submission(self.diff_text, classifier, title="auth: loader", author_name="alice",
@@ -2359,3 +2363,18 @@ def test_incremental_review_covers_only_changed_files_and_carries_the_rest(web: 
     web.hook(p, "issue_comment", comment_payload("/rrm review"), "d4")
     web.drain()
     assert json.loads(web.db.q("SELECT detail_json FROM outbox ORDER BY id DESC LIMIT 1")[0]["detail_json"])["carried_over"] == 0
+
+
+def test_patch_hygiene_notes_commit_and_whitespace_problems(web: Harness) -> None:
+    p = make_project(web, patch_hygiene=True, require_signoff=True)
+    web.adapter.commits = [{"sha": "a" * 40, "message": "x" * 80 + "\nbody"},
+                           {"sha": "b" * 40, "message": "fixup! thing\n\nSigned-off-by: A <a@x>"}]
+    web.adapter.diff_text = BAD_DIFF.replace("return None", "return None  ")
+    web.hook(p, "pull_request", pr_payload(7), "d1")
+    web.drain()
+    d = json.loads(web.db.q("SELECT detail_json FROM outbox ORDER BY id DESC LIMIT 1")[0]["detail_json"])
+    joined = "\n".join(d["hygiene"])
+    for want in ("aaaaaaaa: subject is 80", "aaaaaaaa: no blank line", "aaaaaaaa: missing Signed-off-by", "bbbbbbbb: fixup/WIP",
+                 "src/auth/session.py: 1 added line(s) with trailing whitespace"):
+        assert want in joined
+    assert "bbbbbbbb: missing" not in joined and "Patch hygiene" in d["notes"]

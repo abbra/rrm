@@ -404,3 +404,14 @@ def test_every_forge_lists_open_prs_with_the_head_commit(mock: MockForge) -> Non
         [pr] = adapter(forge, mock, "o/r").list_open_prs()
         assert {k: pr[k] for k in want} == want, forge
         assert pr["draft"] is (forge != "bitbucket"), forge
+
+
+def test_every_forge_lists_pr_commits_oldest_first(mock: MockForge) -> None:
+    gh = [{"sha": "s1", "commit": {"message": "one"}}, {"sha": "s2", "commit": {"message": "two"}}]
+    mock.responses.update({
+        ("GET", "/api/v3/repos/o/r/pulls/3/commits"): gh,
+        ("GET", "/api/v1/repos/o/r/pulls/3/commits"): gh,
+        ("GET", "/api/v4/projects/o%2Fr/merge_requests/3/commits"): [{"id": "s2", "message": "two"}, {"id": "s1", "message": "one"}],
+        ("GET", "/2.0/repositories/o/r/pullrequests/3/commits"): {"values": [{"hash": "s2", "message": "two"}, {"hash": "s1", "message": "one"}]}})
+    for forge in ("github", "forgejo", "gitlab", "bitbucket"):
+        assert adapter(forge, mock, "o/r").fetch_commits("3") == [{"sha": "s1", "message": "one"}, {"sha": "s2", "message": "two"}], forge
