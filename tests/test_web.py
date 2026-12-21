@@ -1712,3 +1712,21 @@ def test_inline_comments_can_be_turned_off(web: Harness) -> None:
     web.drain()
     item = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
     assert web.req("GET", f"/api/outbox/{item['id']}")[1]["detail"]["inline"] == []
+
+
+def test_review_rules_filter_findings_and_reach_the_prompt(web: Harness) -> None:
+    p = make_project(web, ignore_patterns=["Missing-Tests"], min_severity="high", review_guidelines="Prefer small functions.")
+    web.hook(p, "pull_request", pr_payload(), "d1")
+    web.drain()
+    d = web.req("GET", f"/api/outbox/{web.req('GET', '/api/outbox?status=pending')[1]['items'][0]['id']}")[1]["detail"]
+    assert d["findings"] and all(f["severity"] in ("high", "critical") and f["pattern_key"] != "missing-tests" for f in d["findings"])
+    assert web.req("PUT", f"/api/projects/{p['id']}", {"policy": {"min_severity": "bogus"}})[0] == 400
+    assert web.req("PUT", f"/api/projects/{p['id']}", {"policy": {"review_guidelines": "x" * 4001}})[0] == 400
+
+
+def test_ignoring_every_finding_turns_the_verdict_into_approve(web: Harness) -> None:
+    p = make_project(web, ignore_patterns=["bare-except", "unsafe-eval-exec", "missing-tests"], allowed_verdicts=["approve", "comment", "request_changes"])
+    web.hook(p, "pull_request", pr_payload(), "d1")
+    web.drain()
+    item = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
+    assert item["verdict"] == "approve" and web.req("GET", f"/api/outbox/{item['id']}")[1]["detail"]["findings"] == []
