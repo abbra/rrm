@@ -3273,3 +3273,37 @@ def test_editing_a_finding_rewrites_the_body_and_line_comment_without_dismissing
     web.drain()
     sent = [c for c in web.adapter.inline if c["finding_id"] == target["finding_id"]]  # type: ignore[attr-defined]
     assert not sent or "ast.literal_eval" in sent[0]["body"]
+
+
+def _reply(author: str, text: str, pr_author: str = "alice") -> dict[str, Any]:
+    return {"action": "created", "issue": {"number": 7, "pull_request": {"url": "x"}, "user": {"login": pr_author}},
+            "comment": {"body": text, "user": {"login": author}, "author_association": "NONE"}}
+
+
+def test_author_reply_marks_the_published_reviews_findings_in_the_memory(web: Harness) -> None:
+    p = make_project(web, track_replies=True)
+    web.hook(p, "pull_request", pr_payload(7), "r1")
+    web.drain()
+    item = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
+    fids = [f["finding_id"] for f in web.req("GET", f"/api/outbox/{item['id']}")[1]["detail"]["findings"]]
+    web.req("POST", f"/api/outbox/{item['id']}/approve")
+    web.drain()
+
+    assert _finding_statuses(web, p, fids) == {"open"}
+    web.hook(p, "issue_comment", _reply("mallory", "won't fix"), "r2"); web.drain()  # not the PR author
+    assert _finding_statuses(web, p, fids) == {"open"}
+    web.hook(p, "issue_comment", _reply("alice", "thanks, looks good"), "r3"); web.drain()  # says neither
+    assert _finding_statuses(web, p, fids) == {"open"}
+    web.hook(p, "issue_comment", _reply("alice", "This is intentional, won't fix."), "r4"); web.drain()
+    assert _finding_statuses(web, p, fids) == {"wontfix"}
+    web.hook(p, "issue_comment", _reply("alice", "Actually not fixed yet"), "r5"); web.drain()
+    assert _finding_statuses(web, p, fids) == {"wontfix"}
+    web.hook(p, "issue_comment", _reply("alice", "Fixed in the latest push"), "r6"); web.drain()
+    assert _finding_statuses(web, p, fids) == {"fixed"}
+
+
+def _finding_statuses(web: Harness, p: dict[str, Any], fids: list[str]) -> set[str]:
+    from rrm.storage.sync import StoreBundle
+    from rrm.web.worker import project_config
+    with StoreBundle(project_config(web.app.root, web.db.get_project(p["id"]))) as b:
+        return {b.reviews.conn.execute("SELECT status FROM findings WHERE finding_id=?", (f,)).fetchone()[0] for f in fids}
