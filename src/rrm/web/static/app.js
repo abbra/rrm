@@ -174,6 +174,7 @@ function showAuth() {
   state.refresh = null;
   nav.hidden = true;
   userbox.hidden = true;
+  document.getElementById('menu').hidden = true;
   const setup = state.session.setup_required;
   const user = inp('text', '', { required: true, autocomplete: 'username' });
   const pass = inp('password', '', { required: true, autocomplete: setup ? 'new-password' : 'current-password' });
@@ -225,6 +226,7 @@ function stopLive() { live?.close(); live = null; }
 
 function showApp() {
   startLive();
+  document.getElementById('menu').hidden = false;
   nav.hidden = false;
   userbox.hidden = false;
   document.getElementById('who').textContent = `${state.session.username} (${state.session.role})`;
@@ -245,7 +247,7 @@ async function route(silent = false) {
   const token = ++renderToken;
   state.refresh = null;
   for (const a of nav.querySelectorAll('a')) {
-    if (a.dataset.r === key) a.setAttribute('aria-current', 'page');
+    if (a.dataset.r === (key === 'job' ? 'jobs' : key)) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
   }
   if (!silent) main.replaceChildren(h('p', { class: 'muted' }, 'Loading…'));
@@ -253,7 +255,8 @@ async function route(silent = false) {
     const node = await ROUTES[key](new URLSearchParams(query), args);
     if (token !== renderToken) return;
     main.replaceChildren(node);
-    document.title = `${nav.querySelector(`[data-r="${key}"]`).textContent} · RRM`;
+    document.title = `${nav.querySelector(`[data-r="${key === 'job' ? 'jobs' : key}"]`).textContent} · RRM`;
+    if (!silent) main.focus({ preventScroll: true });  // screen readers announce the new page
   } catch (e) {
     if (token === renderToken) main.replaceChildren(h('p', { class: 'error' }, `Failed to load: ${e.message}`));
   }
@@ -1038,6 +1041,32 @@ document.getElementById('logout').addEventListener('click', guard(async () => {
   location.hash = '';
   showAuth();
 }));
+// theme: auto (follow the OS) -> light -> dark, remembered in this browser
+const THEMES = ['auto', 'light', 'dark'];
+const themeBtn = document.getElementById('theme');
+function applyTheme(t) {
+  if (t === 'auto') document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.dataset.theme = t;
+  themeBtn.textContent = `Theme: ${t}`;
+}
+let theme = THEMES.includes(localStorage.getItem('rrm-theme')) ? localStorage.getItem('rrm-theme') : 'auto';
+applyTheme(theme);
+themeBtn.addEventListener('click', () => {
+  theme = THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length];
+  localStorage.setItem('rrm-theme', theme);
+  applyTheme(theme);
+});
+
+// mobile menu: the button is only visible on narrow screens (CSS); links close it
+const menuBtn = document.getElementById('menu');
+menuBtn.addEventListener('click', () => {
+  const open = nav.classList.toggle('open');
+  menuBtn.setAttribute('aria-expanded', String(open));
+});
+nav.addEventListener('click', (e) => {
+  if (e.target.closest('a')) { nav.classList.remove('open'); menuBtn.setAttribute('aria-expanded', 'false'); }
+});
+
 window.addEventListener('hashchange', () => route());
 document.addEventListener('visibilitychange', () => { if (!document.hidden) state.refresh?.().catch(() => {}); });
 setInterval(() => { if (!document.hidden) state.refresh?.().catch(() => {}); }, 15000);

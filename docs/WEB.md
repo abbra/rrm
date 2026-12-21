@@ -133,3 +133,7 @@ The review queue, Jobs tab and Audit log have a Search box (case-insensitive sub
 ### Live updates
 
 The UI opens `GET /api/stream` (server-sent events, any logged-in role). Every database write wakes it; the page then silently re-fetches the Dashboard, review queue or Jobs/Events list (not Deliveries, not while a form control has focus). Pings every 15 s keep proxies from closing it; it ends after an hour (the browser reconnects and re-authenticates) and at most 64 streams are served at once. Behind a reverse proxy, disable response buffering for `/api/stream` (`X-Accel-Buffering: no` is sent for nginx). The 15 s polling remains as a fallback.
+
+### Theme, small screens, accessibility
+
+The header's **Theme** button cycles auto (follow the OS) → light → dark and is remembered per browser. Below 640 px the navigation collapses behind a **Menu** button (`aria-expanded`). After each navigation focus moves to the page content so screen readers announce it; a skip link, visible focus rings and `aria-current` on the active link are always present.
