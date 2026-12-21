@@ -39,7 +39,8 @@ def serve(data_dir: str | Path, *, host: str, port: int, public_url: str = "", w
           secure_cookies: bool = False, admin_user: str = "", metrics_token: str = "", retention_days: int = 90, audit_retention_days: int = 365,
           tls_cert: str = "", tls_key: str = "", trusted_proxies: tuple[str, ...] = (), log_format: str = "text",
           backup_dir: str = "", backup_hours: float = 24.0, backup_keep: int = 7, oidc_issuer: str = "", oidc_client_id: str = "",
-          oidc_default_role: str = "viewer", oidc_allowed_domain: str = "") -> int:
+          oidc_default_role: str = "viewer", oidc_allowed_domain: str = "", oidc_role_claim: str = "",
+          oidc_role_map: str = "") -> int:
     if bool(tls_cert) != bool(tls_key):
         raise SystemExit("--tls-cert and --tls-key must be given together")
     configure_logging(log_format)
@@ -48,7 +49,11 @@ def serve(data_dir: str | Path, *, host: str, port: int, public_url: str = "", w
         secret = os.environ.get("RRM_OIDC_CLIENT_SECRET", "")
         if not (oidc_client_id and secret and public_url):
             raise SystemExit("--oidc-issuer needs --oidc-client-id, $RRM_OIDC_CLIENT_SECRET and --public-url")
-        oidc = OIDC(oidc_issuer, oidc_client_id, secret, oidc_default_role, oidc_allowed_domain)
+        role_map = dict(p.split("=", 1) for p in oidc_role_map.split(",") if p)
+        if any(r not in ("viewer", "approver", "admin") for r in role_map.values()):
+            raise SystemExit("--oidc-role-map roles must be viewer, approver or admin")
+        oidc = OIDC(oidc_issuer, oidc_client_id, secret, oidc_default_role, oidc_allowed_domain,
+                    role_claim=oidc_role_claim, role_map=role_map)
     root = Path(data_dir)
     db = WebDB(root / "web.db", load_box(root))
     password = os.environ.get("RRM_ADMIN_PASSWORD", "")

@@ -285,10 +285,14 @@ class WebDB:
             return {"state": state, "nonce": row["nonce"], "verifier": row["verifier"]}
         return None
 
-    def sso_user(self, subject: str, username: str, role: str) -> dict[str, Any]:
-        """The account linked to this issuer|subject, created on first sign-in. A local account is never taken over."""
+    def sso_user(self, subject: str, username: str, role: str, sync_role: bool = False) -> dict[str, Any]:
+        """The account linked to this issuer|subject, created on first sign-in. A local account is never taken over.
+        With `sync_role` the issuer's group mapping decides the role at every sign-in."""
         u = self.one("SELECT * FROM users WHERE sso = ?", (subject,))
         if u:
+            if sync_role and u["role"] != role:
+                self.x("UPDATE users SET role = ? WHERE id = ?", (role, u["id"]))
+                u = self.one("SELECT * FROM users WHERE id = ?", (u["id"],))
             return u
         if self.one("SELECT id FROM users WHERE username = ?", (username,)):
             raise ValueError(f"a local user named {username!r} already exists; ask an administrator")

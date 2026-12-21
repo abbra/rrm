@@ -1,8 +1,7 @@
 """OpenID Connect sign-in (authorization code flow with PKCE), standard library only.
 
-# shortcut: the ID token's signature is not checked. It is received straight from the issuer's token endpoint over
-# TLS, which OpenID Connect Core 3.1.3.7 (step 6) accepts in place of checking the signature; issuer, audience,
-# expiry and nonce are still verified. Upgrade if tokens ever arrive by another path.
+The ID token's signature is verified against the issuer's JWKS. # shortcut: only RS256 (the algorithm every
+OpenID provider must support) is accepted; tokens signed with anything else are refused. Add ES256 if an issuer needs it.
 """
 from __future__ import annotations
 
@@ -18,6 +17,9 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 STATE_TTL = 600
+ROLES = ("viewer", "approver", "admin")
+# DER prefix of a SHA-256 DigestInfo (RFC 8017 section 9.2)
+_SHA256_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
 
 
 class OIDCError(Exception):
@@ -26,6 +28,23 @@ class OIDCError(Exception):
 
 def _b64(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def _int(b64: str) -> int:
+    return int.from_bytes(base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)), "big")
+
+
+def verify_rs256(jwk: dict[str, Any], signing_input: bytes, signature: bytes) -> bool:
+    """RSASSA-PKCS1-v1_5 with SHA-256, checked with plain integer arithmetic."""
+    if jwk.get("kty") != "RSA":
+        return False
+    n, e = _int(jwk["n"]), _int(jwk["e"])
+    k = (n.bit_length() + 7) // 8
+    if len(signature) != k or int.from_bytes(signature, "big") >= n or n.bit_length() < 1024:
+        return False
+    em = pow(int.from_bytes(signature, "big"), e, n).to_bytes(k, "big")
+    tail = _SHA256_PREFIX + hashlib.sha256(signing_input).digest()
+    return secrets.compare_digest(em, b"\x00\x01" + b"\xff" * (k - len(tail) - 3) + b"\x00" + tail)
 
 
 def _fetch(url: str, data: dict[str, str] | None = None) -> dict[str, Any]:
@@ -46,7 +65,10 @@ class OIDC:
     default_role: str = "viewer"
     allowed_domain: str = ""
     fetch: Callable[..., dict[str, Any]] = _fetch
+    role_claim: str = ""  # claim listing the user's groups, e.g. "groups"
+    role_map: dict[str, str] | None = None  # group -> role; the highest match wins, else default_role
     _meta: dict[str, Any] | None = None
+    _keys: list[dict[str, Any]] | None = None
 
     def __post_init__(self) -> None:
         self.issuer = self.issuer.rstrip("/")
@@ -62,6 +84,30 @@ class OIDC:
             self._meta = m
         return self._meta
 
+    def _verify(self, token: str) -> dict[str, Any]:
+        try:
+            head_b64, body_b64, sig_b64 = token.split(".")
+            header = json.loads(base64.urlsafe_b64decode(head_b64 + "=" * (-len(head_b64) % 4)))
+            claims = json.loads(base64.urlsafe_b64decode(body_b64 + "=" * (-len(body_b64) % 4)))
+            sig = base64.urlsafe_b64decode(sig_b64 + "=" * (-len(sig_b64) % 4))
+        except Exception:
+            raise OIDCError("the issuer returned no usable id_token") from None
+        if header.get("alg") != "RS256":
+            raise OIDCError(f"id_token algorithm {header.get('alg')!r} is not supported (RS256 only)")
+        for refresh in (False, True):  # a rotated key shows up as an unknown kid: refetch once
+            if self._keys is None or refresh:
+                self._keys = self.fetch(self.meta()["jwks_uri"]).get("keys", [])
+            keys = [k for k in self._keys if k.get("kid") == header.get("kid") or not header.get("kid")]
+            if any(verify_rs256(k, f"{head_b64}.{body_b64}".encode(), sig) for k in keys):
+                return claims
+        raise OIDCError("id_token signature is invalid")
+
+    def role_for(self, claims: dict[str, Any]) -> str:
+        groups = claims.get(self.role_claim) if self.role_claim else None
+        groups = [groups] if isinstance(groups, str) else (groups or [])
+        mapped = [self.role_map[g] for g in groups if g in (self.role_map or {})]
+        return max(mapped, key=ROLES.index) if mapped else self.default_role
+
     def authorize_url(self, redirect_uri: str) -> tuple[str, dict[str, str]]:
         """The IdP URL plus the state record (state, nonce, verifier) to keep until the callback."""
         rec = {"state": secrets.token_urlsafe(24), "nonce": secrets.token_urlsafe(24), "verifier": secrets.token_urlsafe(48)}
@@ -75,10 +121,7 @@ class OIDC:
         tok = self.fetch(self.meta()["token_endpoint"], {
             "grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri, "client_id": self.client_id,
             "client_secret": self.client_secret, "code_verifier": rec["verifier"]})
-        try:
-            claims = json.loads(base64.urlsafe_b64decode(tok["id_token"].split(".")[1] + "=="))
-        except Exception:
-            raise OIDCError("the issuer returned no usable id_token") from None
+        claims = self._verify(str(tok.get("id_token", "")))
         aud = claims.get("aud")
         aud = aud if isinstance(aud, list) else [aud]
         if str(claims.get("iss", "")).rstrip("/") != self.issuer:

@@ -350,7 +350,8 @@ class App:
             raise ApiError(400, "single sign-on failed; start again from the sign-in page")
         try:
             claims = self.oidc.claims(c.query["code"], rec, redirect_uri)  # type: ignore[union-attr]
-            user = self.db.sso_user(f"{self.oidc.issuer}|{claims['sub']}", OIDC.username(claims), self.oidc.default_role)  # type: ignore[union-attr]
+            user = self.db.sso_user(f"{self.oidc.issuer}|{claims['sub']}", OIDC.username(claims), self.oidc.role_for(claims),  # type: ignore[union-attr]
+                                    sync_role=bool(self.oidc.role_claim))  # type: ignore[union-attr]
         except (OIDCError, ValueError) as exc:
             self.db.audit("-", "login_failed", f"{c.ip} (single sign-on: {exc})")
             raise ApiError(403, str(exc)) from None

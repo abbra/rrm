@@ -276,6 +276,8 @@ def build_parser() -> argparse.ArgumentParser:
                       "(needs --public-url, --oidc-client-id and $RRM_OIDC_CLIENT_SECRET; redirect URI is <public-url>/api/oidc/callback)")
     p_ws.add_argument("--oidc-client-id", default="")
     p_ws.add_argument("--oidc-default-role", choices=("viewer", "approver", "admin"), default="viewer", help="Role of users created at first sign-in")
+    p_ws.add_argument("--oidc-role-claim", default="", help="ID-token claim that lists the user's groups (e.g. groups); the role is then re-evaluated at every sign-in")
+    p_ws.add_argument("--oidc-role-map", default="", help="group=role pairs, comma-separated (e.g. rrm-admins=admin,devs=approver); highest match wins")
     p_ws.add_argument("--oidc-allowed-domain", default="", help="Only accept e-mail addresses at this domain")
     p_ws.add_argument("--log-format", choices=("text", "json"), default="text", help="json: one JSON object per log line")
     p_ws.add_argument("--backup-dir", default="", help="Write timestamped backups here (outside --data-dir; created 0700, archives hold secret.key)")
@@ -351,7 +353,8 @@ def _run(args: argparse.Namespace) -> int:
                      tls_cert=args.tls_cert, tls_key=args.tls_key, trusted_proxies=tuple(args.trusted_proxy), log_format=args.log_format,
                      backup_dir=args.backup_dir, backup_hours=args.backup_hours, backup_keep=args.backup_keep,
                      oidc_issuer=args.oidc_issuer, oidc_client_id=args.oidc_client_id,
-                     oidc_default_role=args.oidc_default_role, oidc_allowed_domain=args.oidc_allowed_domain)
+                     oidc_default_role=args.oidc_default_role, oidc_allowed_domain=args.oidc_allowed_domain,
+                     oidc_role_claim=args.oidc_role_claim, oidc_role_map=args.oidc_role_map)
 
     if args.command == "db" and args.db_cmd == "inspect":
         _print_json(inspect_database(args.db_path))
