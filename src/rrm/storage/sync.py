@@ -20,6 +20,7 @@ from ..models import (
     Submission,
     TopicTrend,
 )
+from .base import SQLiteBaseStore, utc_now_iso
 from .contrib_store import ContributorStore
 from .forum_store import ForumStore
 from .git_store import GitStore
@@ -57,6 +58,67 @@ class StoreBundle:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
+
+    def _open_fanout(self, db_type: str) -> list[SQLiteBaseStore]:
+        """Open read-only stores for every extra shared DB path configured for db_type."""
+        stores: list[SQLiteBaseStore] = []
+        for path in self.config.extra_db_paths(db_type):
+            store_cls = {
+                "git": GitStore,
+                "mailing_lists": MailingListStore,
+                "forums": ForumStore,
+                "reviews": ReviewStore,
+                "contributors": ContributorStore,
+                "trends": TrendStore,
+            }[db_type]
+            stores.append(
+                store_cls(
+                    path,
+                    project_id=self.config.project_id,
+                    origin_id=self.config.origin_id,
+                    read_only=True,
+                )
+            )
+        return stores
+
+    def fanout_search(
+        self,
+        db_type: str,
+        query: str,
+        *,
+        limit: int = 8,
+        **filters: Any,
+    ) -> list[Any]:
+        """Search the local store plus every configured extra DB for db_type (fan-out).
+
+        Results from extra DBs are appended after local ones; each store's own
+        limit applies, so a fan-out can return up to len(stores) * limit records.
+        """
+        local = getattr(self, db_type)
+        results = list(local.search(query, limit=limit, **filters))
+        for store in self._open_fanout(db_type):
+            try:
+                results.extend(store.search(query, limit=limit, **filters))
+            finally:
+                store.close()
+        return results
+
+    def fanout_by_id(
+        self,
+        db_type: str,
+        external_ids: list[str],
+        *,
+        source_kind: str = "",
+    ) -> list[Any]:
+        """Look up records by external ID across the local store and extra shared DBs."""
+        local = getattr(self, db_type)
+        results = list(local.get_by_external_ids(external_ids, source_kind=source_kind))
+        for store in self._open_fanout(db_type):
+            try:
+                results.extend(store.get_by_external_ids(external_ids, source_kind=source_kind))
+            finally:
+                store.close()
+        return results
 
     def summary_stats(self) -> dict[str, Any]:
         return {

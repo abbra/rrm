@@ -95,14 +95,16 @@ class ContextBuilder:
         query = _extract_search_query(sub)
         limit = 2 if concise else max_evidence_per_source
 
-        # Cross-forge issue reference resolution (e.g. GitHub PR referencing Codeberg/Forgejo issues)
+        # Cross-forge issue reference resolution (e.g. GitHub PR referencing Codeberg/Forgejo issues),
+        # fanned out across any extra shared forums.db paths from config.
         ref_ids = extract_referenced_issue_ids(f"{sub.title}\n{sub.description}")
-        referenced_issues = self.bundle.forums.get_by_external_ids(ref_ids) if ref_ids else []
+        referenced_issues = self.bundle.fanout_by_id("forums", ref_ids) if ref_ids else []
 
-        related_commits = self.bundle.git.search(query, limit=limit) if query else []
-        related_ml = self.bundle.mailing_lists.search(query, limit=limit) if query else []
-        related_forums = self.bundle.forums.search(query, limit=limit) if query else []
-        related_reviews = self.bundle.reviews.search(query, limit=limit) if query else []
+        # Fan out across extra shared DBs configured per source type (config.shared_dbs).
+        related_commits = self.bundle.fanout_search("git", query, limit=limit) if query else []
+        related_ml = self.bundle.fanout_search("mailing_lists", query, limit=limit) if query else []
+        related_forums = self.bundle.fanout_search("forums", query, limit=limit) if query else []
+        related_reviews = self.bundle.fanout_search("reviews", query, limit=limit) if query else []
 
         file_histories: dict[str, list[dict[str, Any]]] = {}
         if not concise:
