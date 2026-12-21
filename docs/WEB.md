@@ -255,3 +255,7 @@ Every LLM call is counted per project and UTC day (calls, and input/output token
 ## Project roles
 
 Besides the global role, a user can hold a role on one project (project page, "Project roles"; `GET/PUT /api/projects/<id>/members`, `DELETE /api/projects/<id>/members/<user>`). The higher of the two applies on that project: a global viewer who is `approver` there can approve and drop its queue items and use bulk actions on them; `admin` there can edit its policy, credentials, members, sync and redeliver, and sees its webhook secret. Reading stays global, and creating or deleting projects, users, channels and the audit log stay global-admin. API tokens carry the same scoped rights as their owner.
+
+## Policy import and export
+
+Project page → "Export settings" downloads `<slug>.rrm.json` (`GET /api/projects/<id>/export`): name, forge, repo, host, bot login, LLM provider/model/URL and the full policy. The forge token, LLM key and webhook secret are never included. "Import settings…" on the project page replaces that project's name, LLM choice, bot login and policy with the file (absent policy keys return to their defaults; repo, forge and credentials stay). "Import project…" on the project list creates a new project from a file under a new slug; add its token afterwards. API: `POST /api/projects/import {settings, slug}` or `{settings, project_id}`. Admin only; both are audited.

@@ -32,6 +32,7 @@ from .intake import handle_webhook, replay_webhook
 from .metrics import CONTENT_TYPE, WebhookCounters, render as render_metrics
 from .webhooks import WebhookError, delivery_meta, replay_headers
 from .notify import EVENTS, KINDS, validate_target
+from .policy import DEFAULT_POLICY
 from .triage import TriageResult, triage_comment
 from .tuning import tune
 from .worker import Worker, project_adapter, project_config
@@ -202,6 +203,8 @@ class App:
         r("GET", "/api/dashboard", self.dashboard)
         r("GET", "/api/projects", lambda c: {"items": [self.project_public(p, reveal=self._can(c, p["id"], "admin")) for p in self.db.list_projects()]})
         r("POST", "/api/projects", self.project_create)
+        r("POST", "/api/projects/import", self.project_import)
+        r("GET", r"/api/projects/(\d+)/export", self.project_export)
         r("GET", r"/api/projects/(\d+)", lambda c, pid: self.project_public(self._project(pid), reveal=self._can(c, int(pid), "admin")))
         r("PUT", r"/api/projects/(\d+)", self.project_update)
         r("DELETE", r"/api/projects/(\d+)", self.project_delete)
@@ -664,6 +667,39 @@ class App:
 
     def project_create(self, c: "Request") -> dict[str, Any]:
         return self._write_project(c, None)
+
+    EXPORT_FORMAT = "rrm-project/1"
+
+    def project_export(self, c: "Request", pid: str) -> Text:
+        """Settings without credentials: no forge token, LLM key or webhook secret."""
+        p = self._project(pid)
+        doc = {"format": self.EXPORT_FORMAT, **{k: p[k] for k in ("slug", "name", "forge", "repo", "host", "bot_login", "enabled")},
+               "llm": {k: p["llm"][k] for k in ("provider", "model", "base_url")}, "policy": p["policy"]}
+        self.db.audit(c.user["username"], "project_export", p["slug"])
+        return Text(json.dumps(doc, indent=2) + "\n", "application/json", f"{p['slug']}.rrm.json")
+
+    def project_import(self, c: "Request") -> dict[str, Any]:
+        """{"settings": <exported document>, "project_id"?, "slug"?}: create a project from it, or with project_id
+        replace that project's name, LLM choice, bot login and policy (its repo, forge and credentials stay)."""
+        b = c.json()
+        doc = b.get("settings")
+        if not isinstance(doc, dict) or doc.get("format") != self.EXPORT_FORMAT:
+            raise ApiError(400, f"settings must be an exported document with format {self.EXPORT_FORMAT!r}")
+        if b.get("project_id") is not None:
+            p = self._project(str(b["project_id"]))
+            data = {k: doc[k] for k in ("name", "bot_login", "enabled", "llm", "policy") if k in doc}
+            data["policy"] = {**DEFAULT_POLICY, **(data.get("policy") or {})}  # a document replaces, it does not merge
+        else:
+            data = {k: v for k, v in doc.items() if k != "format"}
+            data["slug"] = b.get("slug") or doc.get("slug")
+            p = None
+        try:
+            new_id = self.db.save_project(data, p["id"] if p else None)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        out = self.db.get_project(new_id)
+        self.db.audit(c.user["username"], "project_import", f"{out['slug']} ({'updated' if p else 'created'})")
+        return self.project_public(out)
 
     def project_update(self, c: "Request", pid: str) -> dict[str, Any]:
         self._project(pid)

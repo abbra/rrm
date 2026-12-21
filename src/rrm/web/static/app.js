@@ -707,6 +707,13 @@ async function viewProjects(q, args) {
   const items = (await api('GET', '/api/projects')).items;
   return h('div', null,
     h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Projects'),
+      importButton('Import project…', async (settings) => {
+        const slug = prompt('Slug for the new project', settings.slug || '');
+        if (!slug) return;
+        const r = await api('POST', '/api/projects/import', { settings, slug });
+        toast('Project created; add its forge token on the project page', 'ok');
+        location.hash = `#/projects/${r.id}`;
+      }),
       h('a', { class: 'btn primary', href: '#/projects/new' }, 'New project')),
     table(['Name', 'Slug', 'Forge', 'Repository', 'Enabled', 'Token', 'Pending', 'Queued'], items.map((p) => [
       h('a', { href: `#/projects/${p.id}` }, p.name || p.slug), p.slug, p.forge,
@@ -817,6 +824,18 @@ async function viewProject(id) {
   return root;
 }
 
+function importButton(label, onload) {
+  const file = h('input', { type: 'file', accept: 'application/json,.json', hidden: true, onchange: guard(async () => {
+    const f = file.files[0];
+    file.value = '';
+    if (!f) return;
+    let doc;
+    try { doc = JSON.parse(await f.text()); } catch { toast('Not a valid JSON file', 'error'); return; }
+    await onload(doc);
+  }) });
+  return h('span', null, btn(label, () => file.click()), file);
+}
+
 function projectActions(p) {
   const since = inp('date', '', { 'aria-label': 'Received from (UTC, inclusive)' });
   const until = inp('date', '', { 'aria-label': 'Received until (UTC, inclusive)' });
@@ -825,6 +844,13 @@ function projectActions(p) {
   const path = (s) => `/api/projects/${p.id}/${s}`;
   return h('section', { class: 'panel' }, h('h2', null, 'Actions'),
     h('div', { class: 'row' },
+      h('a', { class: 'btn', href: path('export'), download: '' }, 'Export settings'),
+      importButton('Import settings…', async (settings) => {
+        if (!confirm('Replace this project\'s policy, LLM choice and name with the file? Its repository and credentials stay.')) return;
+        await api('POST', '/api/projects/import', { settings, project_id: p.id });
+        toast('Settings imported', 'ok');
+        await route();
+      }),
       btn('Test connection', async () => {
         const r = await api('POST', path('test'));
         toast(r.message || (r.ok ? 'OK' : 'Failed'), r.ok ? 'ok' : 'error');
