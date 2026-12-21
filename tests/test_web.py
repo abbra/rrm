@@ -1772,3 +1772,48 @@ def test_restoring_a_finding_puts_it_back(web: Harness) -> None:
     web.req("POST", f"/api/outbox/{item['id']}/findings", {"finding_id": fid})
     back = web.req("POST", f"/api/outbox/{item['id']}/findings", {"finding_id": fid, "dismissed": False})[1]
     assert back["body"] == full["body"] and back["detail"]["dismissed"] == []
+
+
+def comment_payload(text: str, association: str = "MEMBER", *, pr: bool = True, number: int = 7) -> dict[str, Any]:
+    issue: dict[str, Any] = {"number": number}
+    if pr:
+        issue["pull_request"] = {"url": "https://x/pulls/7"}
+    return {"action": "created", "issue": issue,
+            "comment": {"body": text, "author_association": association, "user": {"login": "maint"}}}
+
+
+def test_review_command_in_a_pr_comment_queues_one_review(web: Harness) -> None:
+    p = make_project(web)
+    s, r = web.hook(p, "issue_comment", comment_payload("/rrm review\nplease"), "c1")
+    assert (s, r["status"]) == (200, "queued")
+    web.drain()
+    assert web.req("GET", "/api/outbox?status=pending")[1]["total"] == 1
+    assert web.hook(p, "issue_comment", comment_payload("/rrm review"), "c2")[1]["status"] == "queued"
+    again = web.hook(p, "issue_comment", comment_payload("/rrm review"), "c3")[1]
+    assert again["status"] == "ignored" and "already queued" in again["reason"]
+
+
+def test_review_command_ignores_strangers_other_text_issues_and_disabled_projects(web: Harness) -> None:
+    p = make_project(web)
+    for n, payload in enumerate([comment_payload("/rrm review", "NONE"), comment_payload("LGTM, /rrm review"),
+                                 comment_payload("/rrm review", pr=False), comment_payload("/rrm reviewer")]):
+        assert web.hook(p, "issue_comment", payload, f"x{n}")[1]["status"] == "ignored"
+    assert web.req("GET", "/api/jobs")[1]["total"] == 0
+    web.req("PUT", f"/api/projects/{p['id']}", {"policy": {"review_commands": False}})
+    r = web.hook(p, "issue_comment", comment_payload("/rrm review"), "y1")[1]
+    assert r["status"] == "ignored" and "disabled" in r["reason"]
+
+
+def test_gitlab_and_bitbucket_comments_parse_to_the_same_command() -> None:
+    import json as j
+
+    from rrm.web.webhooks import parse_event
+    gl = parse_event("gitlab", {"X-Gitlab-Event": "Note Hook"}, j.dumps({
+        "object_kind": "note", "user": {"username": "Maint"}, "merge_request": {"iid": 9},
+        "object_attributes": {"noteable_type": "MergeRequest", "note": "/rrm review"}}).encode())
+    bb = parse_event("bitbucket", {"X-Event-Key": "pullrequest:comment_created"}, j.dumps({
+        "pullrequest": {"id": 4}, "comment": {"content": {"raw": "/rrm review"}, "user": {"nickname": "Maint"}}}).encode())
+    assert (gl.kind, gl.ref, gl.author) == ("command", "9", "maint") and (bb.kind, bb.ref, bb.author) == ("command", "4", "maint")
+    issue_note = parse_event("gitlab", {}, j.dumps({"object_kind": "note", "object_attributes": {
+        "noteable_type": "Issue", "note": "/rrm review"}}).encode())
+    assert issue_note.kind == "other"
