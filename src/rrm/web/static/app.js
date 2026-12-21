@@ -205,7 +205,7 @@ function showAuth() {
   field('Password', pass),
   codeField,
   h('button', { type: 'submit', class: 'btn primary' }, setup ? 'Create administrator' : 'Sign in'));
-  main.replaceChildren(form);
+  main.replaceChildren(form, !setup && state.session.oidc && h('p', null, h('a', { class: 'btn', href: '/api/oidc/login' }, 'Sign in with single sign-on')));
   user.focus();
 }
 

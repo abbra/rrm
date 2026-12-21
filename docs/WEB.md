@@ -269,3 +269,14 @@ Project page → "Export settings" downloads `<slug>.rrm.json` (`GET /api/projec
 ## Registering the webhook on the forge
 
 Project page → "Register webhook on forge" (`POST /api/projects/<id>/webhook`) creates the repository webhook pointing at `<public-url>/hooks/<slug>` with the project's secret and the events rrm handles (pull requests, issues, comments), or updates the one that already points there. It needs the server's `--public-url` and a forge token with webhook-admin rights (GitHub: `admin:repo_hook`; GitLab: `api` with Maintainer; Forgejo: repository write+admin; Bitbucket: webhook scope). A forge refusal is shown verbatim.
+
+## Single sign-on (OpenID Connect)
+
+```
+RRM_OIDC_CLIENT_SECRET=... rrm --data-dir D web serve --public-url https://rrm.example.org \
+    --oidc-issuer https://idp.example.org --oidc-client-id rrm [--oidc-default-role viewer] [--oidc-allowed-domain example.org]
+```
+
+Register `<public-url>/api/oidc/callback` as the redirect URI at the identity provider. The sign-in page then shows "Sign in with single sign-on". It uses the authorization-code flow with PKCE, a one-use `state` kept in the database and bound to the browser by a cookie, and a `nonce`. The ID token's issuer, audience, expiry and nonce are checked, and an unverified e-mail address is refused. The first sign-in creates a user named after the e-mail (else `preferred_username`, else the subject) with `--oidc-default-role`; change roles on the Users page. An existing local user with the same name is never taken over (sign-in is refused). Two-factor prompts are left to the identity provider; password login stays available for local users.
+
+The ID token's signature is not verified: it arrives straight from the issuer's token endpoint over TLS, which OpenID Connect Core allows instead. The issuer must be `https://` (plain http only for localhost).

@@ -30,7 +30,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, pw_hash TEXT NOT NULL, created_at TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'admin', totp_secret TEXT NOT NULL DEFAULT '', totp_pending TEXT NOT NULL DEFAULT '',
-    totp_last INTEGER NOT NULL DEFAULT 0);
+    totp_last INTEGER NOT NULL DEFAULT 0, sso TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS oidc_states (state TEXT PRIMARY KEY, nonce TEXT NOT NULL, verifier TEXT NOT NULL, expires REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS api_tokens (
     id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, name TEXT NOT NULL,
     token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, last_used_at TEXT NOT NULL DEFAULT '');
@@ -145,6 +146,8 @@ class WebDB:
             for col, typ in (("totp_secret", "TEXT NOT NULL DEFAULT ''"), ("totp_pending", "TEXT NOT NULL DEFAULT ''"),
                              ("totp_last", "INTEGER NOT NULL DEFAULT 0")):
                 self.conn.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
+        if "sso" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(users)")}:
+            self.conn.execute("ALTER TABLE users ADD COLUMN sso TEXT NOT NULL DEFAULT ''")
         if "edited" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(outbox)")}:
             self.conn.execute("ALTER TABLE outbox ADD COLUMN edited INTEGER NOT NULL DEFAULT 0")
         if "secret" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(channels)")}:
@@ -263,6 +266,29 @@ class WebDB:
                           (username, hash_password(password), now_iso(), role)).lastrowid
         except sqlite3.IntegrityError:
             raise ValueError(f"user {username!r} already exists") from None
+
+    def oidc_put(self, rec: dict[str, str], ttl: float) -> None:
+        self.x("DELETE FROM oidc_states WHERE expires < ?", (time.time(),))
+        self.x("INSERT INTO oidc_states(state, nonce, verifier, expires) VALUES (?,?,?,?)",
+               (rec["state"], rec["nonce"], rec["verifier"], time.time() + ttl))
+
+    def oidc_take(self, state: str) -> dict[str, str] | None:
+        """One use only, and only while unexpired."""
+        row = self.one("SELECT * FROM oidc_states WHERE state = ? AND expires >= ?", (state, time.time()))
+        if row and self.x("DELETE FROM oidc_states WHERE state = ?", (state,)).rowcount:
+            return {"state": state, "nonce": row["nonce"], "verifier": row["verifier"]}
+        return None
+
+    def sso_user(self, subject: str, username: str, role: str) -> dict[str, Any]:
+        """The account linked to this issuer|subject, created on first sign-in. A local account is never taken over."""
+        u = self.one("SELECT * FROM users WHERE sso = ?", (subject,))
+        if u:
+            return u
+        if self.one("SELECT id FROM users WHERE username = ?", (username,)):
+            raise ValueError(f"a local user named {username!r} already exists; ask an administrator")
+        uid = self.create_user(username, secrets.token_urlsafe(32), role)  # password login is unusable
+        self.x("UPDATE users SET sso = ? WHERE id = ?", (subject, uid))
+        return self.one("SELECT * FROM users WHERE id = ?", (uid,))  # type: ignore[return-value]
 
     def check_login(self, username: str, password: str) -> dict[str, Any] | None:
         row = self.one("SELECT * FROM users WHERE username = ?", (username.strip(),))

@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .db import WebDB
+from .oidc import OIDC
 from .secretbox import load_box
 from .server import App, make_server
 from .worker import Worker
@@ -37,10 +38,17 @@ def configure_logging(fmt: str) -> None:
 def serve(data_dir: str | Path, *, host: str, port: int, public_url: str = "", workers: int = 1,
           secure_cookies: bool = False, admin_user: str = "", metrics_token: str = "", retention_days: int = 90, audit_retention_days: int = 365,
           tls_cert: str = "", tls_key: str = "", trusted_proxies: tuple[str, ...] = (), log_format: str = "text",
-          backup_dir: str = "", backup_hours: float = 24.0, backup_keep: int = 7) -> int:
+          backup_dir: str = "", backup_hours: float = 24.0, backup_keep: int = 7, oidc_issuer: str = "", oidc_client_id: str = "",
+          oidc_default_role: str = "viewer", oidc_allowed_domain: str = "") -> int:
     if bool(tls_cert) != bool(tls_key):
         raise SystemExit("--tls-cert and --tls-key must be given together")
     configure_logging(log_format)
+    oidc = None
+    if oidc_issuer:
+        secret = os.environ.get("RRM_OIDC_CLIENT_SECRET", "")
+        if not (oidc_client_id and secret and public_url):
+            raise SystemExit("--oidc-issuer needs --oidc-client-id, $RRM_OIDC_CLIENT_SECRET and --public-url")
+        oidc = OIDC(oidc_issuer, oidc_client_id, secret, oidc_default_role, oidc_allowed_domain)
     root = Path(data_dir)
     db = WebDB(root / "web.db", load_box(root))
     password = os.environ.get("RRM_ADMIN_PASSWORD", "")
@@ -50,7 +58,7 @@ def serve(data_dir: str | Path, *, host: str, port: int, public_url: str = "", w
     worker = Worker(db, root, retention_days=retention_days, audit_retention_days=audit_retention_days,
                     backup_dir=backup_dir, backup_hours=backup_hours, backup_keep=backup_keep)
     app = App(db, root, public_url=public_url, secure_cookies=secure_cookies or bool(tls_cert), worker=worker,
-              trusted_proxies=trusted_proxies,
+              trusted_proxies=trusted_proxies, oidc=oidc,
               metrics_token=metrics_token or os.environ.get("RRM_METRICS_TOKEN", ""))
     server = make_server(app, host, port, tls=(tls_cert, tls_key) if tls_cert else None)
     worker.start(workers)

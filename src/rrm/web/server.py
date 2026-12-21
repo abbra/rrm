@@ -29,6 +29,7 @@ from ..models import ReviewFinding, ReviewRecord
 from ..topics import TopicClassifier
 from . import totp
 from .db import OUTBOX_STATUSES, ROLES, WebDB, now_iso
+from .oidc import OIDC, OIDCError, STATE_TTL
 from .intake import handle_webhook, replay_webhook
 from .metrics import CONTENT_TYPE, WebhookCounters, render as render_metrics
 from .webhooks import WebhookError, delivery_meta, replay_headers
@@ -50,6 +51,11 @@ MAX_STORED_PAYLOAD = 256 << 10  # larger accepted deliveries are logged but cann
 MAX_HOOK_BODY = 25 << 20  # GitHub caps webhook payloads at 25 MB
 COOKIE = "rrm_session"
 LOGIN_WINDOW, LOGIN_MAX_FAILURES = 300, 10
+
+
+class Redirect:
+    def __init__(self, url: str, cookies: list[str] | None = None) -> None:
+        self.url, self.cookies = url, cookies or []
 
 
 class Text:
@@ -115,7 +121,9 @@ def _int(value: str | None, default: int, lo: int = 0, hi: int = 1000) -> int:
 
 class App:
     def __init__(self, db: WebDB, root: Path, *, public_url: str = "", secure_cookies: bool = False,
-                 worker: Worker | None = None, metrics_token: str = "", trusted_proxies: tuple[str, ...] = ()) -> None:
+                 worker: Worker | None = None, metrics_token: str = "", trusted_proxies: tuple[str, ...] = (),
+                 oidc: OIDC | None = None) -> None:
+        self.oidc = oidc
         # X-Forwarded-For is honoured only when the TCP peer is inside one of these networks
         self.trusted_proxies = [ipaddress.ip_network(n, strict=False) for n in trusted_proxies]
         self.db, self.root, self.public_url = db, Path(root), public_url.rstrip("/")
@@ -200,6 +208,8 @@ class App:
         r("GET", "/api/stream", self.stream)
         r("GET", "/api/session", self.session, auth=False)
         r("POST", "/api/setup", self.setup, auth=False)
+        r("GET", "/api/oidc/login", self.oidc_login, auth=False)
+        r("GET", "/api/oidc/callback", self.oidc_callback, auth=False)
         r("POST", "/api/login", self.login, auth=False)
         r("POST", "/api/logout", self.logout)
         r("GET", "/api/dashboard", self.dashboard)
@@ -298,7 +308,7 @@ class App:
     # ---- auth -----------------------------------------------------------------------
     def session(self, c: "Request") -> dict[str, Any]:
         return {"authenticated": bool(c.user), "setup_required": bool(self.setup_token),
-                "username": c.user["username"] if c.user else "", "role": c.user["role"] if c.user else "", "public_url": self.public_url,
+                "username": c.user["username"] if c.user else "", "role": c.user["role"] if c.user else "", "public_url": self.public_url, "oidc": self.oidc is not None,
                 "memberships": self.db.member_roles(c.user["id"]) if c.user else {}}
 
     def _login_response(self, c: "Request", user: dict[str, Any]) -> dict[str, Any]:
@@ -306,6 +316,43 @@ class App:
         flags = "; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800" + ("; Secure" if self.secure_cookies else "")
         c.set_cookie = f"{COOKIE}={token}{flags}"
         return {"ok": True, "username": user["username"]}
+
+    STATE_COOKIE = "rrm_oidc"
+
+    def _oidc_redirect_uri(self) -> str:
+        if not self.oidc or not self.public_url:
+            raise ApiError(404, "single sign-on is not configured")
+        return f"{self.public_url}/api/oidc/callback"
+
+    def oidc_login(self, c: "Request") -> Redirect:
+        redirect_uri = self._oidc_redirect_uri()
+        try:
+            url, rec = self.oidc.authorize_url(redirect_uri)  # type: ignore[union-attr]
+        except OIDCError as exc:
+            raise ApiError(502, str(exc)) from None
+        self.db.oidc_put(rec, STATE_TTL)
+        # Lax: the browser returns from the identity provider through a cross-site redirect
+        flags = f"; HttpOnly; SameSite=Lax; Path=/api/oidc; Max-Age={STATE_TTL}" + ("; Secure" if self.secure_cookies else "")
+        return Redirect(url, [f"{self.STATE_COOKIE}={rec['state']}{flags}"])
+
+    def oidc_callback(self, c: "Request") -> Redirect:
+        redirect_uri = self._oidc_redirect_uri()
+        state = c.query.get("state", "")
+        jar = {k.strip(): v for k, _, v in (p.partition("=") for p in c.headers.get("Cookie", "").split(";"))}
+        rec = self.db.oidc_take(state) if state and hmac.compare_digest(jar.get(self.STATE_COOKIE, ""), state) else None
+        if not rec or c.query.get("error") or not c.query.get("code"):
+            self.db.audit("-", "login_failed", f"{c.ip} (single sign-on: {c.query.get('error') or 'bad state'})")
+            raise ApiError(400, "single sign-on failed; start again from the sign-in page")
+        try:
+            claims = self.oidc.claims(c.query["code"], rec, redirect_uri)  # type: ignore[union-attr]
+            user = self.db.sso_user(f"{self.oidc.issuer}|{claims['sub']}", OIDC.username(claims), self.oidc.default_role)  # type: ignore[union-attr]
+        except (OIDCError, ValueError) as exc:
+            self.db.audit("-", "login_failed", f"{c.ip} (single sign-on: {exc})")
+            raise ApiError(403, str(exc)) from None
+        self.db.audit(user["username"], "login", f"{c.ip} (single sign-on)")
+        self._login_response(c, user)
+        clear = f"{self.STATE_COOKIE}=; HttpOnly; SameSite=Lax; Path=/api/oidc; Max-Age=0"
+        return Redirect(self.public_url + "/", [c.set_cookie, clear])
 
     def setup(self, c: "Request") -> dict[str, Any]:
         b = c.json()
@@ -1236,7 +1283,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         log.info("%s %s", self.address_string(), fmt % args)
 
-    def _send(self, status: int, payload: bytes, ctype: str, extra: dict[str, str] | None = None) -> None:
+    def _send(self, status: int, payload: bytes, ctype: str, extra: dict[str, Any] | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(payload)))
@@ -1246,7 +1293,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         self.send_header("Cache-Control", "no-store")
         for k, v in (extra or {}).items():
-            self.send_header(k, v)
+            for one in (v if isinstance(v, list) else [v]):
+                self.send_header(k, one)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(payload)
@@ -1287,6 +1335,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = fn(req, *m.groups())
                 if isinstance(result, Stream):
                     return result.run(self)
+                if isinstance(result, Redirect):
+                    return self._send(302, b"", "text/plain", {"Location": result.url, "Set-Cookie": result.cookies})
                 if isinstance(result, Text):
                     extra = {"Content-Disposition": f'attachment; filename="{result.filename}"'} if result.filename else None
                     return self._send(200, result.body, result.content_type, extra)

@@ -272,6 +272,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--tls-key", default="", help="Private key for --tls-cert")
     p_ws.add_argument("--trusted-proxy", action="append", default=[], metavar="CIDR",
                       help="Trust X-Forwarded-For from this proxy network (repeatable), so logs and login throttling see real client IPs")
+    p_ws.add_argument("--oidc-issuer", default="", help="Enable OpenID Connect sign-in with this issuer URL "
+                      "(needs --public-url, --oidc-client-id and $RRM_OIDC_CLIENT_SECRET; redirect URI is <public-url>/api/oidc/callback)")
+    p_ws.add_argument("--oidc-client-id", default="")
+    p_ws.add_argument("--oidc-default-role", choices=("viewer", "approver", "admin"), default="viewer", help="Role of users created at first sign-in")
+    p_ws.add_argument("--oidc-allowed-domain", default="", help="Only accept e-mail addresses at this domain")
     p_ws.add_argument("--log-format", choices=("text", "json"), default="text", help="json: one JSON object per log line")
     p_ws.add_argument("--backup-dir", default="", help="Write timestamped backups here (outside --data-dir; created 0700, archives hold secret.key)")
     p_ws.add_argument("--backup-hours", type=float, default=24.0, help="Minimum hours between scheduled backups (default 24; checked hourly)")
@@ -344,7 +349,9 @@ def _run(args: argparse.Namespace) -> int:
                      metrics_token=args.metrics_token, retention_days=args.retention_days,
                      audit_retention_days=args.audit_retention_days,
                      tls_cert=args.tls_cert, tls_key=args.tls_key, trusted_proxies=tuple(args.trusted_proxy), log_format=args.log_format,
-                     backup_dir=args.backup_dir, backup_hours=args.backup_hours, backup_keep=args.backup_keep)
+                     backup_dir=args.backup_dir, backup_hours=args.backup_hours, backup_keep=args.backup_keep,
+                     oidc_issuer=args.oidc_issuer, oidc_client_id=args.oidc_client_id,
+                     oidc_default_role=args.oidc_default_role, oidc_allowed_domain=args.oidc_allowed_domain)
 
     if args.command == "db" and args.db_cmd == "inspect":
         _print_json(inspect_database(args.db_path))
