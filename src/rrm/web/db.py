@@ -22,10 +22,12 @@ FORGES = ("github", "gitlab", "forgejo")
 OUTBOX_STATUSES = ("pending", "approved", "publishing", "published", "dropped", "failed")
 DELIVERY_KEEP = 500
 MAX_ATTEMPTS = 3
+ROLES = ('viewer', 'approver', 'admin')  # ascending privilege
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, pw_hash TEXT NOT NULL, created_at TEXT NOT NULL);
+    id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, pw_hash TEXT NOT NULL, created_at TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'admin');
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     created_at TEXT NOT NULL, expires_at TEXT NOT NULL);
@@ -107,6 +109,8 @@ class WebDB:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(SCHEMA)
+        if "role" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(users)")}:  # pre-roles DBs: everyone was admin
+            self.conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'")
         if "job_id" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(events)")}:  # pre-redeliver-failed DBs
             self.conn.execute("ALTER TABLE events ADD COLUMN job_id INTEGER")
         if "payload" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(deliveries)")}:  # pre-redeliver DBs
@@ -157,15 +161,17 @@ class WebDB:
     def user_count(self) -> int:
         return self.q("SELECT COUNT(*) AS n FROM users")[0]["n"]
 
-    def create_user(self, username: str, password: str) -> int:
+    def create_user(self, username: str, password: str, role: str = "admin") -> int:
         username = username.strip()
+        if role not in ROLES:
+            raise ValueError(f"role must be one of {', '.join(ROLES)}")
         if not username or len(username) > 64:
             raise ValueError("username must be 1-64 characters")
         if len(password) < 8:
             raise ValueError("password must be at least 8 characters")
         try:
-            return self.x("INSERT INTO users(username, pw_hash, created_at) VALUES (?,?,?)",
-                          (username, hash_password(password), now_iso())).lastrowid
+            return self.x("INSERT INTO users(username, pw_hash, created_at, role) VALUES (?,?,?,?)",
+                          (username, hash_password(password), now_iso(), role)).lastrowid
         except sqlite3.IntegrityError:
             raise ValueError(f"user {username!r} already exists") from None
 
@@ -181,10 +187,23 @@ class WebDB:
         self.x("UPDATE users SET pw_hash = ? WHERE id = ?", (hash_password(password), user_id))
         self.x("DELETE FROM sessions WHERE user_id = ?", (user_id,))
 
+    def _last_admin(self, user_id: int) -> bool:
+        u = self.one("SELECT role FROM users WHERE id = ?", (user_id,))
+        return bool(u) and u["role"] == "admin" and self.q("SELECT COUNT(*) n FROM users WHERE role='admin'")[0]["n"] <= 1
+
     def delete_user(self, user_id: int) -> None:
         if self.user_count() <= 1:
             raise ValueError("cannot delete the last user")
+        if self._last_admin(user_id):
+            raise ValueError("cannot delete the last admin")
         self.x("DELETE FROM users WHERE id = ?", (user_id,))
+
+    def set_role(self, user_id: int, role: str) -> None:
+        if role not in ROLES:
+            raise ValueError(f"role must be one of {', '.join(ROLES)}")
+        if role != "admin" and self._last_admin(user_id):
+            raise ValueError("cannot demote the last admin")
+        self.x("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
 
     def new_session(self, user_id: int) -> str:
         token = secrets.token_urlsafe(32)

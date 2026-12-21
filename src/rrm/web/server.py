@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, urlparse
 
 from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
-from .db import OUTBOX_STATUSES, WebDB, now_iso
+from .db import OUTBOX_STATUSES, ROLES, WebDB, now_iso
 from .intake import handle_webhook, replay_webhook
 from .metrics import CONTENT_TYPE, WebhookCounters, render as render_metrics
 from .webhooks import WebhookError, delivery_meta, replay_headers
@@ -102,10 +102,12 @@ class App:
         with self._lock:
             self._failures.setdefault(ip, []).append(time.monotonic())
 
-    def project_public(self, p: dict[str, Any], *, counts: bool = True) -> dict[str, Any]:
+    def project_public(self, p: dict[str, Any], *, counts: bool = True, reveal: bool = True) -> dict[str, Any]:
         llm = p["llm"]
         out = {k: p[k] for k in ("id", "slug", "name", "forge", "repo", "host", "enabled", "bot_login",
                                  "webhook_secret", "policy", "created_at")}
+        if not reveal:
+            out["webhook_secret"] = ""  # only admins may read it
         out.update(has_token=bool(p["token"]), webhook_path=f"/hooks/{p['slug']}",
                    llm={"provider": llm["provider"], "model": llm["model"], "base_url": llm["base_url"],
                         "has_api_key": bool(llm.get("api_key"))})
@@ -143,9 +145,9 @@ class App:
         r("POST", "/api/login", self.login, auth=False)
         r("POST", "/api/logout", self.logout)
         r("GET", "/api/dashboard", self.dashboard)
-        r("GET", "/api/projects", lambda c: {"items": [self.project_public(p) for p in self.db.list_projects()]})
+        r("GET", "/api/projects", lambda c: {"items": [self.project_public(p, reveal=_is_admin(c)) for p in self.db.list_projects()]})
         r("POST", "/api/projects", self.project_create)
-        r("GET", r"/api/projects/(\d+)", lambda c, pid: self.project_public(self._project(pid)))
+        r("GET", r"/api/projects/(\d+)", lambda c, pid: self.project_public(self._project(pid), reveal=_is_admin(c)))
         r("PUT", r"/api/projects/(\d+)", self.project_update)
         r("DELETE", r"/api/projects/(\d+)", self.project_delete)
         r("POST", r"/api/projects/(\d+)/test", self.project_test)
@@ -167,8 +169,10 @@ class App:
         r("GET", "/api/events", self.events_list)
         r("GET", "/api/deliveries", self.deliveries_list)
         r("POST", r"/api/deliveries/(\d+)/redeliver", self.redeliver)
-        r("GET", "/api/users", lambda c: {"items": self.db.q("SELECT id, username, created_at FROM users ORDER BY id"),
-                                          "me": c.user["username"]})
+        r("GET", "/api/users", lambda c: {
+            "items": self.db.q("SELECT id, username, role, created_at FROM users ORDER BY id") if _is_admin(c) else [],
+            "me": c.user["username"], "role": c.user["role"], "roles": list(ROLES)})
+        r("PUT", r"/api/users/(\d+)", self.user_update)
         r("POST", "/api/users", self.user_create)
         r("DELETE", r"/api/users/(\d+)", self.user_delete)
         r("POST", "/api/password", self.password)
@@ -188,7 +192,7 @@ class App:
     # ---- auth -----------------------------------------------------------------------
     def session(self, c: "Request") -> dict[str, Any]:
         return {"authenticated": bool(c.user), "setup_required": bool(self.setup_token),
-                "username": c.user["username"] if c.user else "", "public_url": self.public_url}
+                "username": c.user["username"] if c.user else "", "role": c.user["role"] if c.user else "", "public_url": self.public_url}
 
     def _login_response(self, c: "Request", user: dict[str, Any]) -> dict[str, Any]:
         token = self.db.new_session(user["id"])
@@ -229,11 +233,22 @@ class App:
     def user_create(self, c: "Request") -> dict[str, Any]:
         b = c.json()
         try:
-            uid = self.db.create_user(str(b.get("username", "")), str(b.get("password", "")))
+            uid = self.db.create_user(str(b.get("username", "")), str(b.get("password", "")), str(b.get("role", "admin")))
         except ValueError as exc:
             raise ApiError(400, str(exc)) from None
-        self.db.audit(c.user["username"], "user_create", str(b["username"]))
+        self.db.audit(c.user["username"], "user_create", f"{b['username']} ({b.get('role', 'admin')})")
         return {"id": uid, "username": b["username"].strip()}
+
+    def user_update(self, c: "Request", uid: str) -> dict[str, Any]:
+        role = str(c.json().get("role", ""))
+        if int(uid) == c.user["id"]:
+            raise ApiError(400, "you cannot change your own role")
+        try:
+            self.db.set_role(int(uid), role)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        self.db.audit(c.user["username"], "user_role", f"#{uid} -> {role}")
+        return {"ok": True}
 
     def user_delete(self, c: "Request", uid: str) -> dict[str, Any]:
         if int(uid) == c.user["id"]:
@@ -611,6 +626,21 @@ def _bound(value: Any, name: str, end: bool) -> str:
     return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def _is_admin(c: "Request") -> bool:
+    return c.user["role"] == "admin"
+
+
+def required_role(method: str, path: str) -> str:
+    """Least role allowed to call this endpoint: viewers read, approvers also decide on the outbox, admins do the rest."""
+    if path in ("/api/session", "/api/password", "/api/logout") or path.startswith("/api/me"):
+        return "viewer"  # everyone manages their own account
+    if path == "/api/audit":
+        return "admin"
+    if method in ("GET", "HEAD"):
+        return "viewer"
+    return "approver" if path.startswith("/api/outbox") else "admin"
+
+
 class Request:
     def __init__(self, handler: "Handler") -> None:
         self.h = handler
@@ -692,6 +722,10 @@ class Handler(BaseHTTPRequestHandler):
                         raise ApiError(401, "authentication required")
                 else:
                     req.user = self.app.db.session_user(req.cookie_token) if req.path == "/api/session" else None
+                if req.user:
+                    need = required_role(self.command, req.path)
+                    if ROLES.index(req.user["role"]) < ROLES.index(need):
+                        raise ApiError(403, f"requires the {need} role")
                 if self.command != "GET" and req.path.startswith("/api/") and req.headers.get("X-Requested-With") != "rrm":
                     raise ApiError(403, "missing X-Requested-With header")  # CSRF guard; SameSite=Strict is the first layer
                 result = fn(req, *m.groups())

@@ -196,7 +196,9 @@ function showAuth() {
 function showApp() {
   nav.hidden = false;
   userbox.hidden = false;
-  document.getElementById('who').textContent = state.session.username;
+  document.getElementById('who').textContent = `${state.session.username} (${state.session.role})`;
+  const admin = state.session.role === 'admin';
+  nav.querySelector('[data-r="audit"]').hidden = !admin;
   if (location.hash.length > 2) route();
   else location.hash = '#/dashboard';
 }
@@ -806,9 +808,28 @@ async function viewUsers() {
   const pass = inp('password', '', { required: true, autocomplete: 'new-password' });
   const cur = inp('password', '', { required: true, autocomplete: 'current-password' });
   const next = inp('password', '', { required: true, autocomplete: 'new-password' });
+  const role = sel(d.roles, 'viewer', { 'aria-label': 'Role' });
+  const admin = d.role === 'admin';
+  const own = [
+    h('form', {
+      class: 'panel',
+      onsubmit: guard(async (e) => {
+        await api('POST', '/api/password', { current: cur.value, new: next.value });
+        toast('Password changed', 'ok');
+        e.target.reset();
+      }),
+    }, h('h2', null, 'Change your password'), h('div', { class: 'fields' }, field('Current password', cur), field('New password', next)),
+    h('button', { type: 'submit', class: 'btn primary' }, 'Change password'))];
+  if (!admin) return h('div', null, h('h1', null, 'Account'), h('p', { class: 'muted' }, `Signed in as ${d.me} (${d.role}).`), own);
   return h('div', null, h('h1', null, 'Users'),
-    table(['Username', 'Created', ''], d.items.map((u) => [
-      [u.username, u.username === d.me && [' ', badge('you', 'info')]], when(u.created_at),
+    table(['Username', 'Role', 'Created', ''], d.items.map((u) => [
+      [u.username, u.username === d.me && [' ', badge('you', 'info')]],
+      u.username === d.me ? u.role : sel(d.roles, u.role, { 'aria-label': `Role of ${u.username}`, onchange: guard(async (e) => {
+        await api('PUT', `/api/users/${u.id}`, { role: e.target.value });
+        toast('Role updated', 'ok');
+        await route();
+      }) }),
+      when(u.created_at),
       btn('Delete', async () => {
         if (!confirm(`Delete user "${u.username}"?`)) return;
         await api('DELETE', `/api/users/${u.id}`);
@@ -819,21 +840,13 @@ async function viewUsers() {
     h('form', {
       class: 'panel',
       onsubmit: guard(async () => {
-        await api('POST', '/api/users', { username: user.value.trim(), password: pass.value });
+        await api('POST', '/api/users', { username: user.value.trim(), password: pass.value, role: role.value });
         toast('User added', 'ok');
         await route();
       }),
-    }, h('h2', null, 'Add user'), h('div', { class: 'fields' }, field('Username', user), field('Password', pass)),
+    }, h('h2', null, 'Add user'), h('div', { class: 'fields' }, field('Username', user), field('Password', pass), field('Role', role)),
     h('button', { type: 'submit', class: 'btn primary' }, 'Add user')),
-    h('form', {
-      class: 'panel',
-      onsubmit: guard(async (e) => {
-        await api('POST', '/api/password', { current: cur.value, new: next.value });
-        toast('Password changed', 'ok');
-        e.target.reset();
-      }),
-    }, h('h2', null, 'Change your password'), h('div', { class: 'fields' }, field('Current password', cur), field('New password', next)),
-    h('button', { type: 'submit', class: 'btn primary' }, 'Change password')));
+    own);
 }
 
 // ---------------------------------------------------------------- audit
