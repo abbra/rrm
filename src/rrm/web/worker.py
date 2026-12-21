@@ -452,7 +452,7 @@ class Worker:
         item_id = self.db.add_outbox(project["id"], job["id"], kind, ref, title=title, url=url, verdict=verdict,
                                      confidence=confidence, body=body, labels=labels, close=close,
                                      duplicate_of=duplicate_of, detail=detail)
-        if auto:
+        if auto and not (close and project["policy"]["close_approvals_required"] > 1):
             self.db.decide_outbox(item_id, "approved", "auto-policy", auto=True)
         else:
             who = self._least_loaded(project["policy"]["assign_to"])

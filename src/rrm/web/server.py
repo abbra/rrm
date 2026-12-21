@@ -1255,6 +1255,8 @@ class App:
             raise ApiError(400, "review body cannot be empty")
         labels = [x.strip() for x in labels if x.strip()]
         changed = (body, labels, bool(close)) != (item["body"], item["labels"], bool(item["close"]))
+        if changed:  # approvals were given to the text as it was
+            self.db.x("UPDATE outbox SET detail_json = json_remove(detail_json, '$.approvals') WHERE id=?", (item["id"],))
         self.db.x("UPDATE outbox SET body=?, labels_json=?, close=?, edited = edited OR ? WHERE id=?",
                   (body, json.dumps(labels), int(close), int(changed), item["id"]))
         self.db.audit(c.user["username"], "outbox_edit", oid)
@@ -1290,6 +1292,21 @@ class App:
 
     def _decide(self, c: "Request", oid: int, action: str) -> dict[str, Any]:
         status = {"approve": "approved", "requeue": "approved", "drop": "dropped"}[action]
+        if action == "approve":
+            with self.db._lock:  # count the vote and decide atomically
+                item = self._outbox(str(oid))
+                policy = self.db.get_project(item["project_id"])["policy"]  # type: ignore[index]
+                need = max(policy["approvals_required"], policy["close_approvals_required"] if item["close"] else 1)
+                votes = list((item["detail"] or {}).get("approvals", []))
+                if item["status"] == "pending" and need > 1:
+                    if c.user["username"] in votes:
+                        raise ApiError(409, f"you already approved this item ({len(votes)} of {need} approvals)")
+                    votes.append(c.user["username"])
+                    if len(votes) < need:
+                        self.db.x("UPDATE outbox SET detail_json = json_set(detail_json, '$.approvals', json(?)) WHERE id=?", (json.dumps(votes), oid))
+                        self.db.audit(c.user["username"], "outbox_approve_vote", f"{oid} {len(votes)}/{need}")
+                        return self._outbox(str(oid))
+                    self.db.x("UPDATE outbox SET detail_json = json_set(detail_json, '$.approvals', json(?)) WHERE id=?", (json.dumps(votes), oid))
         try:
             item = self.db.decide_outbox(oid, status, c.user["username"])
         except LookupError:

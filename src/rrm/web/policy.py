@@ -50,6 +50,8 @@ DEFAULT_POLICY: dict[str, Any] = {
     "daily_llm_calls": None,  # None: unlimited; else LLM calls per UTC day, then jobs wait for midnight
     "daily_llm_tokens": None,
     "sla_hours": 0,
+    "approvals_required": 1,  # distinct approvers needed before a pending result is published
+    "close_approvals_required": 1,  # the same for results that close an issue (four-eyes); above 1 they are never auto-published
     "assign_to": [],  # usernames; a new pending result goes to the one with the fewest pending items
     "escalate_to": [],  # usernames; a result still pending after escalate_after_hours is handed to one of them
     "escalate_after_hours": 0,
@@ -120,7 +122,7 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     for key, allowed in _ENUMS.items():
         if out[key] not in allowed:
             raise ValueError(f"policy.{key} must be one of {', '.join(allowed)}")
-    for key, lo, hi in (("window_days", 1, 3650), ("suggest_reviewers", 0, 10), ("max_diff_bytes", 1_000, 10_000_000), ("stale_days", 0, 3650), ("stale_close_days", 0, 3650), ("sync_hours", 0, 8760), ("poll_minutes", 0, 1440), ("sla_hours", 0, 8760), ("repo_context_bytes", 1000, 200000)):
+    for key, lo, hi in (("window_days", 1, 3650), ("suggest_reviewers", 0, 10), ("max_diff_bytes", 1_000, 10_000_000), ("stale_days", 0, 3650), ("stale_close_days", 0, 3650), ("sync_hours", 0, 8760), ("poll_minutes", 0, 1440), ("sla_hours", 0, 8760), ("repo_context_bytes", 1000, 200000), ("approvals_required", 1, 5), ("close_approvals_required", 1, 5)):
         if isinstance(out[key], bool) or not isinstance(out[key], int) or not lo <= out[key] <= hi:
             raise ValueError(f"policy.{key} must be an integer between {lo} and {hi}")
     rd = out["retention_days"]
