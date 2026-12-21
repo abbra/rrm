@@ -2874,3 +2874,25 @@ def test_llm_cost_is_priced_reported_and_limited(web: Harness) -> None:
     assert s == 200 and use["priced"] and use["today"]["cost"] == pytest.approx(0.513, abs=1e-3) and use["history"][0]["cost"] == use["today"]["cost"]
     from rrm.web.metrics import render
     assert f'rrm_llm_cost_today{{project="{p["slug"]}"}}' in render(web.db, web.app.webhook_counts)
+
+
+def test_sla_breach_alerts_once_and_process_stats_measure_decisions(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    p = make_project(web, sla_hours=4)
+    web.hook(p, "pull_request", pr_payload(7), "s1")
+    web.hook(p, "pull_request", pr_payload(8), "s2")
+    web.drain()
+    items = web.req("GET", "/api/outbox?status=pending")[1]["items"]
+    assert len(items) == 2
+    sent: list[tuple[str, str]] = []
+    monkeypatch.setattr(web.worker.notifier, "emit", lambda event, project, subject, text, data=None: sent.append((event, subject)))
+    assert web.worker.check_sla() == 0  # fresh
+    web.db.x("UPDATE outbox SET created_at=? WHERE id=?", (_ago(1), items[0]["id"]))
+    web.db.x("UPDATE outbox SET created_at=? WHERE id=?", (_ago(1), items[1]["id"]))
+    assert web.worker.check_sla() == 2 and web.worker.check_sla() == 0  # once per item
+    assert {e for e, _ in sent} == {"sla_breach"} and "4 h" in sent[0][1]
+    web.req("POST", f"/api/outbox/{items[0]['id']}/approve")
+    stats = web.req("GET", "/api/stats/process")[1]["projects"][0]
+    assert stats["project"] == p["slug"] and stats["decided"] == 1 and stats["decision_p50"] >= 23 and stats["pending"] == 1 and stats["oldest_pending"] >= 23
+    assert stats["breaches"] == 2 and stats["sla_hours"] == 4
+    from rrm.web.metrics import render
+    assert f'rrm_outbox_sla_breached{{project="{p["slug"]}"}} 1' in render(web.db, web.app.webhook_counts)
