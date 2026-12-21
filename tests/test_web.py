@@ -44,8 +44,10 @@ class FakeAdapter:
         self.fail_labels = False
         self.inline: list[dict[str, Any]] = []
 
+    diff_text = BAD_DIFF
+
     def fetch_submission(self, pr_id: str, classifier: TopicClassifier):
-        return parse_diff_submission(BAD_DIFF, classifier, title="auth: loader", author_name="alice",
+        return parse_diff_submission(self.diff_text, classifier, title="auth: loader", author_name="alice",
                                      author_email="alice@example.com", submission_id=f"github-pr-{pr_id}")
 
     def post_review_body(self, pr_id, body, verdict="comment"):
@@ -2326,3 +2328,34 @@ def test_polling_does_not_review_a_pr_a_webhook_already_handled(web: Harness) ->
     assert len(web.db.q("SELECT 1 FROM jobs WHERE kind='review_pr'")) == 1
     web.adapter.open_prs = [_open_pr("7", "s2")]
     assert web.worker.poll_project(project) == 1  # a later push is a real update
+
+
+TWO_FILES = BAD_DIFF + BAD_DIFF.replace("src/auth/session.py", "src/auth/token.py")
+
+
+def test_incremental_review_covers_only_changed_files_and_carries_the_rest(web: Harness) -> None:
+    p = make_project(web, incremental_review=True)
+    web.adapter.diff_text = TWO_FILES
+    web.hook(p, "pull_request", pr_payload(7), "d1")
+    web.drain()
+    first = web.db.q("SELECT * FROM outbox ORDER BY id DESC LIMIT 1")[0]
+    f1 = json.loads(first["detail_json"])
+    assert {f["file_path"] for f in f1["findings"]} == {"src/auth/session.py", "src/auth/token.py"} and f1["carried_over"] == 0
+    # push: only token.py changes
+    web.adapter.diff_text = BAD_DIFF + BAD_DIFF.replace("src/auth/session.py", "src/auth/token.py").replace("return None", "return 0")
+    web.hook(p, "pull_request", pr_payload(7, "synchronize"), "d2")
+    web.drain()
+    second = web.db.q("SELECT * FROM outbox ORDER BY id DESC LIMIT 1")[0]
+    assert second["id"] != first["id"]
+    d2 = json.loads(second["detail_json"])
+    assert d2["carried_over"] == len({f["finding_id"] for f in f1["findings"] if f["file_path"] == "src/auth/session.py"}) > 0
+    assert {f["file_path"] for f in d2["findings"]} == {"src/auth/session.py", "src/auth/token.py"}
+    assert d2["summary"].startswith("Incremental review of 1 changed file")
+    # an unchanged push has nothing to review
+    web.hook(p, "pull_request", pr_payload(7, "synchronize"), "d3")
+    web.drain()
+    assert "no file changed" in web.db.q("SELECT error FROM jobs ORDER BY id DESC LIMIT 1")[0]["error"]
+    # `/rrm review` always reviews everything
+    web.hook(p, "issue_comment", comment_payload("/rrm review"), "d4")
+    web.drain()
+    assert json.loads(web.db.q("SELECT detail_json FROM outbox ORDER BY id DESC LIMIT 1")[0]["detail_json"])["carried_over"] == 0
