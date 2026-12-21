@@ -1465,3 +1465,28 @@ def test_reviewer_suggestions_rank_by_topic_overlap_and_skip_author() -> None:
     assert [g["handle"] for g in got] == ["carol", "bob"]  # two shared topics beat nine submissions; Dan has no overlap
     assert "@carol (auth, net)" in reviewers_note(got)
     assert suggest_reviewers(bundle, sub, exclude=[], limit=0) == []
+
+
+def test_pr_memory_links_issues_and_finds_similar_prs() -> None:
+    import sqlite3
+    from types import SimpleNamespace as NS
+
+    from rrm.models import Submission
+    from rrm.web.routing import linked_issues, memory_note, similar_prs
+
+    def sub(sid, title, desc=""):
+        return Submission(submission_id=sid, source_kind="github_pr", title=title, author_name="a", author_email="",
+                          created_at="", diff_text="", description=desc, url=f"http://x/{sid}")
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE submissions (submission_id, source_kind, title, description, url)")
+    for s in (sub("1", "Fix crash parsing empty config file", "KeyError on empty config.toml"),
+              sub("2", "Add dark mode to dashboard"), sub("3", "Fix crash parsing empty config file")):
+        conn.execute("INSERT INTO submissions VALUES (?,?,?,?,?)", (s.submission_id, s.source_kind, s.title, s.description, s.url))
+    new = sub("3", "Fix crash when parsing empty config file", "Fixes #12 and closes: #7, fixes #12")
+    assert linked_issues(new) == ["12", "7"]
+    prs = similar_prs(NS(reviews=NS(conn=conn)), new, threshold=0.5)
+    assert [p["id"] for p in prs] == ["1"]  # itself (same id) and the unrelated PR are excluded
+    note = memory_note(["12"], prs)
+    assert "#12" in note and "http://x/1" in note and memory_note([], []) == ""
