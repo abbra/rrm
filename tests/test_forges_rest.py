@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+from urllib.parse import parse_qs, urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -39,6 +40,8 @@ class MockForge:
                     self.end_headers()
                     return
                 body = outer.responses[key]
+                if callable(body):  # dynamic reply computed from the query string
+                    body = body(parse_qs(urlparse(self.path).query))
                 data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data)))
@@ -91,7 +94,7 @@ def test_github_pr_and_issue_operations_end_to_end(mock: MockForge) -> None:
 
     issues = gh.fetch_issues(clf, state="open", limit=5)
     assert [i.external_id for i in issues] == ["1"]  # PRs are filtered out of the issue list
-    assert mock.requests[-1]["path"] == "/api/v3/repos/acme/demo/issues?state=open&per_page=5"
+    assert mock.requests[-1]["path"] == "/api/v3/repos/acme/demo/issues?state=open&per_page=5&page=1"
 
     mock.requests.clear()
     assert gh.post_review_body("7", "LGTM?", "request_changes")["id"] == 11
@@ -144,3 +147,20 @@ def test_forgejo_issue_operations(mock: MockForge) -> None:
     fj.close_issue("3")
     assert [(m, p) for m, p, _ in mock.sent()] == [("POST", base + "/comments"), ("POST", base + "/labels"), ("PATCH", base)]
     assert mock.requests[-1]["json"] == {"state": "closed"}
+
+
+def test_github_issue_listing_paginates_and_respects_limit(mock: MockForge) -> None:
+    def issue(n: int, pr: bool = False) -> dict[str, Any]:
+        d: dict[str, Any] = {"number": n, "title": f"t{n}", "state": "open", "user": {"login": "u"}, "labels": []}
+        return {**d, "pull_request": {}} if pr else d
+
+    # page 1 is full (2 issues + 1 PR = per_page 3), page 2 is short and ends the listing
+    pages = {"1": [issue(1), issue(2), issue(100, pr=True)], "2": [issue(3)]}
+    mock.responses[("GET", "/api/v3/repos/o/r/issues")] = lambda query: pages.get(query.get("page", ["1"])[0], [])
+    gh = adapter("github", mock, "o/r")
+    assert [i.external_id for i in gh.fetch_issues(TopicClassifier(), state="open", limit=3)] == ["1", "2", "3"]
+    assert [r["path"].split("?")[1] for r in mock.requests] == ["state=open&per_page=3&page=1", "state=open&per_page=3&page=2"]
+
+    mock.requests.clear()  # limit reached on page 1: no second request
+    assert [i.external_id for i in gh.fetch_issues(TopicClassifier(), state="open", limit=2)] == ["1", "2"]
+    assert len(mock.requests) == 1
