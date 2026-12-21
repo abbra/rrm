@@ -279,6 +279,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_we = web_sub.add_parser("eval", help="Score the duplicate detector against labelled issues (see rrm.web.evaluate)")
     p_we.add_argument("dataset", help="JSON file with issues and labels")
     p_we.add_argument("--threshold", type=float, default=0.6, help="duplicate_threshold to report (default 0.6, the policy default)")
+    web_sub.add_parser("rotate-key", help="Re-encrypt stored secrets under a new key (server must be stopped)")
     p_wr = web_sub.add_parser("restore", help="Unpack a backup into --data-dir (server must be stopped)")
     p_wr.add_argument("archive")
     p_wr.add_argument("--force", action="store_true", help="Overwrite an existing web.db")
@@ -309,6 +310,18 @@ def _run(args: argparse.Namespace) -> int:
         from .web import evaluate  # noqa: PLC0415
 
         print(evaluate.run(args.dataset, args.threshold))
+        return 0
+
+    if args.command == "web" and args.web_cmd == "rotate-key":
+        import os  # noqa: PLC0415
+
+        from .web import rotate  # noqa: PLC0415
+
+        n, key = rotate.rotate(args.data_dir)
+        if os.environ.get("RRM_SECRET_KEY"):
+            print(f"re-encrypted {n} secrets; set RRM_SECRET_KEY to the new key before starting the server:\n{key}")
+        else:
+            print(f"re-encrypted {n} secrets; new key in {args.data_dir}/secret.key, old one kept as secret.key.prev (delete it once verified)")
         return 0
 
     if args.command == "web" and args.web_cmd in ("backup", "restore"):

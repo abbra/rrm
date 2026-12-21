@@ -160,6 +160,34 @@ class WebDB:
                 self.x("UPDATE projects SET token=?, webhook_secret=?, llm_json=? WHERE id=?",
                        (self._seal(r["token"]), self._seal(r["webhook_secret"]), json.dumps(llm), r["id"]))
 
+    def rotate_key(self, new: SecretBox) -> int:
+        """Re-seal every stored secret under `new` in one transaction; returns the number of values rewritten.
+
+        All-or-nothing: a value that does not authenticate under the current key aborts and changes nothing."""
+        n = 0
+        with self._lock:
+            try:
+                for r in self.conn.execute("SELECT id, token, webhook_secret, llm_json FROM projects").fetchall():
+                    llm = json.loads(r["llm_json"])
+                    llm["api_key"] = new.seal(self._open(llm.get("api_key", "")))
+                    n += sum(1 for v in (r["token"], r["webhook_secret"], llm["api_key"]) if v)
+                    self.conn.execute("UPDATE projects SET token=?, webhook_secret=?, llm_json=? WHERE id=?", (
+                        new.seal(self._open(r["token"])), new.seal(self._open(r["webhook_secret"])), json.dumps(llm), r["id"]))
+                for r in self.conn.execute("SELECT id, target, secret FROM channels").fetchall():
+                    n += 1 + bool(r["secret"])
+                    self.conn.execute("UPDATE channels SET target=?, secret=? WHERE id=?",
+                                      (new.seal(self._open(r["target"])), new.seal(self._open(r["secret"])), r["id"]))
+                for r in self.conn.execute("SELECT id, totp_secret, totp_pending FROM users").fetchall():
+                    n += bool(r["totp_secret"]) + bool(r["totp_pending"])
+                    self.conn.execute("UPDATE users SET totp_secret=?, totp_pending=? WHERE id=?", (
+                        new.seal(self._open(r["totp_secret"])), new.seal(self._open(r["totp_pending"])), r["id"]))
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
+            self.box = new
+        return n
+
     def close(self) -> None:
         with self._lock:
             self.conn.close()

@@ -176,3 +176,7 @@ Admins can cancel a *queued* job (status `cancelled`; a running job cannot be in
 ### Scheduled issue sync
 
 `sync_hours: N` queues a `sync_issues` job for the project when its last one (any outcome) is older than N hours. The check runs on the hourly maintenance tick, so the effective granularity is one hour. 0 (default) keeps sync manual.
+
+### Rotating the secret key
+
+Stop the server, then `rrm --data-dir D web rotate-key`. It generates a new key and re-encrypts every stored secret (project tokens, webhook secrets, LLM keys, channel targets/secrets, TOTP secrets) in one transaction; a value that does not authenticate under the current key aborts the run with nothing changed. With a key file, `secret.key` is replaced and the old key kept as `secret.key.prev` (delete it once the server works). With `$RRM_SECRET_KEY` the new key is printed and you must set the variable to it before starting. API tokens and sessions are hashes and unaffected. Backups taken before a rotation need the old key.
