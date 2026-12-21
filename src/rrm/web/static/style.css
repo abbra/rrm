@@ -219,3 +219,21 @@ pre { background: var(--muted-bg); border-radius: 10px; }
 .stats { grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); }
 th, td { padding-left: .75rem; padding-right: .75rem; }
 th { white-space: normal; }
+a.btn { text-decoration: none; display: inline-block; }
+.table-wrap { margin-bottom: 1rem; }
+td { vertical-align: middle; }
+.panel > .btn, .panel > .table-wrap + .btn { margin-top: .75rem; }
+.panel h2 + h2, .panel .table-wrap + h2 { margin-top: 1.5rem; }
+@media (max-width: 899px) {
+  .topbar { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .5rem; padding: .5rem .75rem; }
+  .brand { flex: 1 1 auto; }
+  .brand::before { width: 22px; height: 22px; border-radius: 7px; }
+  #nav { order: 5; flex: 1 0 100%; }
+  #nav.open { display: flex; flex-direction: column; padding: .3rem 0; }
+  .topbar #lang, .topbar #theme, .topbar .btn.small { padding: .2rem .5rem; font-size: .8rem; }
+  .userbox { display: flex; align-items: center; gap: .4rem; font-size: .8rem; }
+  .userbox[hidden] { display: none; }
+  main { padding: 1rem .8rem 3rem; }
+  h1 { font-size: 1.4rem; }
+  td .btn { white-space: nowrap; }
+}
