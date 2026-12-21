@@ -1590,3 +1590,16 @@ def test_notifications_retry_transient_failures_but_not_rejections(web: Harness,
     failures[:] = [OSError("down")] * 5  # still failing after the last retry: reported once, as the final error
     web.worker.notifier.emit("job_failed", p, "s", "t")
     assert "down" in settle(3)["last_error"] and len(calls) == 3
+
+
+def test_openapi_lists_every_route_with_auth_and_role(web: Harness) -> None:
+    status, spec = web.req("GET", "/api/openapi.json")
+    assert status == 200 and spec["openapi"].startswith("3.")
+    paths = spec["paths"]
+    approve = paths["/api/outbox/{outbox_id}/{action}"]["post"]
+    assert approve["x-required-role"] == "approver" and "security" in approve
+    assert approve["parameters"][1]["schema"]["enum"] == ["approve", "drop", "requeue"]
+    assert paths["/api/jobs/{job_id}/cancel"]["post"]["x-required-role"] == "admin"
+    assert "security" not in paths["/hooks/{hook}"]["post"] and paths["/api/login"]["post"]["x-required-role"] == "none"
+    # every registered route shows up
+    assert sum(len(v) for v in paths.values()) == len(web.app.routes)
