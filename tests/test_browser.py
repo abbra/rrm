@@ -275,3 +275,17 @@ def test_team_and_project_edit_wizards(web: Harness, chrome: CDP) -> None:  # no
     chrome.wait_for("document.querySelector('main h1').textContent === 'Renamed'")
     after = web.req("GET", f"/api/projects/{p['id']}")[1]
     assert after["name"] == "Renamed" and {**after, "name": ""} == {**before, "name": ""}
+
+
+def test_users_table_fits_a_phone(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Emulation.setDeviceMetricsOverride", width=390, height=800, deviceScaleFactor=1, mobile=True)
+    chrome.call("Page.navigate", url=f"{web.base}/#/users")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('.stack td[data-label]') !== null")
+    # every Delete button lies inside the viewport, with no sideways scrolling of the table or the page
+    assert chrome.eval("[...document.querySelectorAll('.stack button')].filter((b) => b.textContent === 'Delete').every((b) => b.getBoundingClientRect().right <= innerWidth)")
+    assert chrome.eval("document.documentElement.scrollWidth <= innerWidth")
