@@ -1005,3 +1005,40 @@ def test_api_tokens_authenticate_without_csrf_and_cannot_manage_account(web: Har
     assert web.req("DELETE", f"/api/me/tokens/{web.req('GET', '/api/me/tokens')[1]['items'][0]['id']}")[0] == 200
     web.cookie = ""
     assert web.req("GET", "/api/projects", headers=auth)[0] == 401
+
+
+def test_backup_restore_roundtrip(tmp_path: Path) -> None:
+    from rrm.cli import main
+
+    src, dst, arc = tmp_path / "src", tmp_path / "dst", tmp_path / "b.tar.gz"
+    (src / "projects" / "p").mkdir(parents=True)
+    db = WebDB(src / "web.db")
+    db.create_user("u", "correct horse")
+    (src / "secret.key").write_text("k")
+    import sqlite3
+    sqlite3.connect(src / "projects" / "p" / "m.db").executescript("CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+    assert main(["--data-dir", str(src), "web", "backup", str(arc)]) == 0  # server "running": db still open
+    assert (arc.stat().st_mode & 0o777) == 0o600
+    assert main(["--data-dir", str(src), "web", "backup", str(arc)]) == 1  # no clobbering
+    assert main(["--data-dir", str(dst), "web", "restore", str(arc)]) == 0
+    assert WebDB(dst / "web.db").user_count() == 1
+    assert (dst / "secret.key").read_text() == "k"
+    assert sqlite3.connect(dst / "projects" / "p" / "m.db").execute("SELECT x FROM t").fetchone() == (1,)
+    assert main(["--data-dir", str(dst), "web", "restore", str(arc)]) == 1  # refuses without --force
+    assert main(["--data-dir", str(dst), "web", "restore", str(arc), "--force"]) == 0
+
+
+def test_restore_rejects_path_traversal(tmp_path: Path) -> None:
+    import io
+    import tarfile
+
+    from rrm.web.backup import restore
+
+    arc = tmp_path / "evil.tar.gz"
+    with tarfile.open(arc, "w:gz") as t:
+        info = tarfile.TarInfo("../escape")
+        info.size = 1
+        t.addfile(info, io.BytesIO(b"x"))
+    with pytest.raises(ValueError, match="unsafe"):
+        restore(arc, tmp_path / "d")
+    assert not (tmp_path / "escape").exists()
