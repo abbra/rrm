@@ -1,0 +1,253 @@
+"""Background worker: runs review/triage jobs into the outbox and publishes approved outbox items."""
+
+from __future__ import annotations
+
+import dataclasses
+import logging
+import threading
+from pathlib import Path
+from typing import Any
+
+from ..config import RRMConfig
+from ..forges import ForgeAdapter, create_forge_adapter, format_review_markdown
+from ..llm import create_llm_client
+from ..models import ForumItem
+from ..reviewer import ReviewEngine
+from ..storage.sync import StoreBundle
+from ..topics import TopicClassifier
+from .db import MAX_ATTEMPTS, WebDB, now_iso
+from .policy import effective_verdict, should_auto_publish
+from .triage import issue_to_forum_item, triage_comment, triage_issue
+
+log = logging.getLogger("rrm.web.worker")
+
+
+class JobSkipped(Exception):
+    """Job finished without producing output; the message is kept as a note."""
+
+
+def project_config(root: Path, project: dict[str, Any]) -> RRMConfig:
+    cfg = RRMConfig.load(root / "projects" / project["slug"])
+    cfg.project_id = project["slug"]
+    if not cfg.config_path.exists():
+        cfg.origin_id = f"web-{project['slug']}"
+        cfg.save()
+    return cfg
+
+
+def project_adapter(project: dict[str, Any]) -> ForgeAdapter:
+    # shortcut: REST only (use_cli=False) so the server never depends on gh/glab/fj login state.
+    return create_forge_adapter(project["forge"], repo=project["repo"], host=project["host"],
+                                token=project["token"], use_cli=False)
+
+
+def project_llm(project: dict[str, Any]):
+    llm = project["llm"]
+    return create_llm_client(llm["provider"], model=llm["model"], api_key=llm["api_key"], base_url=llm["base_url"])
+
+
+def fetch_issue_item(adapter: ForgeAdapter, project: dict[str, Any], ref: str, classifier: TopicClassifier) -> ForumItem:
+    """Fetch one issue over REST and normalise it (used for manually enqueued triage jobs)."""
+    from ..forges import _http_json  # noqa: PLC0415  (shared REST helper)
+
+    raw = _http_json(adapter._issue_api(ref), adapter._api_headers())  # type: ignore[attr-defined]
+    if project["forge"] == "gitlab":
+        labels = [str(l) for l in raw.get("labels") or []]
+        author, body, url, number = (raw.get("author") or {}).get("username", ""), raw.get("description") or "", raw.get("web_url", ""), raw.get("iid")
+        state = "closed" if raw.get("state") == "closed" else "open"
+    else:
+        labels = [str(l["name"]) for l in raw.get("labels") or [] if isinstance(l, dict)]
+        author, body, url, number = (raw.get("user") or {}).get("login", ""), raw.get("body") or "", raw.get("html_url", ""), raw.get("number")
+        state = str(raw.get("state") or "open").lower()
+    issue = {
+        "external_id": str(number or ref), "title": str(raw.get("title") or ""), "author": str(author), "status": state,
+        "created_at": str(raw.get("created_at") or ""), "updated_at": str(raw.get("updated_at") or ""),
+        "url": str(url), "body": str(body), "labels": labels,
+    }
+    return issue_to_forum_item(project["forge"], issue, classifier.classify(text=f"{issue['title']}\n{body}", labels=labels))
+
+
+class Worker:
+    def __init__(self, db: WebDB, root: Path, *, poll_interval: float = 2.0) -> None:
+        self.db, self.root, self.poll_interval = db, Path(root), poll_interval
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+
+    # ---- lifecycle ------------------------------------------------------------------
+    def start(self, threads: int = 1) -> None:
+        self.db.reset_running_jobs()
+        self.db.reset_publishing()
+        for i in range(threads):
+            t = threading.Thread(target=self._loop, name=f"rrm-worker-{i}", daemon=True)
+            t.start()
+            self._threads.append(t)
+
+    def stop(self) -> None:
+        self._stop.set()
+        for t in self._threads:
+            t.join(timeout=5)
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                if self.run_once():
+                    continue
+            except Exception:  # keep the thread alive; the failing item has already been recorded
+                log.exception("worker iteration failed")
+            self._stop.wait(self.poll_interval)
+
+    def run_once(self) -> bool:
+        """Publish one approved item, else run one job. True when something was processed."""
+        item = self.db.claim_approved()
+        if item:
+            self._publish(item)
+            return True
+        job = self.db.claim_job()
+        if job:
+            self._run_job(job)
+            return True
+        return False
+
+    # ---- jobs -----------------------------------------------------------------------
+    def _run_job(self, job: dict[str, Any]) -> None:
+        project = self.db.get_project(job["project_id"])
+        handler = {"review_pr": self._review_pr, "triage_issue": self._triage_issue,
+                   "ingest_issue": self._ingest_issue, "sync_issues": self._sync_issues}.get(job["kind"])
+        try:
+            if not project or not handler:
+                raise JobSkipped("project deleted or unknown job kind")
+            note = handler(project, job)
+            self.db.finish_job(job["id"])
+            if note:
+                self.db.x("UPDATE jobs SET error=? WHERE id=?", (note, job["id"]))
+        except JobSkipped as exc:
+            self.db.finish_job(job["id"])
+            self.db.x("UPDATE jobs SET error=? WHERE id=?", (str(exc), job["id"]))
+        except Exception as exc:
+            log.warning("job %s (%s) failed: %s", job["id"], job["kind"], exc)
+            retry = 30 * job["attempts"] if job["attempts"] < MAX_ATTEMPTS else None
+            self.db.finish_job(job["id"], f"{type(exc).__name__}: {exc}", retry_in=retry)
+
+    def _queue(self, project: dict[str, Any], job: dict[str, Any], kind: str, ref: str, *, verdict: str = "",
+               confidence: float | None = None, body: str, title: str, url: str, labels: list[str] | None = None,
+               close: bool = False, duplicate_of: str = "", detail: dict[str, Any], auto: bool) -> int:
+        # A newer result replaces older undecided ones for the same target.
+        self.db.x("UPDATE outbox SET status='dropped', decided_by='system (superseded)', decided_at=? "
+                  "WHERE project_id=? AND kind=? AND target_ref=? AND status='pending'", (now_iso(), project["id"], kind, ref))
+        item_id = self.db.add_outbox(project["id"], job["id"], kind, ref, title=title, url=url, verdict=verdict,
+                                     confidence=confidence, body=body, labels=labels, close=close,
+                                     duplicate_of=duplicate_of, detail=detail)
+        if auto:
+            self.db.decide_outbox(item_id, "approved", "auto-policy", auto=True)
+        return item_id
+
+    def _review_pr(self, project: dict[str, Any], job: dict[str, Any]) -> str:
+        policy = project["policy"]
+        cfg = project_config(self.root, project)
+        classifier = TopicClassifier(cfg.topic_rules)
+        submission = project_adapter(project).fetch_submission(job["ref"], classifier)
+        if len(submission.diff_text.encode()) > policy["max_diff_bytes"]:
+            raise JobSkipped(f"diff larger than max_diff_bytes ({policy['max_diff_bytes']})")
+        with StoreBundle(cfg) as bundle:
+            record = ReviewEngine(bundle, project_llm(project)).review(
+                submission, mode=policy["review_mode"], window_days=policy["window_days"])
+        verdict = effective_verdict(policy, record.verdict)
+        record = dataclasses.replace(record, verdict=verdict)
+        self._queue(
+            project, job, "pr_review", job["ref"], verdict=verdict, body=format_review_markdown(record),
+            title=submission.title, url=submission.url,
+            detail={"review_id": record.review_id, "summary": record.summary,
+                    "findings": [dataclasses.asdict(f) for f in record.findings]},
+            auto=should_auto_publish(policy, "pr_review", verdict=verdict),
+        )
+        return ""
+
+    def _ingest_issue(self, project: dict[str, Any], job: dict[str, Any]) -> str:
+        cfg = project_config(self.root, project)
+        item = self._issue_from_job(project, job, TopicClassifier(cfg.topic_rules))
+        with StoreBundle(cfg) as bundle:
+            bundle.forums.upsert_many([item])
+        return ""
+
+    def _issue_from_job(self, project: dict[str, Any], job: dict[str, Any], classifier: TopicClassifier) -> ForumItem:
+        issue = job["payload"].get("issue")
+        if issue:
+            topics = classifier.classify(text=f"{issue['title']}\n{issue['body']}", labels=issue["labels"])
+            return issue_to_forum_item(project["forge"], issue, topics)
+        return fetch_issue_item(project_adapter(project), project, job["ref"], classifier)
+
+    def _triage_issue(self, project: dict[str, Any], job: dict[str, Any]) -> str:
+        policy = project["policy"]
+        cfg = project_config(self.root, project)
+        item = self._issue_from_job(project, job, TopicClassifier(cfg.topic_rules))
+        if item.status == "closed":
+            raise JobSkipped("issue already closed")
+        with StoreBundle(cfg) as bundle:
+            res = triage_issue(bundle, project_llm(project), item, threshold=policy["duplicate_threshold"],
+                               use_topic_labels=policy["triage_labels"])
+            bundle.forums.upsert_many([item])  # remember it only after matching so it cannot match itself
+        dup_title = next((c["title"] for c in res.candidates if c["external_id"] == res.duplicate_of), "")
+        labels: list[str] = list(res.suggested_labels) if policy["triage_labels"] else []
+        close = False
+        if res.is_duplicate:
+            body = triage_comment(res, dup_title)
+            if policy["duplicate_action"] in ("comment_label", "comment_close"):
+                labels.insert(0, policy["duplicate_label"])
+            close = policy["duplicate_action"] == "comment_close"
+        elif policy["comment_on_non_duplicates"]:
+            body = triage_comment(res, "")
+        elif labels:
+            body = ""
+        else:
+            raise JobSkipped("no duplicate found and no labels to apply")
+        self._queue(
+            project, job, "issue_triage", job["ref"], verdict="duplicate" if res.is_duplicate else "ok",
+            confidence=res.confidence, body=body, title=item.title, url=item.url, labels=labels, close=close,
+            duplicate_of=res.duplicate_of if res.is_duplicate else "",
+            detail={"summary": res.summary, "reasoning": res.reasoning, "candidates": res.candidates,
+                    "suggested_labels": res.suggested_labels},
+            auto=should_auto_publish(policy, "issue_triage", confidence=res.confidence, is_duplicate=res.is_duplicate),
+        )
+        return ""
+
+    def _sync_issues(self, project: dict[str, Any], job: dict[str, Any]) -> str:
+        cfg = project_config(self.root, project)
+        items = project_adapter(project).fetch_issues(TopicClassifier(cfg.topic_rules), state="all", limit=200)
+        with StoreBundle(cfg) as bundle:
+            n = bundle.forums.upsert_many(items)
+        return f"synced {n} issues"
+
+    # ---- publishing -----------------------------------------------------------------
+    def _publish(self, item: dict[str, Any]) -> None:
+        project = self.db.get_project(item["project_id"])
+        result: dict[str, Any] = dict(item["result"] or {})
+        done: list[str] = list(result.get("done", []))
+        try:
+            if not project:
+                raise RuntimeError("project deleted")
+            if project["policy"]["dry_run"]:
+                result["dry_run"] = True
+            else:
+                adapter = project_adapter(project)
+                ref = item["target_ref"]
+                if item["kind"] == "pr_review":
+                    if "review" not in done:
+                        result["review"] = adapter.post_review_body(ref, item["body"], item["verdict"])
+                        done.append("review")
+                else:  # each step is recorded so a retry after a partial failure never double-comments
+                    if item["body"].strip() and "comment" not in done:
+                        result["comment"] = adapter.post_issue_comment(ref, item["body"])
+                        done.append("comment")
+                    if item["labels"] and "labels" not in done:
+                        result["labels"] = adapter.add_issue_labels(ref, item["labels"])
+                        done.append("labels")
+                    if item["close"] and "close" not in done:
+                        result["close"] = adapter.close_issue(ref)
+                        done.append("close")
+            result["done"] = done
+            self.db.finish_outbox(item["id"], result=result)
+            self.db.audit("worker", "publish", f"outbox {item['id']} -> {item['kind']} #{item['target_ref']}")
+        except Exception as exc:
+            log.warning("publish of outbox %s failed: %s", item["id"], exc)
+            result["done"] = done
+            self.db.finish_outbox(item["id"], result=result, error=f"{type(exc).__name__}: {exc}")
