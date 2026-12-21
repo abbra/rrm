@@ -1671,3 +1671,19 @@ def test_queue_item_exposes_the_reviewed_diff(web: Harness) -> None:
     assert s == 200 and r["diff"] == BAD_DIFF and r["truncated"] is False
     web.db.x("UPDATE outbox SET kind='issue_triage' WHERE id=?", (item["id"],))
     assert web.req("GET", f"/api/outbox/{item['id']}/diff")[0] == 404
+
+
+def test_bulk_label_adds_labels_to_pending_items_only(web: Harness) -> None:
+    p = make_project(web)
+    for n in (1, 2):
+        web.hook(p, "pull_request", pr_payload(number=n), f"d{n}")
+    web.drain()
+    a, b = [i["id"] for i in web.req("GET", "/api/outbox?status=pending")[1]["items"]]
+    web.req("POST", f"/api/outbox/{b}/drop")
+    assert web.req("POST", "/api/outbox/bulk", {"ids": [a, b], "action": "label", "add": []})[0] == 400
+    r = web.req("POST", "/api/outbox/bulk", {"ids": [a, b], "action": "label", "add": ["needs-triage", " team-x "]})[1]
+    assert r["updated"] == 1
+    web.req("POST", "/api/outbox/bulk", {"ids": [a], "action": "label", "add": ["team-x"]})
+    got = web.req("GET", f"/api/outbox/{a}")[1]
+    assert got["labels"].count("team-x") == 1 and "needs-triage" in got["labels"] and got["edited"]
+    assert "needs-triage" not in web.req("GET", f"/api/outbox/{b}")[1]["labels"]
