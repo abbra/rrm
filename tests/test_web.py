@@ -2949,3 +2949,25 @@ def test_projects_saved_before_a_policy_key_existed_get_its_default(web: Harness
     loaded = web.db.get_project(p["id"])["policy"]
     assert loaded["poll_minutes"] == 0 and loaded["sla_hours"] == 0
     assert web.worker.poll_due() == 0 and web.worker.check_sla() == 0
+
+
+@pytest.mark.parametrize("fixture", sorted((Path(__file__).parent / "fixtures").glob("web-*.sql")), ids=lambda p: p.stem)
+def test_databases_written_by_older_versions_open_and_work(fixture: Path, tmp_path: Path) -> None:
+    """Fixtures are dumps of state databases created by earlier commits; a new schema or policy key must not break them."""
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    con = sqlite3.connect(path)
+    con.executescript(fixture.read_text())
+    con.commit()
+    con.close()
+    db = WebDB(path)
+    project = db.list_projects()[0]
+    assert project["slug"] == "old" and normalize_policy(project["policy"])  # every stored policy still validates
+    assert project["policy"]["poll_minutes"] == 0 and project["policy"]["sla_hours"] == 0
+    db.save_project({"slug": "old", "name": "Old 2", "forge": "github", "repo": "acme/old"}, project["id"])  # updates keep working
+    assert db.get_project(project["id"])["name"] == "Old 2"
+    assert db.q("SELECT id FROM outbox WHERE project_id = ?", (project["id"],))
+    assert db.check_login("alice", "correct horse battery")
+    db.create_user("bob", "another long password", "viewer")
+    assert db.enqueue_job(project["id"], "pr_review", "8")
