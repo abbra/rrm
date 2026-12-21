@@ -46,7 +46,8 @@ def serve(data_dir: str | Path, *, host: str, port: int, public_url: str = "", w
           backup_dir: str = "", backup_hours: float = 24.0, backup_keep: int = 7, backup_command: str = "", oidc_issuer: str = "", oidc_client_id: str = "",
           oidc_default_role: str = "viewer", oidc_allowed_domain: str = "", oidc_role_claim: str = "",
           oidc_role_map: str = "", ldap_url: str = "", ldap_user_dn: str = "", ldap_starttls: bool = False,
-          ldap_default_role: str = "viewer", ldap_role_map: str = "", ldap_ca_file: str = "") -> int:
+          ldap_default_role: str = "viewer", ldap_role_map: str = "", ldap_ca_file: str = "",
+          scim_token: str = "", scim_default_role: str = "viewer") -> int:
     if bool(tls_cert) != bool(tls_key):
         raise SystemExit("--tls-cert and --tls-key must be given together")
     configure_logging(log_format)
@@ -78,7 +79,8 @@ def serve(data_dir: str | Path, *, host: str, port: int, public_url: str = "", w
     worker = Worker(db, root, retention_days=retention_days, audit_retention_days=audit_retention_days,
                     backup_dir=backup_dir, backup_hours=backup_hours, backup_keep=backup_keep, backup_command=backup_command)
     app = App(db, root, public_url=public_url, secure_cookies=secure_cookies or bool(tls_cert), worker=worker,
-              trusted_proxies=trusted_proxies, oidc=oidc, ldap=ldap,
+              trusted_proxies=trusted_proxies, oidc=oidc, ldap=ldap, scim_default_role=scim_default_role,
+              scim_token=scim_token or os.environ.get("RRM_SCIM_TOKEN", ""),
               metrics_token=metrics_token or os.environ.get("RRM_METRICS_TOKEN", ""))
     server = make_server(app, host, port, tls=(tls_cert, tls_key) if tls_cert else None)
     worker.start(workers)

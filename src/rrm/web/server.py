@@ -29,6 +29,7 @@ from ..models import ReviewFinding, ReviewRecord
 from ..topics import TopicClassifier
 from . import totp
 from .db import OUTBOX_STATUSES, ROLES, WebDB, now_iso
+from . import scim
 from .ldapauth import LDAP, LDAPDenied, LDAPError
 from .oidc import OIDC, OIDCError, STATE_TTL
 from .intake import handle_mail, handle_webhook, replay_webhook
@@ -55,6 +56,9 @@ MAX_STORED_PAYLOAD = 256 << 10  # larger accepted deliveries are logged but cann
 MAX_HOOK_BODY = 25 << 20  # GitHub caps webhook payloads at 25 MB
 COOKIE = "rrm_session"
 LOGIN_WINDOW, LOGIN_MAX_FAILURES = 300, 10
+
+
+SCIM_TYPE = "application/scim+json"
 
 
 class Redirect:
@@ -111,9 +115,16 @@ def _search(text: str, columns: tuple[str, ...]) -> tuple[list[str], list[Any]]:
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, message: str) -> None:
+    def __init__(self, status: int, message: str, scim_type: str = "") -> None:
         super().__init__(message)
-        self.status, self.message = status, message
+        self.status, self.message, self.scim_type = status, message, scim_type
+
+
+class Status:
+    """A JSON result with a status other than 200 (None body: no content)."""
+
+    def __init__(self, status: int, body: Any) -> None:
+        self.status, self.body = status, body
 
 
 def _int(value: str | None, default: int, lo: int = 0, hi: int = 1000) -> int:
@@ -126,7 +137,8 @@ def _int(value: str | None, default: int, lo: int = 0, hi: int = 1000) -> int:
 class App:
     def __init__(self, db: WebDB, root: Path, *, public_url: str = "", secure_cookies: bool = False,
                  worker: Worker | None = None, metrics_token: str = "", trusted_proxies: tuple[str, ...] = (),
-                 oidc: OIDC | None = None, ldap: LDAP | None = None) -> None:
+                 oidc: OIDC | None = None, ldap: LDAP | None = None, scim_token: str = "", scim_default_role: str = "viewer") -> None:
+        self.scim_token, self.scim = scim_token, scim.Users(db, scim_default_role)
         self.oidc = oidc
         self.ldap = ldap
         # X-Forwarded-For is honoured only when the TCP peer is inside one of these networks
@@ -215,6 +227,11 @@ class App:
         r("GET", "/api/stream", self.stream)
         r("GET", "/api/session", self.session, auth=False)
         r("POST", "/api/setup", self.setup, auth=False)
+        for method, handler in (("GET", self.scim_list), ("POST", self.scim_create)):
+            r(method, r"/scim/v2/Users", handler, auth=False)
+        for method, handler in (("GET", self.scim_get), ("PUT", self.scim_replace), ("PATCH", self.scim_patch), ("DELETE", self.scim_delete)):
+            r(method, r"/scim/v2/Users/([^/]+)", handler, auth=False)
+        r("GET", r"/scim/v2/ServiceProviderConfig", lambda c: self._scim(c, lambda: scim.service_provider_config()), auth=False)
         r("GET", "/api/oidc/login", self.oidc_login, auth=False)
         r("GET", "/api/oidc/callback", self.oidc_callback, auth=False)
         r("POST", "/api/login", self.login, auth=False)
@@ -306,6 +323,40 @@ class App:
                 self._streams -= 1
 
         return Stream(self.db, self.closing, release)
+
+    # ---- SCIM: provisioning by an identity provider, authenticated by one static bearer token ----
+    def _scim(self, c: "Request", fn: Any) -> Any:
+        supplied = c.headers.get("Authorization", "").removeprefix("Bearer ")
+        if not self.scim_token:
+            raise ApiError(404, "not found")
+        if not hmac.compare_digest(supplied.encode(), self.scim_token.encode()):
+            raise ApiError(401, "SCIM token required")
+        try:
+            return fn()
+        except scim.ScimError as exc:
+            raise ApiError(exc.status, exc.detail, exc.scim_type) from None
+
+    @property
+    def _base(self) -> str:
+        return self.public_url
+
+    def scim_list(self, c: "Request") -> Any:
+        return self._scim(c, lambda: self.scim.list(c.query, self._base))
+
+    def scim_create(self, c: "Request") -> Any:
+        return self._scim(c, lambda: Status(201, self.scim.create(c.json(), self._base)))
+
+    def scim_get(self, c: "Request", uid: str) -> Any:
+        return self._scim(c, lambda: self.scim.get(uid, self._base))
+
+    def scim_replace(self, c: "Request", uid: str) -> Any:
+        return self._scim(c, lambda: self.scim.replace(uid, c.json(), self._base))
+
+    def scim_patch(self, c: "Request", uid: str) -> Any:
+        return self._scim(c, lambda: self.scim.patch(uid, c.json(), self._base))
+
+    def scim_delete(self, c: "Request", uid: str) -> Any:
+        return self._scim(c, lambda: (self.scim.delete(uid), Status(204, None))[1])
 
     def metrics(self, c: "Request") -> Text:
         # Disabled (404) unless a token is configured: the numbers and project slugs are not public.
@@ -407,8 +458,8 @@ class App:
 
     def _ldap_login(self, c: "Request", username: str, password: str) -> dict[str, Any] | None:
         """Directory sign-in for names that are not local password accounts (a local account is never taken over)."""
-        local = self.db.one("SELECT sso FROM users WHERE username = ?", (username.strip(),))
-        if local and not str(local["sso"] or "").startswith("ldap|"):
+        local = self.db.one("SELECT sso, provisioned FROM users WHERE username = ?", (username.strip().lower(),))
+        if local and not (str(local["sso"] or "").startswith("ldap|") or (local["provisioned"] and not local["sso"])):
             return None
         try:
             dn, groups = self.ldap.authenticate(username, password)  # type: ignore[union-attr]
@@ -1425,19 +1476,26 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(result, Text):
                     extra = {"Content-Disposition": f'attachment; filename="{result.filename}"'} if result.filename else None
                     return self._send(200, result.body, result.content_type, extra)
+                if isinstance(result, Status):
+                    return self._send(result.status, json.dumps(result.body).encode() if result.body is not None else b"", SCIM_TYPE)
+                if req.path.startswith("/scim/"):
+                    return self._send(200, json.dumps(result).encode(), SCIM_TYPE)
                 return self._json(200, result, req.set_cookie)
             if allowed_methods:
                 raise ApiError(405, "method not allowed")
             raise ApiError(404, "not found")
         except ApiError as exc:
-            self._json(exc.status, {"error": exc.message})
+            if req.path.startswith("/scim/"):
+                self._send(exc.status, json.dumps(scim.error_body(exc.status, exc.message, exc.scim_type)).encode(), SCIM_TYPE)
+            else:
+                self._json(exc.status, {"error": exc.message})
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception:
             log.exception("unhandled error for %s %s", self.command, self.path)
             self._json(500, {"error": "internal server error"})
 
-    do_GET = do_POST = do_PUT = do_DELETE = do_HEAD = _dispatch
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = _dispatch
 
 
 def make_server(app: App, host: str = "127.0.0.1", port: int = 8080, *, tls: tuple[str, str] | None = None) -> ThreadingHTTPServer:

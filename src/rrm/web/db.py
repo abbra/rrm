@@ -30,7 +30,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, pw_hash TEXT NOT NULL, created_at TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'admin', totp_secret TEXT NOT NULL DEFAULT '', totp_pending TEXT NOT NULL DEFAULT '',
-    totp_last INTEGER NOT NULL DEFAULT 0, sso TEXT NOT NULL DEFAULT '');
+    totp_last INTEGER NOT NULL DEFAULT 0, sso TEXT NOT NULL DEFAULT '',
+    active INTEGER NOT NULL DEFAULT 1, provisioned INTEGER NOT NULL DEFAULT 0, external_id TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS oidc_states (state TEXT PRIMARY KEY, nonce TEXT NOT NULL, verifier TEXT NOT NULL, expires REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS api_tokens (
     id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, name TEXT NOT NULL,
@@ -145,6 +146,9 @@ class WebDB:
         if "totp_secret" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(users)")}:
             for col, typ in (("totp_secret", "TEXT NOT NULL DEFAULT ''"), ("totp_pending", "TEXT NOT NULL DEFAULT ''"),
                              ("totp_last", "INTEGER NOT NULL DEFAULT 0")):
+                self.conn.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
+        for col, typ in (('active', 'INTEGER NOT NULL DEFAULT 1'), ('provisioned', 'INTEGER NOT NULL DEFAULT 0'), ('external_id', "TEXT NOT NULL DEFAULT ''")):
+            if col not in {r["name"] for r in self.conn.execute("PRAGMA table_info(users)")}:
                 self.conn.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
         if "sso" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(users)")}:
             self.conn.execute("ALTER TABLE users ADD COLUMN sso TEXT NOT NULL DEFAULT ''")
@@ -289,7 +293,13 @@ class WebDB:
         """The account linked to this issuer|subject, created on first sign-in. A local account is never taken over.
         With `sync_role` the issuer's group mapping decides the role at every sign-in."""
         u = self.one("SELECT * FROM users WHERE sso = ?", (subject,))
+        if not u:  # an account that SCIM provisioned ahead of the first sign-in
+            u = self.one("SELECT * FROM users WHERE username = ? AND provisioned = 1 AND sso = ''", (username,))
+            if u:
+                self.x("UPDATE users SET sso = ? WHERE id = ?", (subject, u["id"]))
         if u:
+            if not u["active"]:
+                raise ValueError("this account is deactivated")
             if sync_role and u["role"] != role:
                 self.x("UPDATE users SET role = ? WHERE id = ?", (role, u["id"]))
                 u = self.one("SELECT * FROM users WHERE id = ?", (u["id"],))
@@ -304,7 +314,7 @@ class WebDB:
         row = self.one("SELECT * FROM users WHERE username = ?", (username.strip(),))
         # Verify against a dummy hash for unknown users so timing does not reveal existence.
         ok = verify_password(password, row["pw_hash"] if row else "scrypt$00$00")
-        return row if row and ok else None
+        return row if row and ok and row["active"] else None
 
     def set_password(self, user_id: int, password: str) -> None:
         if len(password) < 8:
@@ -342,7 +352,7 @@ class WebDB:
         if not token:
             return None
         return self.one(
-            "SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?",
+            "SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ? AND u.active = 1",
             (_token_hash(token), datetime.now(timezone.utc).isoformat()),
         )
 
@@ -458,7 +468,7 @@ class WebDB:
         return self.x("DELETE FROM api_tokens WHERE id = ? AND user_id = ?", (token_id, user_id)).rowcount > 0
 
     def token_user(self, token: str) -> dict[str, Any] | None:
-        row = self.one("SELECT u.*, t.id AS token_id FROM api_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?",
+        row = self.one("SELECT u.*, t.id AS token_id FROM api_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ? AND u.active = 1",
                        (_token_hash(token),))
         if row:
             self.x("UPDATE api_tokens SET last_used_at = ? WHERE id = ?", (now_iso(), row["token_id"]))

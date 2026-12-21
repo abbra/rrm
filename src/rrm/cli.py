@@ -278,6 +278,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--oidc-default-role", choices=("viewer", "approver", "admin"), default="viewer", help="Role of users created at first sign-in")
     p_ws.add_argument("--oidc-role-claim", default="", help="ID-token claim that lists the user's groups (e.g. groups); the role is then re-evaluated at every sign-in")
     p_ws.add_argument("--oidc-role-map", default="", help="group=role pairs, comma-separated (e.g. rrm-admins=admin,devs=approver); highest match wins")
+    p_ws.add_argument("--scim-token", default="", help="Enable SCIM 2.0 user provisioning at /scim/v2 for this bearer token; also $RRM_SCIM_TOKEN")
+    p_ws.add_argument("--scim-default-role", choices=("viewer", "approver", "admin"), default="viewer")
     p_ws.add_argument("--ldap-url", default="", help="Enable LDAP sign-in (ldaps://host or ldap://host with --ldap-starttls)")
     p_ws.add_argument("--ldap-user-dn", default="", help="User DN template, e.g. uid={user},ou=people,dc=example,dc=org")
     p_ws.add_argument("--ldap-starttls", action="store_true")
@@ -367,7 +369,8 @@ def _run(args: argparse.Namespace) -> int:
                      oidc_default_role=args.oidc_default_role, oidc_allowed_domain=args.oidc_allowed_domain,
                      oidc_role_claim=args.oidc_role_claim, oidc_role_map=args.oidc_role_map,
                      ldap_url=args.ldap_url, ldap_user_dn=args.ldap_user_dn, ldap_starttls=args.ldap_starttls,
-                     ldap_default_role=args.ldap_default_role, ldap_role_map=args.ldap_role_map, ldap_ca_file=args.ldap_ca_file)
+                     ldap_default_role=args.ldap_default_role, ldap_role_map=args.ldap_role_map, ldap_ca_file=args.ldap_ca_file,
+                     scim_token=args.scim_token, scim_default_role=args.scim_default_role)
 
     if args.command == "db" and args.db_cmd == "inspect":
         _print_json(inspect_database(args.db_path))
