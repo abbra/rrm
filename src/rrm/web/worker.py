@@ -17,6 +17,7 @@ from ..reviewer import ReviewEngine
 from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
 from .db import MAX_ATTEMPTS, WebDB, now_iso
+from .metrics import TimedLLM, Timings
 from .notify import Notifier
 from .policy import effective_verdict, should_auto_publish
 from .triage import issue_to_forum_item, triage_comment, triage_issue
@@ -79,6 +80,7 @@ class Worker:
         self.cleanup_interval, self._next_cleanup = cleanup_interval, 0.0
         self._cleanup_lock = threading.Lock()
         self.notifier = Notifier(db)
+        self.timings = Timings()
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
 
@@ -174,8 +176,12 @@ class Worker:
         return False
 
     # ---- jobs -----------------------------------------------------------------------
+    def _llm(self, project: dict[str, Any]) -> TimedLLM:
+        return TimedLLM(project_llm(project), self.timings, project["slug"])
+
     def _run_job(self, job: dict[str, Any]) -> None:
         project = self.db.get_project(job["project_id"])
+        t0, outcome = time.monotonic(), "done"
         handler = {"review_pr": self._review_pr, "triage_issue": self._triage_issue,
                    "ingest_issue": self._ingest_issue, "sync_issues": self._sync_issues}.get(job["kind"])
         try:
@@ -186,15 +192,20 @@ class Worker:
             if note:
                 self.db.x("UPDATE jobs SET error=? WHERE id=?", (note, job["id"]))
         except JobSkipped as exc:
+            outcome = "skipped"
             self.db.finish_job(job["id"])
             self.db.x("UPDATE jobs SET error=? WHERE id=?", (str(exc), job["id"]))
         except Exception as exc:
+            outcome = "failed"
             log.warning("job %s (%s) failed: %s", job["id"], job["kind"], exc)
             retry = 30 * job["attempts"] if job["attempts"] < MAX_ATTEMPTS else None
             self.db.finish_job(job["id"], f"{type(exc).__name__}: {exc}", retry_in=retry)
             if retry is None and project:
                 self.notifier.emit("job_failed", project, f"[{project['slug']}] {job['kind']} {job['ref']} failed",
                                    f"{type(exc).__name__}: {exc}", {"job_id": job["id"], "ref": job["ref"]})
+        finally:
+            if project:
+                self.timings.job(project["slug"], job["kind"], outcome, time.monotonic() - t0)
 
     def _queue(self, project: dict[str, Any], job: dict[str, Any], kind: str, ref: str, *, verdict: str = "",
                confidence: float | None = None, body: str, title: str, url: str, labels: list[str] | None = None,
@@ -220,7 +231,7 @@ class Worker:
         if len(submission.diff_text.encode()) > policy["max_diff_bytes"]:
             raise JobSkipped(f"diff larger than max_diff_bytes ({policy['max_diff_bytes']})")
         with StoreBundle(cfg) as bundle:
-            record = ReviewEngine(bundle, project_llm(project)).review(
+            record = ReviewEngine(bundle, self._llm(project)).review(
                 submission, mode=policy["review_mode"], window_days=policy["window_days"])
         verdict = effective_verdict(policy, record.verdict)
         record = dataclasses.replace(record, verdict=verdict)
@@ -262,7 +273,7 @@ class Worker:
         if item.status == "closed":
             raise JobSkipped("issue already closed")
         with StoreBundle(cfg) as bundle:
-            res = triage_issue(bundle, project_llm(project), item, threshold=policy["duplicate_threshold"],
+            res = triage_issue(bundle, self._llm(project), item, threshold=policy["duplicate_threshold"],
                                use_topic_labels=policy["triage_labels"])
             bundle.forums.upsert_many([item])  # remember it only after matching so it cannot match itself
             history = self._history_labels(bundle, item) if policy["labels_from_history"] else []

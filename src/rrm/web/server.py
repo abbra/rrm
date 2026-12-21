@@ -206,7 +206,7 @@ class App:
         supplied = c.headers.get("Authorization", "").removeprefix("Bearer ")
         if not hmac.compare_digest(supplied.encode(), self.metrics_token.encode()):
             raise ApiError(401, "metrics token required")
-        return Text(render_metrics(self.db, self.webhook_counts), CONTENT_TYPE)
+        return Text(render_metrics(self.db, self.webhook_counts, self.worker.timings if self.worker else None), CONTENT_TYPE)
 
     # ---- auth -----------------------------------------------------------------------
     def session(self, c: "Request") -> dict[str, Any]:

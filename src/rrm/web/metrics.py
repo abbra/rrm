@@ -4,8 +4,10 @@ webhook counters live in memory (they restart from 0 with the process, which Pro
 from __future__ import annotations
 
 import threading
+import time
 from collections import Counter
 from datetime import datetime, timezone
+from typing import Any
 
 from .db import OUTBOX_STATUSES, WebDB
 
@@ -28,6 +30,50 @@ class WebhookCounters:
             return dict(self._n)
 
 
+class Timings:
+    """In-memory (count, seconds) sums for finished jobs and LLM calls; average = rate(sum)/rate(count)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.jobs: dict[tuple[str, str, str], list[float]] = {}
+        self.llm: dict[tuple[str, str], list[float]] = {}
+
+    def _add(self, table: dict[Any, list[float]], key: Any, seconds: float) -> None:
+        with self._lock:
+            n = table.setdefault(key, [0, 0.0])
+            n[0] += 1
+            n[1] += seconds
+
+    def job(self, project: str, kind: str, outcome: str, seconds: float) -> None:
+        self._add(self.jobs, (project, kind, outcome), seconds)
+
+    def llm_call(self, project: str, outcome: str, seconds: float) -> None:
+        self._add(self.llm, (project, outcome), seconds)
+
+    def snapshot(self) -> tuple[dict[tuple[str, str, str], list[float]], dict[tuple[str, str], list[float]]]:
+        with self._lock:
+            return {k: list(v) for k, v in self.jobs.items()}, {k: list(v) for k, v in self.llm.items()}
+
+
+class TimedLLM:
+    """Wraps an LLM client so every chat() call is counted and timed under `project`."""
+
+    def __init__(self, inner: Any, timings: Timings, project: str) -> None:
+        self._inner, self._timings, self._project = inner, timings, project
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def chat(self, *args: Any, **kwargs: Any) -> Any:
+        t0, outcome = time.monotonic(), "error"
+        try:
+            res = self._inner.chat(*args, **kwargs)
+            outcome = "ok"
+            return res
+        finally:
+            self._timings.llm_call(self._project, outcome, time.monotonic() - t0)
+
+
 def _esc(v: str) -> str:
     return v.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
@@ -39,7 +85,7 @@ def _family(out: list[str], name: str, kind: str, help_: str, samples: list[tupl
         out.append(f"{name}{{{lbl}}} {value:g}" if lbl else f"{name} {value:g}")
 
 
-def render(db: WebDB, counters: WebhookCounters) -> str:
+def render(db: WebDB, counters: WebhookCounters, timings: Timings | None = None) -> str:
     slugs = {p["id"]: p["slug"] for p in db.q("SELECT id, slug FROM projects ORDER BY id")}
 
     def grouped(table: str, statuses: tuple[str, ...]) -> list[tuple[dict[str, str], float]]:
@@ -64,4 +110,13 @@ def render(db: WebDB, counters: WebhookCounters) -> str:
     pairs += [k for k in seen if k not in pairs]  # e.g. a project deleted since the delivery
     _family(out, "rrm_webhook_deliveries_total", "counter", "Webhook deliveries by project and outcome since start.",
             [({"project": s, "outcome": o}, seen.get((s, o), 0)) for s, o in pairs])
+    if timings:
+        jobs, llm = timings.snapshot()
+        for fam, help_, table, names in (
+            ("rrm_job_duration_seconds", "Job runtime by project, kind and outcome since start.", jobs, ("project", "kind", "outcome")),
+            ("rrm_llm_call_duration_seconds", "LLM chat calls by project and outcome since start.", llm, ("project", "outcome")),
+        ):
+            for suffix in ("count", "sum"):
+                _family(out, f"{fam}_{suffix}", "counter", help_,
+                        [(dict(zip(names, k)), v[0 if suffix == "count" else 1]) for k, v in sorted(table.items())])
     return "\n".join(out) + "\n"
