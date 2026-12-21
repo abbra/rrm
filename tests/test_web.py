@@ -3510,3 +3510,21 @@ def test_jira_and_linear_channels_create_tickets(web: Harness, monkeypatch) -> N
     assert web.req("POST", "/api/channels", {**ok, "name": "j3", "target": "https://x.atlassian.net/OPS", "secret": "nocolon"})[0] == 400
     assert web.req("POST", "/api/channels", {"kind": "linear", "name": "l", "events": ["escalated"], "target": "team-0123456789"})[0] == 400  # no key
     assert web.req("POST", "/api/channels", {"kind": "linear", "name": "l", "events": ["escalated"], "target": "team-0123456789", "secret": "k"})[0] == 200
+
+
+def test_cli_client_lists_and_decides_queue_items_with_an_api_token(web: Harness) -> None:
+    import argparse
+    from rrm.web import client
+    p = make_project(web)
+    web.hook(p, "pull_request", pr_payload(1), "c1")
+    web.drain()
+    token = web.req("POST", "/api/me/tokens", {"name": "cli"})[1]["token"]
+    ns = lambda cmd, **kw: argparse.Namespace(web_cmd=cmd, url=web.base, token=token, status="pending", id=0, **kw)  # noqa: E731
+    out = client.run(ns("queue"))
+    oid = int(out.split("\t")[0])
+    assert "pull_request" in out or "pr_review" in out
+    assert json.loads(client.run(argparse.Namespace(**{**vars(ns("show")), "id": oid})))["id"] == oid
+    assert client.run(argparse.Namespace(**{**vars(ns("drop")), "id": oid})) == f"#{oid}: dropped"
+    assert client.run(ns("queue")) == "(empty)"
+    with pytest.raises(ValueError, match="HTTP 401"):
+        client.run(argparse.Namespace(**{**vars(ns("queue")), "token": "rrm_nope"}))
