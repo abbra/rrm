@@ -13,7 +13,7 @@ from .worker import Worker
 
 
 def serve(data_dir: str | Path, *, host: str, port: int, public_url: str = "", workers: int = 1,
-          secure_cookies: bool = False, admin_user: str = "") -> int:
+          secure_cookies: bool = False, admin_user: str = "", metrics_token: str = "") -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     root = Path(data_dir)
     db = WebDB(root / "web.db")
@@ -22,7 +22,8 @@ def serve(data_dir: str | Path, *, host: str, port: int, public_url: str = "", w
         db.create_user(admin_user, password)
         logging.getLogger("rrm.web").info("created admin user %r from --admin-user/RRM_ADMIN_PASSWORD", admin_user)
     worker = Worker(db, root)
-    app = App(db, root, public_url=public_url, secure_cookies=secure_cookies, worker=worker)
+    app = App(db, root, public_url=public_url, secure_cookies=secure_cookies, worker=worker,
+              metrics_token=metrics_token or os.environ.get("RRM_METRICS_TOKEN", ""))
     server = make_server(app, host, port)
     worker.start(workers)
     if app.setup_token:

@@ -264,6 +264,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--public-url", default="", help="External base URL shown in webhook instructions")
     p_ws.add_argument("--workers", type=int, default=1, help="Background worker threads")
     p_ws.add_argument("--secure-cookies", action="store_true", help="Mark the session cookie Secure (set when behind HTTPS)")
+    p_ws.add_argument("--metrics-token", default="", help="Enable GET /metrics (Prometheus) for this bearer token; also $RRM_METRICS_TOKEN")
     p_ws.add_argument("--admin-user", default="", help="Create this admin on first start with the password from $RRM_ADMIN_PASSWORD")
 
     return parser
@@ -292,7 +293,8 @@ def _run(args: argparse.Namespace) -> int:
         from .web.serve import serve  # noqa: PLC0415  (keeps CLI start-up light)
 
         return serve(args.data_dir, host=args.host, port=args.port, public_url=args.public_url,
-                     workers=args.workers, secure_cookies=args.secure_cookies, admin_user=args.admin_user)
+                     workers=args.workers, secure_cookies=args.secure_cookies, admin_user=args.admin_user,
+                     metrics_token=args.metrics_token)
 
     if args.command == "db" and args.db_cmd == "inspect":
         _print_json(inspect_database(args.db_path))

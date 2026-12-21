@@ -28,6 +28,8 @@ Then add a webhook on the forge pointing to `<public-url>/hooks/<slug>` with the
 
 `GET /healthz` answers without authentication (the Containerfile's `HEALTHCHECK` uses it). *Jobs & events → Deliveries* lists every webhook HTTP delivery per project, including rejected ones (bad signature, malformed or oversized body) and redeliveries, with outcome, HTTP status, reason and source IP. Payloads are not stored; the newest 500 per project are kept.
 
+`GET /metrics` (Prometheus text format) is **off** unless you set `--metrics-token` or `RRM_METRICS_TOKEN`; scrapers must send `Authorization: Bearer <token>`. It exports `rrm_projects`, `rrm_queue_depth`, `rrm_oldest_queued_job_age_seconds`, `rrm_jobs{project,status}`, `rrm_outbox_items{project,status}` (gauges read from the database) and `rrm_webhook_deliveries_total{project,outcome}` (a counter kept in memory, so it restarts at 0 with the process).
+
 ## Flow
 
 ```

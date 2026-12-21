@@ -19,6 +19,7 @@ from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
 from .db import OUTBOX_STATUSES, WebDB, now_iso
 from .intake import handle_webhook
+from .metrics import CONTENT_TYPE, WebhookCounters, render as render_metrics
 from .webhooks import WebhookError, delivery_meta
 from .worker import Worker, project_adapter, project_config
 
@@ -30,6 +31,13 @@ MAX_API_BODY = 1 << 20
 MAX_HOOK_BODY = 25 << 20  # GitHub caps webhook payloads at 25 MB
 COOKIE = "rrm_session"
 LOGIN_WINDOW, LOGIN_MAX_FAILURES = 300, 10
+
+
+class Text:
+    """Non-JSON response body."""
+
+    def __init__(self, body: str, content_type: str) -> None:
+        self.body, self.content_type = body.encode(), content_type
 
 
 class ApiError(Exception):
@@ -47,9 +55,10 @@ def _int(value: str | None, default: int, lo: int = 0, hi: int = 1000) -> int:
 
 class App:
     def __init__(self, db: WebDB, root: Path, *, public_url: str = "", secure_cookies: bool = False,
-                 worker: Worker | None = None) -> None:
+                 worker: Worker | None = None, metrics_token: str = "") -> None:
         self.db, self.root, self.public_url = db, Path(root), public_url.rstrip("/")
         self.secure_cookies, self.worker = secure_cookies, worker
+        self.metrics_token, self.webhook_counts = metrics_token, WebhookCounters()
         self.setup_token = secrets.token_urlsafe(16) if db.user_count() == 0 else ""
         self._failures: dict[str, list[float]] = {}
         self._lock = threading.Lock()
@@ -106,6 +115,7 @@ class App:
     def _register(self) -> None:
         r = self.route
         r("GET", "/healthz", lambda c: {"ok": True}, auth=False)
+        r("GET", "/metrics", self.metrics, auth=False)
         r("GET", "/api/session", self.session, auth=False)
         r("POST", "/api/setup", self.setup, auth=False)
         r("POST", "/api/login", self.login, auth=False)
@@ -136,6 +146,15 @@ class App:
         r("POST", "/api/password", self.password)
         r("GET", "/api/audit", self.audit_list)
         r("POST", r"/hooks/([a-z0-9-]+)", self.webhook, auth=False)
+
+    def metrics(self, c: "Request") -> Text:
+        # Disabled (404) unless a token is configured: the numbers and project slugs are not public.
+        if not self.metrics_token:
+            raise ApiError(404, "not found")
+        supplied = c.headers.get("Authorization", "").removeprefix("Bearer ")
+        if not hmac.compare_digest(supplied.encode(), self.metrics_token.encode()):
+            raise ApiError(401, "metrics token required")
+        return Text(render_metrics(self.db, self.webhook_counts), CONTENT_TYPE)
 
     # ---- auth -----------------------------------------------------------------------
     def session(self, c: "Request") -> dict[str, Any]:
@@ -386,8 +405,10 @@ class App:
             status, msg = exc.status, str(exc) if isinstance(exc, WebhookError) else exc.message
             log.warning("webhook for %s rejected: %s", slug, msg)
             self.db.log_delivery(p["id"], delivery, event, "rejected", status, msg, c.ip, size)
+            self.webhook_counts.inc(slug, "rejected")
             raise ApiError(status, msg) from None
         self.db.log_delivery(p["id"], delivery, event, result["status"], 200, result.get("reason", ""), c.ip, size)
+        self.webhook_counts.inc(slug, result["status"])
         return result
 
     def deliveries_list(self, c: "Request") -> dict[str, Any]:
@@ -484,6 +505,8 @@ class Handler(BaseHTTPRequestHandler):
                 if self.command != "GET" and req.path.startswith("/api/") and req.headers.get("X-Requested-With") != "rrm":
                     raise ApiError(403, "missing X-Requested-With header")  # CSRF guard; SameSite=Strict is the first layer
                 result = fn(req, *m.groups())
+                if isinstance(result, Text):
+                    return self._send(200, result.body, result.content_type)
                 return self._json(200, result, req.set_cookie)
             if allowed_methods:
                 raise ApiError(405, "method not allowed")
