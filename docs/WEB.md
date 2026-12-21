@@ -436,3 +436,7 @@ With the policy switch `suggested_changes`, the reviewer is asked to end a findi
 ## Second opinion
 
 Setting the policy `second_model` (another model name on the project's provider and key) reviews each PR twice. A finding is kept only when the second review reports one in the same file and category; the verdict is the milder of the two; findings the second model did not confirm are listed in the item's detail and the item is never auto-published. Costs twice the LLM calls (the budget counts both). The first review is the one stored in the review memory; the second is not persisted.
+
+## Pull request labels
+
+`pr_label_rules` (`label:glob|glob`, for example `area/docs:docs/*|*.md`) labels a PR with every rule that matches at least one changed file, when its review is published. Supported on GitHub, GitLab and Forgejo; a forge that refuses the label does not fail the publish (the reason is stored as `labels_error` on the result). Issues keep their separate model-suggested labels (`triage_labels`, constrained by `label_vocabulary`, plus `priority_rules`). Labels are not created for you: the forge must already know them (GitHub creates unknown ones, GitLab does too, Forgejo requires them to exist).

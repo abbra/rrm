@@ -50,6 +50,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "daily_llm_calls": None,  # None: unlimited; else LLM calls per UTC day, then jobs wait for midnight
     "daily_llm_tokens": None,
     "sla_hours": 0,
+    "pr_label_rules": [],  # "label:glob|glob": a PR touching a matching file gets the label when its review is published
     "second_model": "",  # model name (same provider and key) that reviews again; only findings both agree on are kept
     "suggested_changes": False,  # ask for one-click ```suggestion fixes on line comments (GitHub, GitLab; Forgejo shows them as code)
     "repo_context": False,  # also show the model the changed files as they are at the PR head (and likely test files)
@@ -142,7 +143,7 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:
             raise ValueError(f"policy.{key} must be a number between 0 and 1")
         out[key] = float(v)
-    for key in ("ignore_authors", "ignore_labels", "skip_paths", "manual_paths", "ignore_patterns", "cross_project_duplicates", "mail_reply_cc", "priority_rules", "allowed_verdicts", "auto_publish_verdicts", "label_vocabulary"):
+    for key in ("ignore_authors", "ignore_labels", "skip_paths", "manual_paths", "ignore_patterns", "cross_project_duplicates", "mail_reply_cc", "priority_rules", "pr_label_rules", "allowed_verdicts", "auto_publish_verdicts", "label_vocabulary"):
         out[key] = _str_list(out[key], key)
     for key in ("allowed_verdicts", "auto_publish_verdicts"):
         bad = [v for v in out[key] if v not in VERDICTS]
@@ -186,10 +187,11 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     for key in ("stale_close_message", "spam_label"):
         if not isinstance(out[key], str) or not out[key].strip():
             raise ValueError(f"policy.{key} must be a non-empty string")
-    for rule in out["priority_rules"]:
-        label, _, words = rule.partition(":")
-        if not label.strip() or not [w for w in words.split("|") if w.strip()]:
-            raise ValueError(f"policy.priority_rules entry {rule!r} must look like label:keyword|keyword")
+    for key, shape in (("priority_rules", "label:keyword|keyword"), ("pr_label_rules", "label:glob|glob")):
+        for rule in out[key]:
+            label, _, words = rule.partition(":")
+            if not label.strip() or not [w for w in words.split("|") if w.strip()]:
+                raise ValueError(f"policy.{key} entry {rule!r} must look like {shape}")
     return out
 
 
@@ -219,6 +221,16 @@ def path_guidelines(rules: str, paths: list[str]) -> str:
         if text.strip() and any(fnmatch.fnmatchcase(p, glob.strip()) for p in paths):
             out.append(f"- For changes under {glob.strip()}: {text.strip()}")
     return "\n".join(out)
+
+
+def pr_labels(rules: list[str], paths: list[str]) -> list[str]:
+    """Labels of the `label:glob|glob` rules that match at least one changed file, in rule order."""
+    out: list[str] = []
+    for rule in rules:
+        label, _, globs = rule.partition(":")
+        if label.strip() not in out and any(matches_any(p, [g.strip() for g in globs.split("|") if g.strip()]) for p in paths):
+            out.append(label.strip())
+    return out
 
 
 def matches_any(path: str, globs: list[str]) -> bool:

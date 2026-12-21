@@ -28,7 +28,7 @@ from .notify import Notifier
 from .inline import inline_comments
 from .routing import check_linked_issues, linked_issues, memory_note, reviewers_note, similar_prs, suggest_reviewers
 from .. import injection
-from .policy import dismissed_patterns, effective_verdict, filter_findings, matches_any, path_guidelines, should_auto_publish
+from .policy import dismissed_patterns, effective_verdict, filter_findings, matches_any, path_guidelines, pr_labels, should_auto_publish
 from .budget import BudgetExceeded
 from .github_app import installation_token
 from .triage import issue_to_forum_item, looks_like_spam, priority_label, triage_comment, triage_issue
@@ -540,7 +540,7 @@ class Worker:
         notes = (memory_note(issues, related) + reviewers_note(suggested) + hygiene.note(problems) + hygiene.ci_note(ci) + hygiene.linked_note(link_problems)
                  + (f"\n\n_Left out because admins keep dismissing them: {', '.join(sorted(muted))}._" if muted else ""))
         self._queue(
-            project, job, "pr_review", job["ref"], verdict=verdict, body=format_review_markdown(record) + notes,
+            project, job, "pr_review", job["ref"], verdict=verdict, body=format_review_markdown(record) + notes, labels=pr_labels(policy["pr_label_rules"], files),
             title=submission.title, url=submission.url,
             detail={"review_id": record.review_id, "summary": record.summary, "file_hashes": file_hashes, "carried_over": len(carried),
                     "findings": [dataclasses.asdict(f) for f in record.findings], "inline": inline_comments(record.findings, submission.diff_text) if policy["inline_comments"] else [],
@@ -672,6 +672,12 @@ class Worker:
                         else:
                             result["review"] = adapter.post_review_body(ref, item["body"], item["verdict"])
                         done.append("review")
+                    if item["labels"] and "labels" not in done:
+                        try:
+                            result["labels"] = adapter.add_pr_labels(ref, item["labels"])
+                        except Exception as exc:  # the review is out; a label the forge refuses is not worth a retry loop
+                            result["labels_error"] = f"{type(exc).__name__}: {exc}"
+                        done.append("labels")
                     who = [s["handle"] for s in (item["detail"] or {}).get("suggested_reviewers", [])]
                     if project["policy"]["assign_reviewers"] and who and "reviewers" not in done:
                         try:

@@ -220,6 +220,9 @@ class ForgeAdapter:
     def add_issue_labels(self, issue_id: str, labels: list[str]) -> dict[str, Any]:
         raise NotImplementedError
 
+    def add_pr_labels(self, pr_id: str, labels: list[str]) -> dict[str, Any]:
+        raise ForgeUnsupported(f"{type(self).__name__} cannot label pull requests")
+
     def close_issue(self, issue_id: str) -> dict[str, Any]:
         raise NotImplementedError
 
@@ -496,6 +499,8 @@ class GitHubForgeAdapter(ForgeAdapter):
         _http_json(self._issue_api(issue_id, "/labels"), self._api_headers(), method="POST", payload={"labels": labels})
         return {"forge": "github", "via": "rest", "issue_id": issue_id, "labels": labels}
 
+    add_pr_labels = add_issue_labels  # a GitHub pull request is an issue for labelling
+
     def request_reviewers(self, pr_id: str, handles: list[str]) -> dict[str, Any]:
         _http_json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/requested_reviewers", self._api_headers(),
                    method="POST", payload={"reviewers": handles})
@@ -715,6 +720,11 @@ class GitLabForgeAdapter(ForgeAdapter):
     def add_issue_labels(self, issue_id: str, labels: list[str]) -> dict[str, Any]:
         _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"add_labels": ",".join(labels)})
         return {"forge": "gitlab", "via": "rest", "issue_id": issue_id, "labels": labels}
+
+    def add_pr_labels(self, pr_id: str, labels: list[str]) -> dict[str, Any]:
+        proj = urllib.parse.quote(self.repo, safe="")
+        _http_json(f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}", self._api_headers(), method="PUT", payload={"add_labels": ",".join(labels)})
+        return {"forge": "gitlab", "via": "rest", "pr_id": pr_id, "labels": labels}
 
     def request_reviewers(self, pr_id: str, handles: list[str]) -> dict[str, Any]:
         proj = urllib.parse.quote(self.repo, safe="")
@@ -978,6 +988,8 @@ class ForgejoForgeAdapter(ForgeAdapter):
     def add_issue_labels(self, issue_id: str, labels: list[str]) -> dict[str, Any]:
         _http_json(self._issue_api(issue_id, "/labels"), self._api_headers(), method="POST", payload={"labels": labels})
         return {"forge": "forgejo", "via": "rest", "issue_id": issue_id, "labels": labels}
+
+    add_pr_labels = add_issue_labels
 
     def request_reviewers(self, pr_id: str, handles: list[str]) -> dict[str, Any]:
         _http_json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/requested_reviewers", self._api_headers(),
