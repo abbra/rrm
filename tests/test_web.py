@@ -67,8 +67,8 @@ class FakeAdapter:
 class Harness:
     def __init__(self, tmp: Path) -> None:
         self.db = WebDB(tmp / "web.db")
-        self.app = App(self.db, tmp)
         self.worker = Worker(self.db, tmp)
+        self.app = App(self.db, tmp, worker=self.worker)
         self.srv = make_server(self.app, "127.0.0.1", 0)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
@@ -469,7 +469,7 @@ def test_purge_removes_only_old_finished_rows(tmp_path: Path) -> None:
 
     assert db.purge(retention_days=0, audit_retention_days=30)["audit"] == 1  # only the 500-day-old entry
     assert [r["action"] for r in db.q("SELECT action FROM audit")] == ["act1"]
-    assert db.purge(0, 0).keys() == {"sessions"}  # zero disables everything but expired sessions
+    assert not any(db.purge(0, 0).values())  # zero disables everything (no expired sessions here either)
     db.close()
 
 
@@ -490,3 +490,51 @@ def test_worker_cleanup_runs_on_schedule_and_audits(tmp_path: Path) -> None:
     w._maybe_cleanup()
     assert not db.one("SELECT 1 FROM events WHERE delivery_id='late'")
     db.close()
+
+
+def test_project_retention_overrides_server_default(tmp_path: Path) -> None:
+    db = WebDB(tmp_path / "web.db")
+    ids = {name: db.save_project({"slug": name, "forge": "github", "repo": "a/b", "policy": pol}, None)
+           for name, pol in (("short", {"retention_days": 10}), ("inherit", {}), ("forever", {"retention_days": 0}))}
+    for pid in ids.values():
+        for age in (20, 1000):
+            db.x("INSERT INTO events(project_id, delivery_id, kind, status, received_at) VALUES (?,?,?,?,?)",
+                 (pid, f"e{age}", "issue", "queued", _ago(age)))
+    n = db.purge(retention_days=30, audit_retention_days=0)
+    left = {name: sorted(r["delivery_id"] for r in db.q("SELECT delivery_id FROM events WHERE project_id=?", (pid,)))
+            for name, pid in ids.items()}
+    assert left == {"short": [], "inherit": ["e20"], "forever": ["e1000", "e20"]}
+    assert n["events"] == 3
+    # an override applies even when the server default keeps everything
+    assert db.purge(retention_days=0, audit_retention_days=0)["events"] == 0
+    db.x("UPDATE events SET received_at=? WHERE project_id=?", (_ago(50), ids["inherit"]))
+    db.save_project({"policy": {"retention_days": 7}}, ids["inherit"])
+    assert db.purge(retention_days=0, audit_retention_days=0)["events"] == 1
+    db.close()
+
+
+def test_retention_policy_validation(web: Harness) -> None:
+    for bad in (-1, "7", 1.5, True, 40000):
+        status, err = web.req("POST", "/api/projects", {"slug": "r", "forge": "github", "repo": "a/b",
+                                                        "policy": {"retention_days": bad}})
+        assert status == 400 and "retention_days" in err["error"], bad
+    status, p = web.req("POST", "/api/projects", {"slug": "r", "forge": "github", "repo": "a/b", "policy": {"retention_days": 14}})
+    assert status == 200 and p["policy"]["retention_days"] == 14
+    _, p = web.req("PUT", f"/api/projects/{p['id']}", {"policy": {"retention_days": None}})  # back to the server default
+    assert p["policy"]["retention_days"] is None
+
+
+def test_cleanup_now_endpoint(web: Harness) -> None:
+    p = make_project(web, retention_days=30)
+    web.db.x("INSERT INTO events(project_id, delivery_id, kind, status, received_at) VALUES (?,?,?,?,?)",
+             (p["id"], "old", "issue", "queued", _ago(90)))
+    assert web.req("POST", "/api/maintenance/cleanup", csrf=False)[0] == 403
+    status, out = web.req("POST", "/api/maintenance/cleanup")
+    assert status == 200 and out["removed"]["events"] == 1
+    assert not web.db.one("SELECT 1 FROM events WHERE delivery_id='old'")
+    actions = [a["action"] for a in web.req("GET", "/api/audit")[1]["items"]]
+    assert "cleanup_now" in actions and "retention_cleanup" in actions  # manual trigger and the worker's own entry
+    web.app.worker = None
+    assert web.req("POST", "/api/maintenance/cleanup")[0] == 409
+    web.cookie = ""
+    assert web.req("POST", "/api/maintenance/cleanup")[0] == 401
