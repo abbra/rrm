@@ -3030,3 +3030,28 @@ def test_injection_text_is_fenced_flagged_and_never_auto_published(web: Harness)
     item = web.req("GET", "/api/outbox?status=all")[1]["items"][0]
     assert item["status"] == "pending"  # held although the project auto-publishes
     assert "ignore-instructions" in web.req("GET", f"/api/outbox/{item['id']}")[1]["detail"]["injection"]
+
+
+def test_webhook_burst_loses_nothing_and_deduplicates_redeliveries(web: Harness) -> None:
+    """Concurrent deliveries (RRM_LOAD_N, default 120) from several threads, each sent twice: one job and one result per PR."""
+    import concurrent.futures
+    import os
+
+    n = int(os.environ.get("RRM_LOAD_N", "120"))
+    p = make_project(web)
+    start = time.monotonic()
+
+    def send(i: int) -> tuple[int, int]:
+        first = web.hook(p, "pull_request", pr_payload(1000 + i), f"burst-{i}")[0]
+        again = web.hook(p, "pull_request", pr_payload(1000 + i), f"burst-{i}")[0]  # the forge retries after a timeout
+        return first, again
+
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        codes = list(pool.map(send, range(n)))
+    assert all(a == 200 and b == 200 for a, b in codes)
+    web.drain()
+    assert web.db.q("SELECT COUNT(*) n FROM jobs WHERE project_id = ?", (p["id"],))[0]["n"] == n
+    assert web.db.q("SELECT COUNT(*) n FROM jobs WHERE status != 'done'")[0]["n"] == 0
+    assert web.db.q("SELECT COUNT(*) n FROM outbox WHERE project_id = ?", (p["id"],))[0]["n"] == n
+    assert web.db.q("SELECT COUNT(DISTINCT target_ref) n FROM outbox")[0]["n"] == n
+    assert time.monotonic() - start < 60  # a gross regression guard, not a benchmark
