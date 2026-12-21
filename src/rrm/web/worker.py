@@ -24,7 +24,7 @@ from .metrics import TimedLLM, Timings
 from .notify import Notifier
 from .inline import inline_comments
 from .routing import linked_issues, memory_note, reviewers_note, similar_prs, suggest_reviewers
-from .policy import effective_verdict, matches_any, should_auto_publish
+from .policy import effective_verdict, filter_findings, matches_any, should_auto_publish
 from .triage import issue_to_forum_item, triage_comment, triage_issue
 
 log = logging.getLogger("rrm.web.worker")
@@ -312,15 +312,17 @@ class Worker:
             raise JobSkipped("every changed file matches policy.skip_paths")
         with StoreBundle(cfg) as bundle:
             record = ReviewEngine(bundle, self._llm(project)).review(
-                submission, mode=policy["review_mode"], window_days=policy["window_days"])
+                submission, mode=policy["review_mode"], window_days=policy["window_days"],
+                guidelines=policy["review_guidelines"], chunk=policy["chunk_large_diffs"])
             suggested = (suggest_reviewers(bundle, submission, exclude=policy["ignore_authors"], limit=policy["suggest_reviewers"])
                          if policy["suggest_reviewers"] else [])
             issues = linked_issues(submission) if policy["pr_memory"] else []
             related = similar_prs(bundle, submission, threshold=policy["duplicate_threshold"]) if policy["pr_memory"] else []
         if self._superseded(job):  # the review is of an outdated head; the queued job will redo it
             raise JobSkipped("superseded by a newer push while reviewing")
-        verdict = effective_verdict(policy, record.verdict)
-        record = dataclasses.replace(record, verdict=verdict)
+        kept = filter_findings(policy, record.findings)
+        verdict = effective_verdict(policy, "approve" if record.findings and not kept else record.verdict)  # all of them were ignorable
+        record = dataclasses.replace(record, verdict=verdict, findings=kept)
         self._queue(
             project, job, "pr_review", job["ref"], verdict=verdict, body=format_review_markdown(record) + memory_note(issues, related) + reviewers_note(suggested),
             title=submission.title, url=submission.url,

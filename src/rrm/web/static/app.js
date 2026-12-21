@@ -544,7 +544,7 @@ const DEFAULT_POLICY = {
   ignore_authors: [], ignore_labels: [],
   publish: { pr_review: 'manual', issue_triage: 'manual' },
   allowed_verdicts: [...VERDICTS], auto_publish_verdicts: ['approve'],
-  duplicate_threshold: 0.85, auto_publish_min_confidence: 0.8, auto_close_min_confidence: 0.97, skip_paths: [], manual_paths: [], suggest_reviewers: 0, pr_memory: true, inline_comments: true, auto_publish_max_findings: null,
+  duplicate_threshold: 0.85, auto_publish_min_confidence: 0.8, auto_close_min_confidence: 0.97, skip_paths: [], manual_paths: [], suggest_reviewers: 0, pr_memory: true, inline_comments: true, review_guidelines: '', ignore_patterns: [], min_severity: 'info', chunk_large_diffs: true, auto_publish_max_findings: null,
   duplicate_action: 'comment', duplicate_label: 'duplicate',
   triage_labels: true, labels_from_history: false, comment_on_non_duplicates: false, dry_run: false,
   sync_hours: 0, stale_days: 0, stale_message: 'This issue has had no activity for {days} days. Is it still relevant?', stale_label: 'stale',
@@ -583,6 +583,10 @@ const POLICY_SECTIONS = [
     ['duplicate_action', 'enum:comment,comment_label,comment_close', 'Duplicate action', 'comment: reply only; comment_label: also add the duplicate label; comment_close: also close the issue.'],
     ['duplicate_label', 'text', 'Duplicate label', 'Label added when the action includes labelling.'],
     ['triage_labels', 'bool', 'Apply suggested labels', 'Apply topic labels suggested by triage.'],
+    ['review_guidelines', 'text', 'Review guidelines', 'Project rules added to the reviewer prompt (house style, what to focus on). Up to 4000 characters.'],
+    ['ignore_patterns', 'list', 'Ignored finding patterns', 'Comma-separated pattern keys (e.g. missing-tests) that are never reported.'],
+    ['min_severity', 'enum:info,low,medium,high,critical', 'Minimum severity', 'Findings below this are dropped.'],
+    ['chunk_large_diffs', 'bool', 'Chunk large diffs', 'Review diffs bigger than one prompt file by file instead of truncating them.'],
     ['inline_comments', 'bool', 'Inline comments', 'Attach findings to the changed lines (GitHub, GitLab, Forgejo, Bitbucket). Findings outside the diff stay in the review text.'],
     ['pr_memory', 'bool', 'PR memory notes', 'Mention issues the PR closes ("fixes #N") and similar earlier PRs in the review.'],
     ['labels_from_history', 'bool', 'Label from author history', "When the issue text matches no topic, label it with the author's top topics from contributor memory."],
@@ -636,6 +640,9 @@ function policyEditor(policy) {
     } else if (type === 'optint') {
       c = inp('number', v ?? '', { min: 0, step: 1, placeholder: 'server default' });
       readers.push([path, () => (c.value.trim() === '' ? null : num(c, label, true))]);
+    } else if (type === 'text') {
+      c = h('textarea', { rows: 5, maxlength: 4000 }, v || '');
+      readers.push([path, () => c.value.trim()]);
     } else if (type === 'list') {
       c = inp('text', (v || []).join(', '));
       readers.push([path, () => parseList(c.value)]);

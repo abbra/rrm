@@ -7,6 +7,7 @@ import fnmatch
 from typing import Any
 
 VERDICTS = ("approve", "comment", "request_changes")
+SEVERITIES = ("info", "low", "medium", "high", "critical")  # ascending
 
 DEFAULT_POLICY: dict[str, Any] = {
     "review_prs": True,
@@ -19,6 +20,10 @@ DEFAULT_POLICY: dict[str, Any] = {
     "ignore_authors": [],
     "ignore_labels": [],
     "suggest_reviewers": 0,  # 0: off; else name up to this many past contributors on matching topics in the review
+    "review_guidelines": "",  # free text added to the reviewer's prompt: house style, things to focus on
+    "ignore_patterns": [],  # finding pattern keys (e.g. "missing-tests") that are never reported for this project
+    "min_severity": "info",  # findings below this severity are dropped
+    "chunk_large_diffs": True,  # review diffs larger than one prompt file by file instead of truncating them
     "inline_comments": True,  # attach findings to the changed lines when the forge supports it
     "pr_memory": True,  # note linked issues ("fixes #N") and similar earlier PRs in the review
     "skip_paths": [],  # globs: a PR whose changed files ALL match is not reviewed (docs-only, generated code...)
@@ -45,10 +50,11 @@ DEFAULT_POLICY: dict[str, Any] = {
 }
 
 _BOOLS = ("review_prs", "review_on_update", "triage_issues", "skip_draft_prs", "triage_labels", "labels_from_history",
-          "comment_on_non_duplicates", "dry_run", "pr_memory", "inline_comments")
+          "comment_on_non_duplicates", "dry_run", "pr_memory", "inline_comments", "chunk_large_diffs")
 _ENUMS = {
     "review_mode": ("context", "tools", "hybrid"),
     "duplicate_action": ("comment", "comment_label", "comment_close"),
+    "min_severity": SEVERITIES,
 }
 
 
@@ -90,12 +96,16 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:
             raise ValueError(f"policy.{key} must be a number between 0 and 1")
         out[key] = float(v)
-    for key in ("ignore_authors", "ignore_labels", "skip_paths", "manual_paths", "allowed_verdicts", "auto_publish_verdicts"):
+    for key in ("ignore_authors", "ignore_labels", "skip_paths", "manual_paths", "ignore_patterns", "allowed_verdicts", "auto_publish_verdicts"):
         out[key] = _str_list(out[key], key)
     for key in ("allowed_verdicts", "auto_publish_verdicts"):
         bad = [v for v in out[key] if v not in VERDICTS]
         if bad:
             raise ValueError(f"policy.{key} contains unknown verdicts: {', '.join(bad)}")
+    out["ignore_patterns"] = [p.lower() for p in out["ignore_patterns"]]
+    if not isinstance(out["review_guidelines"], str) or len(out["review_guidelines"]) > 4000:
+        raise ValueError("policy.review_guidelines must be text of at most 4000 characters")
+    out["review_guidelines"] = out["review_guidelines"].strip()
     out["ignore_authors"] = [a.lower() for a in out["ignore_authors"]]
     out["ignore_labels"] = [a.lower() for a in out["ignore_labels"]]
     pub = out["publish"]
@@ -115,6 +125,14 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
         raise ValueError("policy.stale_label must be a string (empty for none)")
     out["stale_label"] = out["stale_label"].strip()
     return out
+
+
+def filter_findings(policy: dict[str, Any], findings: list[Any]) -> list[Any]:
+    """Drop findings the project asked not to see: ignored pattern keys and anything below `min_severity`."""
+    floor = SEVERITIES.index(policy["min_severity"])
+    ignored = set(policy["ignore_patterns"])
+    return [f for f in findings if f.pattern_key not in ignored
+            and (str(f.severity).lower() not in SEVERITIES or SEVERITIES.index(str(f.severity).lower()) >= floor)]
 
 
 def matches_any(path: str, globs: list[str]) -> bool:

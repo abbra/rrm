@@ -220,3 +220,9 @@ On the queue page: `j`/`k` move between items, `x` selects, `Enter` opens detail
 ## Inline review comments
 
 With `inline_comments` on (default), findings that name a file and a line the diff shows are published as line comments: GitHub and Forgejo get one review with all comments, GitLab one discussion per comment (positioned from the MR's latest version), Bitbucket one inline comment each. The review text still lists every finding. If a forge refuses a comment, it is added to the review text under "Line comments" instead of being lost (GitHub/Forgejo reviews are atomic, so one refusal moves them all). The built-in heuristic reviewer now reports the line of its match. The CLI/`gh`-only path (no token) posts the plain review. Comments are stored in the queue item's `detail.inline` so you can see what will be sent.
+
+## Review rules and large diffs
+
+Per project: `review_guidelines` (up to 4000 characters, added to the reviewer prompt), `ignore_patterns` (finding pattern keys never reported), `min_severity` (drop findings below it). If every finding is dropped, the verdict becomes `approve` (still subject to `allowed_verdicts`). Dropped findings are filtered from the queued review and its line comments, but remain in the project's review memory.
+
+`chunk_large_diffs` (default on): a diff longer than one prompt (32,000 characters) is reviewed in pieces split at file boundaries (an oversized single file is cut at line breaks); findings are merged and the worst verdict wins. Previously the tail of a large diff was silently truncated. `max_diff_bytes` still caps the total.

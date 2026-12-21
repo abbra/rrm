@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from typing import Any
 
@@ -53,6 +54,44 @@ Review guidelines:
 """
 
 
+DIFF_CHUNK = 32000  # characters of diff per prompt
+
+
+def split_diff(diff: str, limit: int) -> list[str]:
+    """Split a unified diff into pieces of at most about `limit` characters, at file boundaries where possible."""
+    files = re.split(r"(?=^diff --git )", diff, flags=re.MULTILINE)
+    parts: list[str] = []
+    cur = ""
+    for f in (x for x in files if x):
+        while len(f) > limit:  # one huge file: cut at a line break
+            cut = f.rfind("\n", 0, limit) + 1 or limit
+            if cur:
+                parts.append(cur)
+                cur = ""
+            parts.append(f[:cut])
+            f = f[cut:]
+        if cur and len(cur) + len(f) > limit:
+            parts.append(cur)
+            cur = ""
+        cur += f
+    if cur:
+        parts.append(cur)
+    return parts or [diff]
+
+
+def merge_parsed(parsed: list[dict[str, Any]]) -> dict[str, Any]:
+    if len(parsed) == 1:
+        return parsed[0]
+    rank = {"approve": 0, "comment": 1, "request_changes": 2}
+    verdicts = [str(p.get("verdict", "comment")).lower() for p in parsed]
+    return {
+        "verdict": max(verdicts, key=lambda v: rank.get(v, 1)),
+        "summary": " ".join(str(p.get("summary", "")).strip() for p in parsed if p.get("summary")),
+        "findings": [f for p in parsed for f in (p.get("findings") or [])],
+        "contributor_observations": [o for p in parsed for o in (p.get("contributor_observations") or [])],
+    }
+
+
 class ReviewEngine:
     """Runs LLM reviews in context, tools, or hybrid mode and persists memory updates."""
 
@@ -62,18 +101,8 @@ class ReviewEngine:
         self.context_builder = ContextBuilder(bundle)
         self.tool_registry = MemoryToolRegistry(bundle)
 
-    def review(
-        self,
-        submission: Submission,
-        *,
-        mode: str = "hybrid",
-        window_days: int = 30,
-        max_tool_rounds: int = 6,
-        persist: bool = True,
-    ) -> ReviewRecord:
-        if mode not in ("context", "tools", "hybrid"):
-            raise ValueError(f"Unsupported review mode: {mode!r} (expected context|tools|hybrid)")
-
+    def _ask(self, submission: Submission, diff_text: str, *, mode: str, window_days: int, max_tool_rounds: int,
+             guidelines: str) -> tuple[dict[str, Any], str]:
         use_tools = mode in ("tools", "hybrid")
         tools = self.tool_registry.list_tools() if use_tools else None
 
@@ -99,9 +128,11 @@ class ReviewEngine:
         if submission.description:
             user_sections.append(f"## Submission Description\n{submission.description}")
 
-        diff_excerpt = submission.diff_text
-        if len(diff_excerpt) > 32000:
-            diff_excerpt = diff_excerpt[:32000] + "\n... (diff truncated) ..."
+        diff_excerpt = diff_text
+        if len(diff_excerpt) > DIFF_CHUNK:
+            diff_excerpt = diff_excerpt[:DIFF_CHUNK] + "\n... (diff truncated) ..."
+        if guidelines.strip():
+            user_sections.append(f"## Project review rules\nFollow these project-specific rules:\n{guidelines.strip()}")
         user_sections.append(f"## Diff\n```diff\n{diff_excerpt}\n```")
 
         messages: list[dict[str, Any]] = [
@@ -152,7 +183,28 @@ class ReviewEngine:
                     final_text = str(msg["content"])
                     break
 
-        parsed = extract_review_json(final_text)
+        return extract_review_json(final_text), final_text
+
+    def review(
+        self,
+        submission: Submission,
+        *,
+        mode: str = "hybrid",
+        window_days: int = 30,
+        max_tool_rounds: int = 6,
+        persist: bool = True,
+        guidelines: str = "",
+        chunk: bool = False,
+    ) -> ReviewRecord:
+        """`chunk`: review a diff larger than one prompt in per-file pieces and merge the results."""
+        if mode not in ("context", "tools", "hybrid"):
+            raise ValueError(f"Unsupported review mode: {mode!r} (expected context|tools|hybrid)")
+
+        parts = split_diff(submission.diff_text, DIFF_CHUNK) if chunk else [submission.diff_text]
+        asked = [self._ask(submission, part, mode=mode, window_days=window_days, max_tool_rounds=max_tool_rounds,
+                           guidelines=guidelines) for part in parts]
+        parsed = merge_parsed([a[0] for a in asked])
+        final_text = "\n\n".join(a[1] for a in asked)
         review_id = f"rev-{uuid.uuid4().hex[:12]}"
         now = utc_now_iso()
 
