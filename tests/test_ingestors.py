@@ -236,3 +236,23 @@ def test_forum_and_submission_parsers(tmp_path: Path) -> None:
     sub_pr = parse_github_pr(pr_file, classifier)
     assert sub_pr.submission_id == "github-pr-12"
     assert "auth" in sub_pr.topics
+
+
+def test_hyperkitty_single_object_json(tmp_path: Path) -> None:
+    hk_path = tmp_path / "one.json"
+    hk_path.write_text(
+        json.dumps(
+            {
+                "message_id": "<hk-solo@example.com>",
+                "mailinglist": "devel",
+                "subject": "[storage] Single message export",
+                "sender": {"name": "Dave", "address": "dave@example.com"},
+                "date": "2026-12-09T08:00:00+00:00",
+                "content": "No wrapping results array here.",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with StoreBundle(RRMConfig(data_dir=tmp_path / "rrm")) as bundle:
+        assert ingest_hyperkitty_json(hk_path, bundle.mailing_lists, TopicClassifier()) == 1
+        assert bundle.mailing_lists.count() == 1
