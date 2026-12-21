@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     delivery_id TEXT NOT NULL, kind TEXT NOT NULL, action TEXT NOT NULL DEFAULT '', ref TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', received_at TEXT NOT NULL,
-    UNIQUE(project_id, delivery_id));
+    job_id INTEGER, UNIQUE(project_id, delivery_id));
 CREATE TABLE IF NOT EXISTS deliveries (
     id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     delivery_id TEXT NOT NULL DEFAULT '', event TEXT NOT NULL DEFAULT '', outcome TEXT NOT NULL,
@@ -105,6 +105,8 @@ class WebDB:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(SCHEMA)
+        if "job_id" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(events)")}:  # pre-redeliver-failed DBs
+            self.conn.execute("ALTER TABLE events ADD COLUMN job_id INTEGER")
         if "payload" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(deliveries)")}:  # pre-redeliver DBs
             self.conn.execute("ALTER TABLE deliveries ADD COLUMN headers_json TEXT NOT NULL DEFAULT '{}'")
             self.conn.execute("ALTER TABLE deliveries ADD COLUMN payload BLOB")
@@ -275,6 +277,9 @@ class WebDB:
             return True
         except sqlite3.IntegrityError:
             return False
+
+    def link_event_job(self, project_id: int, delivery_id: str, job_id: int) -> None:
+        self.x("UPDATE events SET job_id=? WHERE project_id=? AND delivery_id=?", (job_id, project_id, delivery_id))
 
     def log_delivery(self, project_id: int, delivery_id: str, event: str, outcome: str, http_status: int,
                      reason: str, ip: str, size: int, *, headers: dict[str, str] | None = None,

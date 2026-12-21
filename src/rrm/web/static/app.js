@@ -657,6 +657,12 @@ function projectActions(p) {
         const r = await api('POST', path('sync'));
         toast(`Sync job #${r.job_id} queued`, 'ok');
       }),
+      btn('Redeliver failed webhooks', async () => {
+        if (!confirm('Re-run every webhook delivery whose job failed? Each creates a new job.')) return;
+        const r = await api('POST', path('redeliver-failed'));
+        toast(`Replayed ${r.replayed}: ${r.queued} queued, ${r.ignored} now ignored` +
+          `${r.failed ? `, ${r.failed} failed` : ''}${r.more ? '; more remain, run again' : ''}`, 'ok');
+      }),
       btn('Redeliver ignored webhooks', async () => {
         if (!confirm('Re-run all ignored webhook deliveries of this project through its current policy?')) return;
         const r = await api('POST', path('redeliver-ignored'));

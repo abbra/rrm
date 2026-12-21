@@ -132,6 +132,7 @@ class App:
         r("POST", r"/api/projects/(\d+)/sync", self.project_sync)
         r("POST", r"/api/projects/(\d+)/enqueue", self.project_enqueue)
         r("POST", r"/api/projects/(\d+)/redeliver-selected", self.redeliver_selected)
+        r("POST", r"/api/projects/(\d+)/redeliver-failed", self.redeliver_failed)
         r("POST", r"/api/projects/(\d+)/redeliver-ignored", self.redeliver_ignored)
         r("GET", r"/api/projects/(\d+)/memory", self.project_memory)
         r("GET", "/api/outbox", self.outbox_list)
@@ -452,7 +453,7 @@ class App:
         return result
 
     def _replay(self, c: "Request", p: dict[str, Any], d: dict[str, Any]) -> dict[str, Any]:
-        replay_id = f"{d['delivery_id']}~replay-{secrets.token_hex(3)}"
+        replay_id = f"{d['delivery_id'].split('~replay-')[0]}~replay-{secrets.token_hex(3)}"
         try:
             result = replay_webhook(self.db, p, d["headers"], d["payload"], replay_id)
         except WebhookError as exc:
@@ -477,6 +478,24 @@ class App:
         out = self._replay_many(c, p, [r["id"] for r in rows[:BULK_REDELIVER_MAX]])
         out["more"] = len(rows) > BULK_REDELIVER_MAX
         self.db.audit(c.user["username"], "webhook_redeliver_ignored",
+                      f"{p['slug']}: " + ", ".join(f"{k}={v}" for k, v in out.items()))
+        return out
+
+    def redeliver_failed(self, c: "Request", pid: str) -> dict[str, Any]:
+        """Replay accepted deliveries whose job failed, unless a later replay already produced a job for them."""
+        p = self._project(pid)
+        if not p["enabled"]:
+            raise ApiError(409, "project is disabled")
+        rows = self.db.q(
+            "SELECT x.id FROM deliveries x JOIN events e ON e.project_id = x.project_id AND e.delivery_id = x.delivery_id "
+            "JOIN jobs j ON j.id = e.job_id "
+            "WHERE x.project_id = ? AND x.outcome = 'queued' AND x.payload IS NOT NULL AND j.status = 'failed' "
+            "AND NOT EXISTS (SELECT 1 FROM deliveries r WHERE r.project_id = x.project_id AND r.outcome = 'queued' "
+            " AND (r.reason = 'redelivered #' || x.id OR r.reason LIKE 'redelivered #' || x.id || ':%')) "
+            "ORDER BY x.id LIMIT ?", (p["id"], BULK_REDELIVER_MAX + 1))
+        out = self._replay_many(c, p, [r["id"] for r in rows[:BULK_REDELIVER_MAX]])
+        out["more"] = len(rows) > BULK_REDELIVER_MAX
+        self.db.audit(c.user["username"], "webhook_redeliver_failed",
                       f"{p['slug']}: " + ", ".join(f"{k}={v}" for k, v in out.items()))
         return out
 

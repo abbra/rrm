@@ -51,6 +51,7 @@ def _process(db: WebDB, project: dict[str, Any], ev: WebhookEvent) -> dict[str, 
     out: dict[str, Any] = {"status": status, "reason": reason}
     if job_kind:
         out["job_id"] = db.enqueue_job(project["id"], job_kind, ev.ref, {"issue": ev.issue} if ev.issue else {})
+        db.link_event_job(project["id"], ev.delivery_id, out["job_id"])
     return out
 
 
