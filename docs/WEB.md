@@ -288,3 +288,7 @@ Instead of a personal access token, a GitHub project can use a GitHub App: proje
 ## Comparing reviews
 
 When a pull request is reviewed again (new commits, `/rrm review`, re-review), the queue item's "Compare with the previous review" (`GET /api/outbox/<id>/compare`) lists the findings that are new, resolved and still open against the previous review of the same pull request. A finding is identified by its pattern and file, so moved lines do not count as changes.
+
+## Dashboard trends
+
+The dashboard shows daily bars for the last 30 days: webhook events, reviews, triage results, published, dropped and failed jobs. `GET /api/stats/trends?days=<1-365>&project_id=<id>` returns the same series (one value per UTC day, oldest first).

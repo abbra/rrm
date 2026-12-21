@@ -256,6 +256,7 @@ class App:
         r("GET", "/api/deliveries", self.deliveries_list)
         r("POST", r"/api/deliveries/(\d+)/redeliver", self.redeliver)
         r("GET", "/api/stats/feedback", self.feedback_stats)
+        r("GET", "/api/stats/trends", self.trends)
         r("GET", "/api/channels", lambda c: {"items": [self._channel_public(x) for x in self.db.list_channels()],
                                              "events": list(EVENTS), "kinds": list(KINDS)})
         r("POST", "/api/channels", self.channel_save)
@@ -572,6 +573,25 @@ class App:
             raise ApiError(409, "no worker running")
         err = self.worker.notifier.deliver(ch, "test", "RRM test notification", f"Sent by {c.user['username']}.", {"event": "test"})
         return {"ok": not err, "error": err}
+
+    def trends(self, c: "Request") -> dict[str, Any]:
+        """Per UTC day for the last `days` (default 30, max 365): webhooks received, results produced, published, dropped, failed jobs."""
+        days = _int(c.query.get("days"), 30, 1, 365)
+        pid = _int(c.query["project_id"], 0) if c.query.get("project_id") else None
+        today = datetime.now(timezone.utc).date()
+        span = [(today - timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
+        series = {k: dict.fromkeys(span, 0) for k in ("events", "reviews", "triage", "published", "dropped", "jobs_failed")}
+        queries = {
+            "events": ("events", "received_at", ""), "reviews": ("outbox", "created_at", "kind='pr_review'"),
+            "triage": ("outbox", "created_at", "kind='issue_triage'"), "published": ("outbox", "published_at", "status='published'"),
+            "dropped": ("outbox", "decided_at", "status='dropped'"), "jobs_failed": ("jobs", "finished_at", "status='failed'")}
+        for key, (table, col, cond) in queries.items():
+            where = [f"substr({col},1,10) >= ?"] + ([cond] if cond else []) + (["project_id = ?"] if pid else [])
+            for r in self.db.q(f"SELECT substr({col},1,10) AS day, COUNT(*) AS n FROM {table} WHERE {' AND '.join(where)} GROUP BY day",
+                               [span[0], *([pid] if pid else [])]):
+                if r["day"] in series[key]:
+                    series[key][r["day"]] = r["n"]
+        return {"days": span, "series": {k: [v[d] for d in span] for k, v in series.items()}}
 
     def feedback_stats(self, c: "Request") -> dict[str, Any]:
         """How admins treat generated results: kept as-is, edited first, or dropped; per project and verdict."""

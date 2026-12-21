@@ -128,3 +128,8 @@ pre.diff .hunk { color: var(--info); }
 pre.diff .meta { font-weight: 600; }
 article.card.focus { outline: 2px solid var(--accent); }
 .msg.dismissed { text-decoration: line-through; opacity: .6; }
+.trends { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: .8rem; }
+.trend { margin: 0; padding: .6rem .8rem; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
+.trend figcaption { color: var(--muted); }
+.trend .bars { display: flex; align-items: flex-end; gap: 1px; height: 3.5rem; margin-top: .4rem; }
+.trend .bar { flex: 1; min-height: 1px; background: var(--accent); opacity: .85; }

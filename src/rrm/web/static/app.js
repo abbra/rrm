@@ -270,10 +270,24 @@ const eventRows = (items, full) => table(
     : [when(e.received_at), e.project_slug, `${e.kind} ${e.action}`.trim(), e.ref, statusBadge(e.status), e.reason])),
   'No webhook events yet.');
 
+const TRENDS = [['events', 'Webhook events'], ['reviews', 'Reviews'], ['triage', 'Triage results'],
+  ['published', 'Published'], ['dropped', 'Dropped'], ['jobs_failed', 'Failed jobs']];
+
+function trendChart(label, days, values) {
+  const max = Math.max(1, ...values);
+  const total = values.reduce((a, b) => a + b, 0);
+  return h('figure', { class: 'trend' }, h('figcaption', null, `${label}: `, h('strong', null, total)),
+    h('div', { class: 'bars' }, ...values.map((v, i) => {
+      const bar = h('span', { class: 'bar', title: `${days[i]}: ${v}` });
+      bar.style.height = `${Math.round((v / max) * 100)}%`;  // CSSOM: the CSP forbids style attributes
+      return bar;
+    })));
+}
+
 async function viewDashboard() {
   const body = h('div');
   const paint = async () => {
-    const [d, fb] = await Promise.all([api('GET', '/api/dashboard'), api('GET', '/api/stats/feedback')]);
+    const [d, fb, tr] = await Promise.all([api('GET', '/api/dashboard'), api('GET', '/api/stats/feedback'), api('GET', '/api/stats/trends?days=30')]);
     const rate = (n, of) => (of ? pct(n / of) : '-');
     const stat = (n, label, href, bad) => h('a', { class: `stat${bad && n > 0 ? ' attn' : ''}`, href },
       h('span', { class: 'num' }, n), h('span', { class: 'lbl' }, label));
@@ -285,6 +299,8 @@ async function viewDashboard() {
         stat(d.jobs_failed, 'Failed jobs', '#/jobs?status=failed', true),
         stat(d.outbox_failed, 'Failed outbox', '#/queue?status=failed', true),
         stat(d.published_7d, 'Published (7 days)', '#/queue?status=published')),
+      h('h2', null, 'Last 30 days'),
+      h('div', { class: 'trends' }, ...TRENDS.map(([k, label]) => trendChart(label, tr.days, tr.series[k]))),
       h('h2', null, 'Recent webhook events'),
       eventRows(d.recent_events || [], false),
       h('h2', null, 'How results are treated'),
