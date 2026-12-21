@@ -7,7 +7,7 @@ from typing import Any, Mapping
 
 import hashlib
 
-from . import mail
+from . import mail, trace
 from .db import WebDB
 from .webhooks import WebhookError, WebhookEvent, parse_event, verify_signature
 
@@ -67,6 +67,8 @@ def _process(db: WebDB, project: dict[str, Any], ev: WebhookEvent) -> dict[str, 
     out: dict[str, Any] = {"status": status, "reason": reason}
     if job_kind:
         payload = {"issue": ev.issue} if ev.issue else {"full": True} if ev.kind == "command" else dict(ev.extra)
+        if trace.current.get():
+            payload["trace"] = trace.current.get()
         out["job_id"] = db.enqueue_job(project["id"], job_kind, ev.ref, payload)
         db.link_event_job(project["id"], ev.delivery_id, out["job_id"])
     return out

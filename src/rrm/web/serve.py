@@ -10,6 +10,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import trace
 from .db import WebDB
 from .oidc import OIDC
 from .secretbox import load_box
@@ -23,6 +24,8 @@ class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         out = {"ts": datetime.fromtimestamp(record.created, timezone.utc).isoformat(timespec="milliseconds"),
                "level": record.levelname, "logger": record.name, "msg": record.getMessage()}
+        if getattr(record, "trace_id", "-") != "-":
+            out["trace"] = record.trace_id
         if record.exc_info:
             out["exc"] = self.formatException(record.exc_info)
         return json.dumps(out)
@@ -30,8 +33,9 @@ class JsonFormatter(logging.Formatter):
 
 def configure_logging(fmt: str) -> None:
     handler = logging.StreamHandler()
+    handler.addFilter(trace.Filter())
     handler.setFormatter(JsonFormatter() if fmt == "json"
-                         else logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s"))
+                         else logging.Formatter("%(asctime)s %(name)s %(levelname)s [%(trace_id)s] %(message)s"))
     logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
 
 

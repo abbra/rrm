@@ -32,6 +32,7 @@ from .db import OUTBOX_STATUSES, ROLES, WebDB, now_iso
 from .oidc import OIDC, OIDCError, STATE_TTL
 from .intake import handle_mail, handle_webhook, replay_webhook
 from .metrics import CONTENT_TYPE, WebhookCounters, render as render_metrics
+from . import trace
 from .webhooks import WebhookError, delivery_meta, replay_headers
 from .notify import EVENTS, KINDS, validate_target
 from .erase import erase_in_memory, erase_in_web
@@ -1349,6 +1350,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, status: int, payload: bytes, ctype: str, extra: dict[str, Any] | None = None) -> None:
         self.send_response(status)
+        self.send_header("X-Request-Id", trace.current.get())
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -1367,6 +1369,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(status, json.dumps(obj).encode(), "application/json", {"Set-Cookie": cookie} if cookie else None)
 
     def _dispatch(self) -> None:
+        trace.current.set(trace.accept(self.headers.get("X-Request-Id")))
         req = Request(self)
         try:
             if self.command in ("GET", "HEAD") and req.path in STATIC_FILES:

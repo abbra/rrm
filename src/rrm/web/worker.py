@@ -30,7 +30,7 @@ from .policy import dismissed_patterns, effective_verdict, filter_findings, matc
 from .budget import BudgetExceeded
 from .github_app import installation_token
 from .triage import issue_to_forum_item, looks_like_spam, priority_label, triage_comment, triage_issue
-from . import hygiene, incremental, mail
+from . import hygiene, incremental, mail, trace
 from .intake import _process
 from .webhooks import WebhookEvent
 
@@ -361,6 +361,7 @@ class Worker:
         project = self.db.get_project(job["project_id"])
         t0, outcome = time.monotonic(), "done"
         self._job_log.local.job_id = job["id"]
+        trace.current.set((job["payload"] or {}).get("trace") or trace.new())  # the webhook's request id when there is one
         log.info("started %s %s (attempt %s)", job["kind"], job["ref"], job["attempts"])
         handler = {"review_pr": self._review_pr, "triage_issue": self._triage_issue,
                    "ingest_issue": self._ingest_issue, "sync_issues": self._sync_issues}.get(job["kind"])

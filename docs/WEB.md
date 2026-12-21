@@ -125,6 +125,8 @@ REST calls honour `Retry-After` and the reset headers (`X-RateLimit-Reset`, GitL
 
 Logs go to stderr. `--log-format json` emits one JSON object per line (`ts`, `level`, `logger`, `msg`, and `exc` for tracebacks) including the per-request access lines.
 
+Every HTTP response carries `X-Request-Id`: the caller's value when it is 1-64 characters of `A-Za-z0-9._-`, else a generated one. Text log lines show it in brackets and JSON lines as `trace`. A webhook's id is stored in the job it queues, so the job's log lines (reviews, publishing of the queued job's steps excluded) carry the id of the delivery that caused them. Forward `X-Request-Id` from your proxy to correlate across systems.
+
 ### Job log
 
 **Jobs → #id** opens a job's log: start/finish lines with duration, fetch and LLM-call lines, and the traceback of a failure (all attempts, newest last; at most 300 lines per job, kept as long as the job), plus the job's payload and the queue items it produced. `GET /api/jobs/<id>` returns the same.
