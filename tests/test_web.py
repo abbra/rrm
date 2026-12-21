@@ -1415,3 +1415,19 @@ def test_auto_publish_rules_for_closing_and_large_reviews() -> None:
     assert not should_auto_publish(pol, "pr_review", verdict="comment", findings=3)
     with pytest.raises(ValueError, match="auto_publish_max_findings"):
         normalize_policy({"auto_publish_max_findings": -1})
+
+
+def test_path_rules_skip_review_or_force_manual_approval(web: Harness) -> None:
+    pol = {"publish": {"pr_review": "auto", "issue_triage": "manual"}, "auto_publish_verdicts": ["request_changes"]}
+    p = make_project(web, skip_paths=["src/auth/*"], **pol)
+    web.hook(p, "pull_request", pr_payload(), "d1")
+    web.drain()
+    job = web.db.one("SELECT status, error FROM jobs ORDER BY id DESC")
+    assert job["status"] == "done" and "skip_paths" in job["error"]
+    assert web.req("GET", "/api/outbox?status=all")[1]["total"] == 0
+
+    # same PR, now reviewed but guarded: a manual path stops auto-publishing that would otherwise happen
+    web.req("PUT", f"/api/projects/{p['id']}", {"policy": {**pol, "manual_paths": ["src/auth/*"]}})
+    web.hook(p, "pull_request", pr_payload(), "d2")
+    web.drain()
+    assert web.adapter.calls == [] and web.req("GET", "/api/outbox?status=pending")[1]["total"] == 1
