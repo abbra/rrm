@@ -71,6 +71,7 @@ webhook -> verify -> policy filter -> job queue -> worker (review / triage)
 | `allowed_verdicts` | verdicts the bot may submit |
 | `duplicate_threshold`, `duplicate_action`, `duplicate_label` | duplicate handling (`comment`, `comment_label`, `comment_close`) |
 | `triage_labels`, `comment_on_non_duplicates` | extra triage output |
+| `labels_from_history` | when an issue matches no topic, add `topic:<x>` labels for the author's top two topics in contributor memory |
 | `dry_run` | do everything except write to the forge |
 | `retention_days` | per-project cleanup age (null = server default, 0 = keep) |
 

@@ -26,12 +26,13 @@ DEFAULT_POLICY: dict[str, Any] = {
     "duplicate_action": "comment",
     "duplicate_label": "duplicate",
     "triage_labels": False,
+    "labels_from_history": False,
     "comment_on_non_duplicates": False,
     "dry_run": False,
     "retention_days": None,  # None: server default (--retention-days); 0: keep forever
 }
 
-_BOOLS = ("review_prs", "review_on_update", "triage_issues", "skip_draft_prs", "triage_labels",
+_BOOLS = ("review_prs", "review_on_update", "triage_issues", "skip_draft_prs", "triage_labels", "labels_from_history",
           "comment_on_non_duplicates", "dry_run")
 _ENUMS = {
     "review_mode": ("context", "tools", "hybrid"),

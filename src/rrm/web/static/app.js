@@ -461,7 +461,7 @@ const DEFAULT_POLICY = {
   allowed_verdicts: [...VERDICTS], auto_publish_verdicts: ['approve'],
   duplicate_threshold: 0.85, auto_publish_min_confidence: 0.8,
   duplicate_action: 'comment', duplicate_label: 'duplicate',
-  triage_labels: true, comment_on_non_duplicates: false, dry_run: false,
+  triage_labels: true, labels_from_history: false, comment_on_non_duplicates: false, dry_run: false,
   retention_days: null,
 };
 // [path, type, label, help]; type: bool | int | float | list | text | verdicts | enum:a,b,c
@@ -492,6 +492,7 @@ const POLICY_SECTIONS = [
     ['duplicate_action', 'enum:comment,comment_label,comment_close', 'Duplicate action', 'comment: reply only; comment_label: also add the duplicate label; comment_close: also close the issue.'],
     ['duplicate_label', 'text', 'Duplicate label', 'Label added when the action includes labelling.'],
     ['triage_labels', 'bool', 'Apply suggested labels', 'Apply topic labels suggested by triage.'],
+    ['labels_from_history', 'bool', 'Label from author history', "When the issue text matches no topic, label it with the author's top topics from contributor memory."],
     ['comment_on_non_duplicates', 'bool', 'Comment on non-duplicates', 'Also post a triage comment when no duplicate was found.'],
   ]],
   ['Retention', [

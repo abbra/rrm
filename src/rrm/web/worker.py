@@ -202,6 +202,14 @@ class Worker:
             return issue_to_forum_item(project["forge"], issue, topics)
         return fetch_issue_item(project_adapter(project), project, job["ref"], classifier)
 
+    @staticmethod
+    def _history_labels(bundle: StoreBundle, item: Any) -> list[str]:
+        """Topic labels from the author's track record, only when the issue's own text matched no topic."""
+        if set(item.topics) - {"general"}:  # "general" is the classifier's no-match fallback
+            return []
+        profile = bundle.contributors.get_profile(item.author)
+        return [f"topic:{t}" for t in (profile.expertise_topics[:2] if profile else [])]
+
     def _triage_issue(self, project: dict[str, Any], job: dict[str, Any]) -> str:
         policy = project["policy"]
         cfg = project_config(self.root, project)
@@ -212,8 +220,10 @@ class Worker:
             res = triage_issue(bundle, project_llm(project), item, threshold=policy["duplicate_threshold"],
                                use_topic_labels=policy["triage_labels"])
             bundle.forums.upsert_many([item])  # remember it only after matching so it cannot match itself
+            history = self._history_labels(bundle, item) if policy["labels_from_history"] else []
         dup_title = next((c["title"] for c in res.candidates if c["external_id"] == res.duplicate_of), "")
         labels: list[str] = list(res.suggested_labels) if policy["triage_labels"] else []
+        labels += [x for x in history if x not in labels]
         close = False
         if res.is_duplicate:
             body = triage_comment(res, dup_title)
