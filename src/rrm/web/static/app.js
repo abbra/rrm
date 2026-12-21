@@ -851,6 +851,10 @@ function projectActions(p) {
         toast('Settings imported', 'ok');
         await route();
       }),
+      btn('Register webhook on forge', async () => {
+        const r = await api('POST', path('webhook'));
+        toast(r.created ? 'Webhook created on the forge' : 'Existing webhook updated', 'ok');
+      }),
       btn('Erase a person…', async () => {
         const who = prompt('Login, name or e-mail address to erase from this project:');
         if (!who) return;

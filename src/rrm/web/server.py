@@ -208,6 +208,7 @@ class App:
         r("POST", "/api/projects/import", self.project_import)
         r("GET", r"/api/projects/(\d+)/export", self.project_export)
         r("POST", r"/api/projects/(\d+)/erase", self.project_erase)
+        r("POST", r"/api/projects/(\d+)/webhook", self.project_register_webhook)
         r("GET", r"/api/projects/(\d+)", lambda c, pid: self.project_public(self._project(pid), reveal=self._can(c, int(pid), "admin")))
         r("PUT", r"/api/projects/(\d+)", self.project_update)
         r("DELETE", r"/api/projects/(\d+)", self.project_delete)
@@ -670,6 +671,20 @@ class App:
 
     def project_create(self, c: "Request") -> dict[str, Any]:
         return self._write_project(c, None)
+
+    def project_register_webhook(self, c: "Request", pid: str) -> dict[str, Any]:
+        """Create or update the forge-side webhook that points at this server (needs --public-url and a token)."""
+        p = self._project(pid)
+        if not self.public_url:
+            raise ApiError(400, "start the server with --public-url so the forge knows where to deliver")
+        if not p["token"]:
+            raise ApiError(400, "the project has no forge token")
+        try:
+            res = project_adapter(p).register_webhook(f"{self.public_url}/hooks/{p['slug']}", p["webhook_secret"])
+        except Exception as exc:  # report forge/permission problems to the admin verbatim
+            raise ApiError(502, f"{type(exc).__name__}: {exc}") from None
+        self.db.audit(c.user["username"], "webhook_register", f"{p['slug']} {'created' if res['created'] else 'updated'}")
+        return res
 
     def project_erase(self, c: "Request", pid: str) -> dict[str, Any]:
         """{"identifier": login|name|email, "delete_content"?: bool}. Audited by hash, never by the identifier."""

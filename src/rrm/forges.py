@@ -191,6 +191,29 @@ class ForgeAdapter:
     def close_issue(self, issue_id: str) -> dict[str, Any]:
         raise NotImplementedError
 
+    # Webhook registration (REST only). Subclasses give the endpoint, the request body and the update verb.
+    hook_update_method = "PATCH"
+
+    def _hooks_api(self) -> str:
+        raise NotImplementedError
+
+    def _hook_body(self, url: str, secret: str) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def register_webhook(self, url: str, secret: str) -> dict[str, Any]:
+        """Create the repository webhook for `url`, or update the one already pointing there."""
+        api, headers = self._hooks_api(), self._api_headers()  # type: ignore[attr-defined]
+        listing = _http_json(api, headers)
+        hooks = listing.get("values", []) if isinstance(listing, dict) else listing
+        found = next((h for h in hooks if ((h.get("config") or {}).get("url") or h.get("url")) == url), None)
+        body = self._hook_body(url, secret)
+        if found:
+            hid = urllib.parse.quote(str(found.get("id") or found.get("uuid")), safe="")
+            _http_json(f"{api}/{hid}", headers, method=self.hook_update_method, payload=body)
+            return {"forge": self.forge_name, "id": found.get("id") or found.get("uuid"), "created": False}
+        made = _http_json(api, headers, method="POST", payload=body)
+        return {"forge": self.forge_name, "id": made.get("id") or made.get("uuid"), "created": True}
+
 
 class GitHubForgeAdapter(ForgeAdapter):
     """Operates over `gh` CLI (preferred) or GitHub REST API."""
@@ -396,6 +419,13 @@ class GitHubForgeAdapter(ForgeAdapter):
         base_api = self._api_base()
         return f"{base_api}/repos/{self.repo}/issues/{issue_id}{suffix}"
 
+    def _hooks_api(self) -> str:
+        return f"{self._api_base()}/repos/{self.repo}/hooks"
+
+    def _hook_body(self, url: str, secret: str) -> dict[str, Any]:
+        return {"name": "web", "active": True, "events": ["pull_request", "issues", "issue_comment"],
+                "config": {"url": url, "content_type": "json", "secret": secret}}
+
     def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
         res = _http_json(self._issue_api(issue_id, "/comments"), self._api_headers(), method="POST", payload={"body": body})
         return {"forge": "github", "via": "rest", "issue_id": issue_id, "id": res.get("id")}
@@ -573,6 +603,15 @@ class GitLabForgeAdapter(ForgeAdapter):
     def _issue_api(self, issue_id: str, suffix: str = "") -> str:
         proj = urllib.parse.quote(self.repo, safe="")
         return f"{self._api_base()}/projects/{proj}/issues/{issue_id}{suffix}"
+
+    hook_update_method = "PUT"
+
+    def _hooks_api(self) -> str:
+        return f"{self._api_base()}/projects/{urllib.parse.quote(self.repo, safe='')}/hooks"
+
+    def _hook_body(self, url: str, secret: str) -> dict[str, Any]:
+        return {"url": url, "token": secret, "merge_requests_events": True, "issues_events": True,
+                "note_events": True, "enable_ssl_verification": True}
 
     def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
         res = _http_json(self._issue_api(issue_id, "/notes"), self._api_headers(), method="POST", payload={"body": body})
@@ -795,6 +834,13 @@ class ForgejoForgeAdapter(ForgeAdapter):
     def _issue_api(self, issue_id: str, suffix: str = "") -> str:
         return f"{self._api_base()}/repos/{self.repo}/issues/{issue_id}{suffix}"
 
+    def _hooks_api(self) -> str:
+        return f"{self._api_base()}/repos/{self.repo}/hooks"
+
+    def _hook_body(self, url: str, secret: str) -> dict[str, Any]:
+        return {"type": "gitea", "active": True, "events": ["pull_request", "issues", "issue_comment"],
+                "config": {"url": url, "content_type": "json", "secret": secret}}
+
     def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
         res = _http_json(self._issue_api(issue_id, "/comments"), self._api_headers(), method="POST", payload={"body": body})
         return {"forge": "forgejo", "via": "rest", "issue_id": issue_id, "id": res.get("id")}
@@ -923,6 +969,16 @@ class BitbucketForgeAdapter(ForgeAdapter):
 
     def _issue_api(self, issue_id: str, suffix: str = "") -> str:
         return f"{self._api_base()}/repositories/{self.repo}/issues/{issue_id}{suffix}"
+
+    hook_update_method = "PUT"
+
+    def _hooks_api(self) -> str:
+        return f"{self._api_base()}/repositories/{self.repo}/hooks"
+
+    def _hook_body(self, url: str, secret: str) -> dict[str, Any]:
+        return {"description": "rrm", "url": url, "active": True, "secret": secret,
+                "events": ["pullrequest:created", "pullrequest:updated", "pullrequest:fulfilled", "pullrequest:rejected",
+                           "pullrequest:comment_created", "issue:created", "issue:updated"]}
 
     @bitbucket_issues_gone
     def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
