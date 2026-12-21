@@ -3307,3 +3307,27 @@ def _finding_statuses(web: Harness, p: dict[str, Any], fids: list[str]) -> set[s
     from rrm.web.worker import project_config
     with StoreBundle(project_config(web.app.root, web.db.get_project(p["id"]))) as b:
         return {b.reviews.conn.execute("SELECT status FROM findings WHERE finding_id=?", (f,)).fetchone()[0] for f in fids}
+
+
+def test_new_results_are_assigned_round_robin_and_escalate_when_stale(web: Harness) -> None:
+    for name in ("ann", "bob", "eve"):
+        web.db.create_user(name, "pw-" + name * 4, "approver")
+    p = make_project(web, assign_to=["ann", "bob", "ghost"], escalate_to=["eve"], escalate_after_hours=2)
+    for n in (1, 2, 3):
+        web.hook(p, "pull_request", pr_payload(n), f"a{n}")
+    web.drain()
+    items = web.req("GET", "/api/outbox?status=pending")[1]["items"]
+    assert sorted(i["assignee"] for i in items) == ["ann", "ann", "bob"]  # least loaded first, unknown user skipped
+    assert web.req("GET", "/api/outbox?status=pending&assignee=none")[1]["total"] == 0
+    assert web.req("GET", "/api/outbox?status=pending&assignee=bob")[1]["total"] == 1
+    first = items[0]
+    assert web.req("POST", f"/api/outbox/{first['id']}/assign", {"assignee": "nobody-here"})[0] == 404
+    assert web.req("POST", f"/api/outbox/{first['id']}/assign", {"assignee": "bob"})[1]["assignee"] == "bob"
+    assert web.req("GET", "/api/outbox?status=pending&assignee=me")[1]["total"] == 0  # admin holds none
+    assert web.worker.escalate() == 0  # not stale yet
+    web.db.x("UPDATE outbox SET created_at='2020-01-01T00:00:00'")
+    assert web.worker.escalate() == 3
+    assert {i["assignee"] for i in web.req("GET", "/api/outbox?status=pending")[1]["items"]} == {"eve"}
+    assert web.worker.escalate() == 0  # once per item
+    web.req("POST", f"/api/outbox/{first['id']}/drop")
+    assert web.req("POST", f"/api/outbox/{first['id']}/assign", {"assignee": "ann"})[0] == 409
