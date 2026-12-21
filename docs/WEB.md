@@ -87,3 +87,7 @@ webhook -> verify -> policy filter -> job queue -> worker (review / triage)
 - **Login lockout**: 10 failures in 5 minutes lock the client address *and* the account name (HTTP 429).
 - **TOTP**: enable under Users/Account → Security (RFC 6238, any authenticator app). Secrets are sealed like other secrets; each code works once.
 - **API tokens**: create under Security, send `Authorization: Bearer rrm_…`. Tokens carry the owner's role, skip the CSRF header, and cannot manage 2FA or tokens. Only a hash is stored.
+
+## Backup and restore
+
+`rrm --data-dir D web backup out.tar.gz` snapshots `web.db`, `secret.key` and all project memory (SQLite online backup, safe while serving; refuses to overwrite). The archive holds the encryption key and is created 0600. `rrm --data-dir D web restore out.tar.gz [--force]` unpacks it; stop the server first.

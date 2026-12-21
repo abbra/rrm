@@ -273,6 +273,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--trusted-proxy", action="append", default=[], metavar="CIDR",
                       help="Trust X-Forwarded-For from this proxy network (repeatable), so logs and login throttling see real client IPs")
     p_ws.add_argument("--admin-user", default="", help="Create this admin on first start with the password from $RRM_ADMIN_PASSWORD")
+    p_wb = web_sub.add_parser("backup", help="Write a consistent .tar.gz of the data dir (includes secret.key; keep it private)")
+    p_wb.add_argument("out", help="Archive to create (must not exist)")
+    p_wr = web_sub.add_parser("restore", help="Unpack a backup into --data-dir (server must be stopped)")
+    p_wr.add_argument("archive")
+    p_wr.add_argument("--force", action="store_true", help="Overwrite an existing web.db")
 
     return parser
 
@@ -294,6 +299,15 @@ def _run(args: argparse.Namespace) -> int:
         cfg.save()
         with StoreBundle(cfg) as bundle:
             _print_json(bundle.summary_stats())
+        return 0
+
+    if args.command == "web" and args.web_cmd in ("backup", "restore"):
+        from .web import backup  # noqa: PLC0415
+
+        if args.web_cmd == "backup":
+            print(f"backed up {backup.backup(args.data_dir, args.out)} files to {args.out}")
+        else:
+            print(f"restored {backup.restore(args.archive, args.data_dir, force=args.force)} files into {args.data_dir}")
         return 0
 
     if args.command == "web":
