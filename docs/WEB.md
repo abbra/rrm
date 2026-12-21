@@ -525,3 +525,5 @@ Both open from an "Add user…" / "Add channel…" button and use the same step-
 ## Teams and editing projects
 
 "Add team…" is a two-step form: name (quota and token budget appear only after ticking "Set limits"), then optional members with a role each. An existing project opens in the same stepper (Repository, Access, Behaviour, Model, Webhook) with every step reachable at once and Save always available. Fields appear only when they apply (host for self-hosted forges, GitHub App fields on request, model fields for a real provider) and the policy sections are collapsed until opened.
+
+On an existing team, "Members…" opens a checklist of users with a role each; saving adds, changes or removes only the differences.

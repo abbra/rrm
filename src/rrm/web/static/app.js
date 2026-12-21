@@ -1345,30 +1345,48 @@ function teamWizard(roles, users) {
   });
 }
 
+// Edit who is in an existing team: tick users, pick roles; saving applies only the differences.
+function teamMembersForm(t, roles, users, close) {
+  const have = new Map(t.members.map((m) => [m.username, m.role]));
+  const rows = users.map((u) => ({ u, was: have.get(u.username), on: cbox(have.has(u.username)), role: sel(roles, have.get(u.username) || 'approver', { 'aria-label': `Role of ${u.username}` }) }));
+  const paint = () => rows.forEach((r) => { r.role.hidden = !r.on.checked; });
+  const form = h('form', { class: 'panel nested', onsubmit: guard(async () => {
+    let changed = 0;
+    for (const r of rows) {
+      if (r.on.checked && r.was !== r.role.value) await api('PUT', `/api/teams/${t.id}/members`, { username: r.u.username, role: r.role.value });
+      else if (!r.on.checked && r.was) await api('DELETE', `/api/teams/${t.id}/members/${encodeURIComponent(r.u.username)}`);
+      else continue;
+      changed += 1;
+    }
+    toast(changed ? 'Members updated' : 'No changes', 'ok');
+    await route();
+  }) }, h('h3', null, `Members of ${t.name}`),
+  ...rows.map((r) => h('div', { class: 'row member-pick' }, checkField(r.u.username, r.on), r.role)),
+  h('div', { class: 'row' }, h('button', { type: 'submit', class: 'btn primary' }, 'Save members'), btn('Cancel', close)));
+  form.addEventListener('change', paint);
+  paint();
+  return form;
+}
+
 async function teamsPanel() {
   const [d, users] = await Promise.all([api('GET', '/api/teams'), api('GET', '/api/users')]);
+  const editor = h('div');
   return h('section', { class: 'panel' }, h('h2', null, 'Teams'),
     h('p', { class: 'muted' }, 'A team owns projects (set on the project) and gives its members a role on all of them. Quotas: number of projects and LLM tokens per day across the team.'),
     table(['Team', 'Projects', 'Quota', 'Daily tokens', 'Members', ''], d.items.map((t) => [
       t.name, t.projects.join(', '), t.max_projects || '∞', t.daily_llm_tokens || '∞',
       t.members.map((m) => `${m.username} (${m.role})`).join(', '),
       h('div', { class: 'row' },
-        btn('Add member', async () => {
-          const who = prompt('Username'); if (!who) return;
-          const role = prompt(`Role (${d.roles.join(', ')})`, 'approver'); if (!role) return;
-          await api('PUT', `/api/teams/${t.id}/members`, { username: who.trim(), role: role.trim() });
-          await route();
-        }, 'small'),
-        btn('Remove member', async () => {
-          const who = prompt('Username to remove'); if (!who) return;
-          await api('DELETE', `/api/teams/${t.id}/members/${encodeURIComponent(who.trim())}`);
-          await route();
+        btn('Members…', () => {
+          editor.replaceChildren(teamMembersForm(t, d.roles, users.items, () => editor.replaceChildren()));
+          editor.scrollIntoView?.({ block: 'nearest' });
         }, 'small'),
         btn('Delete', async () => {
           if (!confirm(`Delete team "${t.name}"? Its projects stay, without a team.`)) return;
           await api('DELETE', `/api/teams/${t.id}`);
           await route();
         }, 'danger small'))]), 'No teams.'),
+    editor,
     addPanel('Add team…', () => teamWizard(d.roles, users)));
 }
 

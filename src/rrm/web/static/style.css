@@ -65,7 +65,7 @@ input[readonly], textarea[readonly] { background: var(--muted-bg); }
 .help { color: var(--muted); font-size: .85rem; }
 fieldset { border: 1px solid var(--border); border-radius: var(--radius); padding: .6rem 1rem .4rem; margin: 0 0 1rem; min-width: 0; }
 legend { font-weight: 700; padding: 0 .4rem; }
-.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 0 1.25rem; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 0 1.25rem; }
 .inline-checks { display: flex; flex-wrap: wrap; gap: 0 1.25rem; }
 .inline-checks .field { margin-bottom: .3rem; }
 .panel, .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: .9rem 1rem; margin-bottom: 1rem; }
@@ -302,3 +302,4 @@ h3 { font-size: .95rem; font-weight: 650; margin: 1.25rem 0 .6rem; }
 .policy-section > summary { cursor: pointer; font-weight: 600; padding: .6rem 0; }
 .policy-section[open] > summary { margin-bottom: .4rem; }
 .member-pick { align-items: center; }
+.panel.nested { margin-top: 1rem; background: var(--bg); }
