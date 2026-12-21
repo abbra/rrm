@@ -3102,3 +3102,19 @@ def test_repo_context_looks_for_conventional_test_files_and_skips_what_is_missin
             raise NotImplementedError
 
     assert repoctx.build(NoFiles(), "1", ["a.py"], 5000) == ""
+
+
+def test_path_rules_reach_the_prompt_only_for_matching_files_and_reject_malformed_lines(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm.reviewer import ReviewEngine
+    from rrm.web.policy import normalize_policy, path_guidelines
+
+    seen: list[str] = []
+    real = ReviewEngine.review
+    monkeypatch.setattr(ReviewEngine, "review", lambda self, *a, **kw: (seen.append(kw.get("guidelines", "")), real(self, *a, **kw))[1])
+    p = make_project(web, review_guidelines="be kind", path_rules="src/auth/*: check session fixation\ndocs/*: only spelling")
+    web.hook(p, "pull_request", pr_payload(7), "pr1")
+    web.drain()
+    assert "be kind" in seen[-1] and "check session fixation" in seen[-1] and "only spelling" not in seen[-1]
+    assert path_guidelines("a/*: x", ["b/c"]) == ""
+    with pytest.raises(ValueError, match="glob: guideline"):
+        normalize_policy({"path_rules": "no colon here"})
