@@ -131,6 +131,7 @@ class App:
         r("POST", r"/api/projects/(\d+)/test", self.project_test)
         r("POST", r"/api/projects/(\d+)/sync", self.project_sync)
         r("POST", r"/api/projects/(\d+)/enqueue", self.project_enqueue)
+        r("POST", r"/api/projects/(\d+)/redeliver-selected", self.redeliver_selected)
         r("POST", r"/api/projects/(\d+)/redeliver-ignored", self.redeliver_ignored)
         r("GET", r"/api/projects/(\d+)/memory", self.project_memory)
         r("GET", "/api/outbox", self.outbox_list)
@@ -473,16 +474,43 @@ class App:
             " SELECT 1 FROM deliveries r WHERE r.project_id = x.project_id AND r.outcome = 'queued' "
             " AND (r.reason = 'redelivered #' || x.id OR r.reason LIKE 'redelivered #' || x.id || ':%')) "
             "ORDER BY id LIMIT ?", (p["id"], BULK_REDELIVER_MAX + 1))
-        out = {"replayed": 0, "queued": 0, "ignored": 0, "failed": 0, "more": len(rows) > BULK_REDELIVER_MAX}
-        for row in rows[:BULK_REDELIVER_MAX]:
+        out = self._replay_many(c, p, [r["id"] for r in rows[:BULK_REDELIVER_MAX]])
+        out["more"] = len(rows) > BULK_REDELIVER_MAX
+        self.db.audit(c.user["username"], "webhook_redeliver_ignored",
+                      f"{p['slug']}: " + ", ".join(f"{k}={v}" for k, v in out.items()))
+        return out
+
+    def _replay_many(self, c: "Request", p: dict[str, Any], ids: list[int]) -> dict[str, Any]:
+        out = {"replayed": 0, "queued": 0, "ignored": 0, "failed": 0}
+        for i in ids:
+            d = self.db.get_delivery(i)
             try:
-                status = self._replay(c, p, self.db.get_delivery(row["id"]))["status"]
+                status = self._replay(c, p, d)["status"]
             except ApiError:
                 out["failed"] += 1
                 continue
             out["replayed"] += 1
             out[status if status in ("queued", "ignored") else "ignored"] += 1
-        self.db.audit(c.user["username"], "webhook_redeliver_ignored",
+        return out
+
+    def redeliver_selected(self, c: "Request", pid: str) -> dict[str, Any]:
+        """Replay the chosen deliveries of one project; ids that are foreign or have no stored payload are skipped."""
+        p = self._project(pid)
+        ids = c.json().get("delivery_ids")
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, int) and not isinstance(i, bool) for i in ids):
+            raise ApiError(400, "delivery_ids must be a non-empty list of integers")
+        if len(ids) > BULK_REDELIVER_MAX:
+            raise ApiError(400, f"at most {BULK_REDELIVER_MAX} deliveries per request")
+        if not p["enabled"]:
+            raise ApiError(409, "project is disabled")
+        ids = sorted(set(ids))  # oldest first, so jobs are queued in arrival order
+        marks = ",".join("?" * len(ids))
+        ok = [r["id"] for r in self.db.q(
+            f"SELECT id FROM deliveries WHERE project_id = ? AND payload IS NOT NULL AND id IN ({marks}) ORDER BY id",
+            (p["id"], *ids))]
+        out = self._replay_many(c, p, ok)
+        out["skipped"] = len(ids) - len(ok)
+        self.db.audit(c.user["username"], "webhook_redeliver_selected",
                       f"{p['slug']}: " + ", ".join(f"{k}={v}" for k, v in out.items()))
         return out
 

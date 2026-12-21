@@ -702,6 +702,29 @@ async function viewJobs(q) {
     { onchange: (e) => go('jobs', { tab, status, project: e.target.value }) });
   const d = await api('GET', `/api/${tab}${qs({ status, outcome, project_id: project, limit: LIMIT, offset })}`);
   const nextPage = (o) => go('jobs', { tab, status, outcome, project, offset: o });
+  const allBox = cbox(false, {
+    'aria-label': 'Select all replayable deliveries on page',
+    onchange: () => root.querySelectorAll('input.sel').forEach((c) => { c.checked = allBox.checked; }),
+  });
+  const redeliverSelected = btn('Redeliver selected', async () => {
+    const byProject = new Map();
+    root.querySelectorAll('input.sel:checked').forEach((c) => {
+      byProject.set(c.dataset.project, [...(byProject.get(c.dataset.project) || []), +c.dataset.id]);
+    });
+    if (!byProject.size) throw new Error('Select at least one delivery');
+    if (!confirm(`Re-run ${[...byProject.values()].flat().length} delivery(ies) through their projects' current policies?`)) return;
+    let queued = 0;
+    let ignored = 0;
+    let skipped = 0;
+    for (const [pid, delivery_ids] of byProject) {
+      const r = await api('POST', `/api/projects/${pid}/redeliver-selected`, { delivery_ids });
+      queued += r.queued;
+      ignored += r.ignored;
+      skipped += r.skipped + r.failed;
+    }
+    toast(`${queued} queued, ${ignored} still ignored${skipped ? `, ${skipped} skipped` : ''}`, 'ok');
+    await route();
+  }, 'small');
 
   const content = tab === 'jobs'
     ? table(['ID', 'Project', 'Kind', 'Ref', 'Status', 'Attempts', 'Error', 'Created', 'Finished', ''], d.items.map((j) => [
@@ -714,7 +737,8 @@ async function viewJobs(q) {
       }, 'small'),
     ]), 'No jobs.')
     : tab === 'events' ? eventRows(d.items, true)
-    : table(['Received', 'Project', 'Event', 'Outcome', 'HTTP', 'Reason', 'Delivery', 'From', 'Bytes', ''], d.items.map((x) => [
+    : table([allBox, 'Received', 'Project', 'Event', 'Outcome', 'HTTP', 'Reason', 'Delivery', 'From', 'Bytes', ''], d.items.map((x) => [
+      x.has_payload ? cbox(false, { class: 'sel', 'aria-label': `Select delivery ${x.id}`, 'data-id': x.id, 'data-project': x.project_id }) : '',
       when(x.received_at), x.project_slug, x.event, statusBadge(x.outcome), x.http_status, x.reason,
       h('code', null, x.delivery_id), x.ip, x.size,
       x.has_payload && btn('Redeliver', async () => {
@@ -725,7 +749,7 @@ async function viewJobs(q) {
       }, 'small'),
     ]), 'No webhook deliveries yet. Add the webhook on the forge, then use its "redeliver" or ping button.');
 
-  return h('div', null, h('h1', null, 'Jobs & events'),
+  const root = h('div', null, h('h1', null, 'Jobs & events'),
     h('div', { class: 'tabs' },
       h('a', { href: '#/jobs', 'aria-current': tab === 'jobs' ? 'page' : null }, 'Jobs'),
       h('a', { href: '#/jobs?tab=events', 'aria-current': tab === 'events' ? 'page' : null }, 'Events'),
@@ -735,8 +759,10 @@ async function viewJobs(q) {
         { onchange: (e) => go('jobs', { tab, status: e.target.value, project }) })),
       tab === 'deliveries' && h('label', null, 'Outcome', sel([['', 'All'], 'queued', 'ignored', 'duplicate', 'rejected'], outcome,
         { onchange: (e) => go('jobs', { tab, outcome: e.target.value, project }) })),
-      h('label', null, 'Project', psel)),
+      h('label', null, 'Project', psel),
+      tab === 'deliveries' && redeliverSelected),
     content, pager(d.total, offset, nextPage));
+  return root;
 }
 
 // ---------------------------------------------------------------- users
