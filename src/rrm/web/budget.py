@@ -34,9 +34,16 @@ def tokens_used(raw: Any) -> tuple[int, int]:
     return 0, 0
 
 
+def cost(policy: dict[str, Any], tokens_in: int, tokens_out: int) -> float:
+    """Money for these tokens at the policy's per-million prices (0 when no prices are set)."""
+    return (tokens_in * policy["llm_price_in"] + tokens_out * policy["llm_price_out"]) / 1_000_000
+
+
 def check(db: Any, project: dict[str, Any]) -> None:
     pol, use = project["policy"], db.usage_today(project["id"])
-    for key, used, what in (("daily_llm_calls", use["calls"], "calls"), ("daily_llm_tokens", use["tokens_in"] + use["tokens_out"], "tokens")):
+    spent = cost(pol, use["tokens_in"], use["tokens_out"])
+    for key, used, what in (("daily_llm_calls", use["calls"], "calls"), ("daily_llm_tokens", use["tokens_in"] + use["tokens_out"], "tokens"),
+                            ("daily_llm_cost", spent, "in cost")):
         if pol[key] is not None and used >= pol[key]:
             raise BudgetExceeded(f"daily LLM budget of {pol[key]} {what} used up for {project['slug']}; retrying after midnight UTC",
                                  seconds_to_midnight())

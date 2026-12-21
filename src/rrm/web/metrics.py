@@ -10,7 +10,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
-from .budget import check, today as budget_today, tokens_used
+from .budget import check, cost as budget_cost, today as budget_today, tokens_used
 
 from .db import OUTBOX_STATUSES, WebDB
 
@@ -131,6 +131,9 @@ def render(db: WebDB, counters: WebhookCounters, timings: Timings | None = None)
     use = db.q("SELECT project_id, calls, tokens_in, tokens_out FROM llm_usage WHERE day = ?", (budget_today(),))
     _family(out, "rrm_llm_tokens_today", "gauge", "LLM tokens used today (UTC) by project and direction.",
             [({"project": slugs.get(u["project_id"], ""), "direction": d}, u[f"tokens_{d}"]) for u in use for d in ("in", "out")])
+    priced = {p["id"]: p["policy"] for p in db.list_projects() if p["policy"]["llm_price_in"] or p["policy"]["llm_price_out"]}
+    _family(out, "rrm_llm_cost_today", "gauge", "LLM spend today (UTC) in the policy's price unit, for projects with prices set.",
+            [({"project": slugs.get(u["project_id"], "")}, round(budget_cost(priced[u["project_id"]], u["tokens_in"], u["tokens_out"]), 6)) for u in use if u["project_id"] in priced])
     _family(out, "rrm_llm_calls_today", "gauge", "LLM calls made today (UTC) by project.",
             [({"project": slugs.get(u["project_id"], "")}, u["calls"]) for u in use])
     return "\n".join(out) + "\n"

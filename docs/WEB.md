@@ -378,3 +378,7 @@ Events for other repositories of the same Gerrit/Azure instance are ignored. Azu
 ## Passkeys
 
 With `--public-url` set (the host name becomes the WebAuthn relying-party id and must match what the browser sees), each user can add passkeys under Security and then use "Sign in with a passkey" on the login page, usernameless (discoverable credentials). A passkey login skips the 2FA code; the password stays valid. Challenges are single-use and expire after 5 minutes; origin, RP id, user presence, the signature and the authenticator's sign counter are checked (a counter that does not advance is rejected as a cloned key); failed attempts count towards the login throttle. Deactivated accounts cannot use passkeys. Limits: ES256 (P-256) credentials only, which platform authenticators and FIDO keys provide; attestation is not requested or checked. Verified with a scripted authenticator in the tests; not exercised with a real browser or security key.
+
+## LLM cost
+
+Set `llm_price_in` and `llm_price_out` (price per million tokens, in whatever currency you use) in the project policy and the usage panel shows spend per day, `/metrics` exposes `rrm_llm_cost_today`, and `daily_llm_cost` caps the day's spend: past it, jobs wait until midnight UTC exactly like the call and token budgets. Cost is computed from the tokens the provider reports, at the prices current when you look (changing a price re-prices history); there is no currency conversion or provider price list.

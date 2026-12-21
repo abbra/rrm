@@ -604,7 +604,7 @@ const DEFAULT_POLICY = {
   ignore_authors: [], ignore_labels: [],
   publish: { pr_review: 'manual', issue_triage: 'manual' },
   allowed_verdicts: [...VERDICTS], auto_publish_verdicts: ['approve'],
-  duplicate_threshold: 0.85, auto_publish_min_confidence: 0.8, auto_close_min_confidence: 0.97, skip_paths: [], manual_paths: [], suggest_reviewers: 0, pr_memory: true, mail_reply_cc: [], assign_reviewers: false, cross_project_duplicates: [], suppress_after_dismissals: 0, check_linked_issues: false, require_linked_issue: false, ci_context: false, patch_hygiene: false, require_signoff: false, incremental_review: false, inline_comments: true, review_commands: true, review_guidelines: '', ignore_patterns: [], min_severity: 'info', chunk_large_diffs: true, auto_publish_max_findings: null, daily_llm_calls: null, daily_llm_tokens: null,
+  duplicate_threshold: 0.85, auto_publish_min_confidence: 0.8, auto_close_min_confidence: 0.97, skip_paths: [], manual_paths: [], suggest_reviewers: 0, pr_memory: true, mail_reply_cc: [], assign_reviewers: false, cross_project_duplicates: [], suppress_after_dismissals: 0, check_linked_issues: false, require_linked_issue: false, ci_context: false, patch_hygiene: false, require_signoff: false, incremental_review: false, inline_comments: true, review_commands: true, review_guidelines: '', ignore_patterns: [], min_severity: 'info', chunk_large_diffs: true, auto_publish_max_findings: null, daily_llm_calls: null, daily_llm_tokens: null, llm_price_in: 0, llm_price_out: 0, daily_llm_cost: null,
   duplicate_action: 'comment', duplicate_label: 'duplicate',
   triage_labels: true, label_vocabulary: [], ask_missing_info: false, needs_info_label: 'needs-info', labels_from_history: false, comment_on_non_duplicates: false, dry_run: false,
   poll_minutes: 0, sync_hours: 0, stale_days: 0, stale_message: 'This issue has had no activity for {days} days. Is it still relevant?', stale_label: 'stale', stale_close_days: 0, stale_close_message: 'Closing this issue after {days} days without activity. Feel free to reopen it if it is still relevant.', spam_action: 'off', spam_label: 'spam', priority_rules: [],
@@ -636,6 +636,9 @@ const POLICY_SECTIONS = [
     ['manual_paths', 'list', 'Always require approval for paths', 'Comma-separated globs, e.g. security/*. A PR touching any of them is never auto-published.'],
     ['auto_close_min_confidence', 'float', 'Auto-close min confidence (0–1)', 'Duplicates that would also be closed need at least this confidence to publish automatically.'],
     ['daily_llm_calls', 'optint', 'Daily LLM calls', 'Calls per UTC day; then reviews and triage wait until midnight. Blank: unlimited.'],
+    ['llm_price_in', 'money', 'Price per million input tokens', 'In your own currency unit; 0 = unpriced. Used to show spend and to enforce the daily cost limit.'],
+    ['llm_price_out', 'money', 'Price per million output tokens', 'Same unit as the input price.'],
+    ['daily_llm_cost', 'optmoney', 'Daily LLM spend limit', 'Checked before each call, from the prices above. Blank: unlimited.'],
     ['daily_llm_tokens', 'optint', 'Daily LLM tokens', 'Input plus output tokens per UTC day (as reported by the provider; checked before each call). Blank: unlimited.'],
     ['auto_publish_max_findings', 'optint', 'Auto-publish max findings', 'PR reviews with more findings than this wait for approval. Empty: no limit.'],
     ['dry_run', 'bool', 'Dry run', 'Never post to the forge, even when approved or on auto.'],
@@ -722,6 +725,12 @@ function policyEditor(policy) {
     } else if (type === 'optint') {
       c = inp('number', v ?? '', { min: 0, step: 1, placeholder: 'server default' });
       readers.push([path, () => (c.value.trim() === '' ? null : num(c, label, true))]);
+    } else if (type === 'money') {
+      c = inp('number', v, { min: 0, step: 0.01 });
+      readers.push([path, () => num(c, label, false)]);
+    } else if (type === 'optmoney') {
+      c = inp('number', v ?? '', { min: 0, step: 0.01, placeholder: 'unlimited' });
+      readers.push([path, () => (c.value.trim() === '' ? null : num(c, label, false))]);
     } else if (type === 'text') {
       c = h('textarea', { rows: 5, maxlength: 4000 }, v || '');
       readers.push([path, () => c.value.trim()]);
@@ -1009,8 +1018,8 @@ function usagePanel(id) {
     const u = await api('GET', `/api/projects/${id}/usage`);
     const lim = (v) => (v == null ? '∞' : v);
     out.replaceChildren(
-      h('p', null, `Today: ${u.today.calls} / ${lim(u.limits.daily_llm_calls)} calls, ${u.today.tokens_in + u.today.tokens_out} / ${lim(u.limits.daily_llm_tokens)} tokens.`),
-      table(['Day (UTC)', 'Calls', 'Tokens in', 'Tokens out'], u.history.map((x) => [x.day, x.calls, x.tokens_in, x.tokens_out]), 'No LLM calls yet.'));
+      h('p', null, `Today: ${u.today.calls} / ${lim(u.limits.daily_llm_calls)} calls, ${u.today.tokens_in + u.today.tokens_out} / ${lim(u.limits.daily_llm_tokens)} tokens` + (u.priced ? `, cost ${u.today.cost} / ${lim(u.limits.daily_llm_cost)}.` : '.')),
+      table(['Day (UTC)', 'Calls', 'Tokens in', 'Tokens out'].concat(u.priced ? ['Cost'] : []), u.history.map((x) => [x.day, x.calls, x.tokens_in, x.tokens_out].concat(u.priced ? [x.cost] : [])), 'No LLM calls yet.'));
   };
   paint().catch(() => out.replaceChildren(h('p', { class: 'error' }, 'Could not load usage.')));
   return h('section', { class: 'panel' },

@@ -48,6 +48,9 @@ DEFAULT_POLICY: dict[str, Any] = {
     "auto_close_min_confidence": 0.97,  # closing a duplicate automatically needs more certainty than commenting
     "daily_llm_calls": None,  # None: unlimited; else LLM calls per UTC day, then jobs wait for midnight
     "daily_llm_tokens": None,
+    "llm_price_in": 0.0,
+    "llm_price_out": 0.0,
+    "daily_llm_cost": None,
     "auto_publish_max_findings": None,  # None: no limit; else PR reviews with more findings wait for a human
     "duplicate_action": "comment",
     "duplicate_label": "duplicate",
@@ -115,6 +118,13 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
         v = out[key]
         if v is not None and (isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 10**10):
             raise ValueError(f"policy.{key} must be null or a non-negative integer")
+    for key in ("llm_price_in", "llm_price_out", "daily_llm_cost"):
+        v = out[key]
+        if v is None and key == "daily_llm_cost":
+            continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 10**6:
+            raise ValueError(f"policy.{key} must be a non-negative number" + (" or null" if key == "daily_llm_cost" else ""))
+        out[key] = float(v)
     sd = out["suppress_after_dismissals"]
     if isinstance(sd, bool) or not isinstance(sd, int) or not 0 <= sd <= 1000:
         raise ValueError("policy.suppress_after_dismissals must be an integer between 0 and 1000")
