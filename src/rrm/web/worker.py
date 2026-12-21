@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import dataclasses
 import logging
 import threading
@@ -135,6 +136,21 @@ class Worker:
             self.db.audit("system", "retention_cleanup", ", ".join(f"{k}={v}" for k, v in sorted(removed.items())))
         return counts
 
+    def schedule_syncs(self) -> int:
+        """Queue sync_issues for projects whose last sync (any outcome) is older than their sync_hours."""
+        made = 0
+        for project in self.db.list_projects():
+            hours = project["policy"]["sync_hours"]
+            if not project["enabled"] or not project["policy"]["triage_issues"] or hours <= 0:
+                continue
+            cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).replace(microsecond=0).isoformat()
+            if self.db.one("SELECT 1 FROM jobs WHERE project_id=? AND kind='sync_issues' AND "
+                           "(status IN ('queued','running') OR created_at > ?)", (project["id"], cutoff)):
+                continue
+            self.db.enqueue_job(project["id"], "sync_issues")
+            made += 1
+        return made
+
     def nudge_stale(self) -> int:
         """Queue a reminder for each open issue idle longer than the project's stale_days (never auto-published)."""
         made = 0
@@ -178,6 +194,7 @@ class Worker:
                 self._next_cleanup = time.monotonic() + self.cleanup_interval
                 self.cleanup()
                 self.nudge_stale()
+                self.schedule_syncs()
         finally:
             self._cleanup_lock.release()
 

@@ -172,3 +172,7 @@ With `pr_memory` (default on) a PR review comment also lists the issues the PR s
 ### Job control
 
 Admins can cancel a *queued* job (status `cancelled`; a running job cannot be interrupted and finishes normally), move a queued job to the front with "Run next" (`POST /api/jobs/<id>/priority`, integer -100..100, higher runs first, default 0), and retry failed or cancelled jobs. All three are audited.
+
+### Scheduled issue sync
+
+`sync_hours: N` queues a `sync_issues` job for the project when its last one (any outcome) is older than N hours. The check runs on the hourly maintenance tick, so the effective granularity is one hour. 0 (default) keeps sync manual.
