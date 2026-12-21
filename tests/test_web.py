@@ -1636,3 +1636,27 @@ def test_sessions_can_be_listed_and_revoked_but_only_your_own(web: Harness) -> N
     assert web.req("GET", "/api/me/sessions")[0] == 200  # this session survives
     web.cookie = first
     assert web.req("GET", "/api/me/sessions")[0] == 401  # the revoked session is dead
+
+
+def test_recovery_codes_replace_a_lost_authenticator_once_each(web: Harness) -> None:
+    _, t = web.req("POST", "/api/me/totp/setup")
+    _, done = web.req("POST", "/api/me/totp/enable", {"code": _login_code(web, t["secret"])})
+    codes = done["recovery_codes"]
+    assert len(codes) == 10 and web.req("GET", "/api/me/totp")[1]["recovery_left"] == 10
+    assert not any(c in json.dumps(web.db.q("SELECT * FROM recovery_codes")) for c in codes)  # only hashes are stored
+
+    def login(code: str) -> int:
+        web.cookie = ""
+        return web.req("POST", "/api/login", {"username": "admin", "password": "correct horse", "code": code})[0]
+
+    assert login(codes[0].upper().replace("-", " ")) == 200  # case and separator do not matter
+    assert login(codes[0]) == 401  # single use
+    assert login("deadbe-efdead") == 401
+    assert web.db.one("SELECT COUNT(*) n FROM recovery_codes")["n"] == 9
+
+    assert login(codes[1]) == 200
+    assert web.req("POST", "/api/me/totp/recovery-codes", {"password": "wrong"})[0] == 403
+    fresh = web.req("POST", "/api/me/totp/recovery-codes", {"password": "correct horse"})[1]["recovery_codes"]
+    assert login(codes[2]) == 401 and login(fresh[0]) == 200  # regenerating invalidates the old set
+    web.req("POST", "/api/me/totp/disable", {"password": "correct horse"})
+    assert web.db.one("SELECT COUNT(*) n FROM recovery_codes")["n"] == 0
