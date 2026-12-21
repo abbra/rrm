@@ -1385,3 +1385,18 @@ def test_redeliver_dry_run_changes_nothing_and_replay_cap_applies(web: Harness, 
     assert again["replayed"] == 0 and again["capped"] is True
     one = web.req("POST", "/api/deliveries/1/redeliver", {})
     assert one[0] == 429
+
+
+def test_unsupported_forge_feature_skips_the_job_without_retries(web: Harness) -> None:
+    from rrm.forges import ForgeUnsupported
+
+    p = make_project(web)
+
+    def gone(classifier, **kw):
+        raise ForgeUnsupported("issue API retired")
+
+    web.adapter.fetch_issues = gone  # type: ignore[attr-defined]
+    jid = web.req("POST", f"/api/projects/{p['id']}/sync")[1]["job_id"]
+    web.drain()
+    job = web.db.one("SELECT status, attempts, error FROM jobs WHERE id = ?", (jid,))
+    assert (job["status"], job["attempts"]) == ("done", 1) and "retired" in job["error"]

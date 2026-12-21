@@ -348,3 +348,17 @@ def test_glab_cli_issue_listing_paginates(monkeypatch: pytest.MonkeyPatch) -> No
     got = create_forge_adapter("gitlab", repo="g/p").fetch_issues(TopicClassifier(), state="open", limit=500)
     assert len(got) == 130
     assert [c[c.index("--page") + 1] for c in calls] == ["1", "2"] and "100" in calls[0]
+
+
+def test_bitbucket_retired_issue_api_is_a_clear_permanent_error(mock: MockForge) -> None:
+    from rrm.forges import ForgeUnsupported
+
+    bb = adapter("bitbucket", mock, "w/r")
+    for call in (lambda: bb.fetch_issues(TopicClassifier()), lambda: bb.post_issue_comment("1", "x"), lambda: bb.close_issue("1")):
+        mock.failures.append((410, {}))
+        with pytest.raises(ForgeUnsupported, match="retired its issue API"):
+            call()
+    mock.failures.append((500, {}))  # other errors are not rewritten (and would be retried by the job runner)
+    with pytest.raises(Exception) as err:
+        bb.fetch_issues(TopicClassifier())
+    assert not isinstance(err.value, ForgeUnsupported)
