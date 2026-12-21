@@ -179,8 +179,11 @@ class WebDB:
         """Re-save every project so values written before encryption was enabled are sealed (idempotent)."""
         for r in self.q("SELECT id, token, webhook_secret, llm_json FROM projects"):
             llm = json.loads(r["llm_json"])
-            if any(v and not v.startswith("enc1:") for v in (r["token"], r["webhook_secret"], llm.get("api_key", ""))):
+            pem = (llm.get("github_app") or {}).get("private_key", "")
+            if any(v and not v.startswith("enc1:") for v in (r["token"], r["webhook_secret"], llm.get("api_key", ""), pem)):
                 llm["api_key"] = self._seal(llm.get("api_key", ""))
+                if llm.get("github_app") and not llm["github_app"]["private_key"].startswith("enc1:"):
+                    llm["github_app"]["private_key"] = self._seal(llm["github_app"]["private_key"])
                 self.x("UPDATE projects SET token=?, webhook_secret=?, llm_json=? WHERE id=?",
                        (self._seal(r["token"]), self._seal(r["webhook_secret"]), json.dumps(llm), r["id"]))
 
@@ -194,6 +197,9 @@ class WebDB:
                 for r in self.conn.execute("SELECT id, token, webhook_secret, llm_json FROM projects").fetchall():
                     llm = json.loads(r["llm_json"])
                     llm["api_key"] = new.seal(self._open(llm.get("api_key", "")))
+                    if llm.get("github_app"):
+                        llm["github_app"]["private_key"] = new.seal(self._open(llm["github_app"]["private_key"]))
+                        n += 1
                     n += sum(1 for v in (r["token"], r["webhook_secret"], llm["api_key"]) if v)
                     self.conn.execute("UPDATE projects SET token=?, webhook_secret=?, llm_json=? WHERE id=?", (
                         new.seal(self._open(r["token"])), new.seal(self._open(r["webhook_secret"])), json.dumps(llm), r["id"]))
@@ -477,6 +483,8 @@ class WebDB:
         r["token"], r["webhook_secret"] = self._open(r["token"]), self._open(r["webhook_secret"])
         r["llm"] = json.loads(r.pop("llm_json"))
         r["llm"]["api_key"] = self._open(r["llm"].get("api_key", ""))
+        if r["llm"].get("github_app"):
+            r["llm"]["github_app"]["private_key"] = self._open(r["llm"]["github_app"]["private_key"])
         r["policy"] = json.loads(r.pop("policy_json"))
         return r
 
@@ -523,6 +531,22 @@ class WebDB:
                 llm[k] = str(llm_in[k]).strip()
         if llm_in.get("api_key"):
             llm["api_key"] = str(llm_in["api_key"])
+        if "github_app" in data:  # {} removes it; an empty private_key keeps the stored one
+            app_in = data["github_app"] or {}
+            if not app_in:
+                llm.pop("github_app", None)
+            else:
+                keep = llm.get("github_app") or {}
+                app = {"app_id": str(app_in.get("app_id", keep.get("app_id", ""))).strip(),
+                       "installation_id": str(app_in.get("installation_id", keep.get("installation_id", ""))).strip(),
+                       "private_key": str(app_in.get("private_key") or keep.get("private_key", "")).strip()}
+                if forge != "github":
+                    raise ValueError("GitHub App credentials only work with the github forge")
+                if not (app["app_id"].isdigit() and app["installation_id"].isdigit()):
+                    raise ValueError("github_app.app_id and installation_id must be numbers")
+                if not app["private_key"].startswith("-----BEGIN"):
+                    raise ValueError("github_app.private_key must be the app's PEM private key")
+                llm["github_app"] = app
         if llm["provider"] not in ("heuristic", "openai", "anthropic", "ollama"):
             raise ValueError("llm.provider must be heuristic|openai|anthropic|ollama")
         policy = normalize_policy(data["policy"] if "policy" in data else (existing["policy"] if existing else None))
@@ -535,6 +559,8 @@ class WebDB:
         now = now_iso()
         token, secret = self._seal(token), self._seal(secret)
         llm = {**llm, "api_key": self._seal(llm.get("api_key", ""))}
+        if llm.get("github_app"):
+            llm["github_app"] = {**llm["github_app"], "private_key": self._seal(llm["github_app"]["private_key"])}
         try:
             if existing:
                 self.x(

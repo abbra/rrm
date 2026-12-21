@@ -26,6 +26,7 @@ from .inline import inline_comments
 from .routing import linked_issues, memory_note, reviewers_note, similar_prs, suggest_reviewers
 from .policy import effective_verdict, filter_findings, matches_any, should_auto_publish
 from .budget import BudgetExceeded
+from .github_app import installation_token
 from .triage import issue_to_forum_item, triage_comment, triage_issue
 
 log = logging.getLogger("rrm.web.worker")
@@ -46,8 +47,8 @@ def project_config(root: Path, project: dict[str, Any]) -> RRMConfig:
 
 def project_adapter(project: dict[str, Any]) -> ForgeAdapter:
     # shortcut: REST only (use_cli=False) so the server never depends on gh/glab/fj login state.
-    return create_forge_adapter(project["forge"], repo=project["repo"], host=project["host"],
-                                token=project["token"], use_cli=False)
+    token = installation_token(project) if project["llm"].get("github_app") else project["token"]
+    return create_forge_adapter(project["forge"], repo=project["repo"], host=project["host"], token=token, use_cli=False)
 
 
 def project_llm(project: dict[str, Any]):

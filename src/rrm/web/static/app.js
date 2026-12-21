@@ -754,6 +754,10 @@ async function viewProject(id) {
     provider: sel(PROVIDERS, p.llm?.provider),
     model: inp('text', p.llm?.model),
     baseUrl: inp('text', p.llm?.base_url, { placeholder: 'provider default' }),
+    appId: inp('text', p.github_app?.app_id, { inputmode: 'numeric' }),
+    installId: inp('text', p.github_app?.installation_id, { inputmode: 'numeric' }),
+    appKey: h('textarea', { rows: 4, class: 'mono', autocomplete: 'off', spellcheck: 'false',
+      placeholder: p.github_app ? 'key set — leave empty to keep' : '-----BEGIN RSA PRIVATE KEY-----' }),
     apiKey: inp('password', '', { autocomplete: 'new-password', placeholder: p.llm?.has_api_key ? 'key set — leave empty to keep' : 'API key (if required)' }),
   };
   const urlOut = h('code');
@@ -775,6 +779,9 @@ async function viewProject(id) {
       policy: policy.read(),
     };
     if (c.token.value) body.token = c.token.value;
+    if (c.appId.value.trim() || c.installId.value.trim() || c.appKey.value.trim()) {
+      body.github_app = { app_id: c.appId.value.trim(), installation_id: c.installId.value.trim(), private_key: c.appKey.value.trim() };
+    } else if (p.github_app) body.github_app = {};  // all fields cleared: remove the app
     if (c.apiKey.value) body.llm.api_key = c.apiKey.value;
     return body;
   };
@@ -796,6 +803,9 @@ async function viewProject(id) {
     field('Bot login', c.bot, 'Account the bot posts as; its own activity is ignored.'),
     checkField('Enabled', c.enabled, 'Disabled projects reject webhooks.')),
   field(p.has_token ? 'Forge token (set)' : 'Forge token', c.token, p.has_token ? 'A token is stored. Enter a new one to replace it.' : 'Needed to read PRs/issues and publish responses.')),
+  h('fieldset', null, h('legend', null, 'GitHub App (optional, replaces the token)'), h('div', { class: 'fields' },
+    field('App ID', c.appId), field('Installation ID', c.installId),
+    field(p.github_app ? 'Private key (set)' : 'Private key', c.appKey, 'PEM of the app. Installation tokens are minted and renewed automatically; needs the openssl binary on the server.'))),
   h('fieldset', null, h('legend', null, 'Webhook'),
     h('p', null, 'URL: ', urlOut, ' ', btn('Copy', () => copy(urlOut.textContent), 'small')),
     field('Webhook secret', c.secret, 'Takes effect on Save; update the secret in the forge as well.'),

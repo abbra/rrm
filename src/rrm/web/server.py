@@ -172,7 +172,9 @@ class App:
                                  "webhook_secret", "policy", "created_at")}
         if not reveal:
             out["webhook_secret"] = ""  # only admins may read it
-        out.update(has_token=bool(p["token"]), webhook_path=f"/hooks/{p['slug']}",
+        app = llm.get("github_app")
+        out.update(has_token=bool(p["token"]),
+                   github_app={"app_id": app["app_id"], "installation_id": app["installation_id"]} if app else None, webhook_path=f"/hooks/{p['slug']}",
                    llm={"provider": llm["provider"], "model": llm["model"], "base_url": llm["base_url"],
                         "has_api_key": bool(llm.get("api_key"))})
         if counts:
@@ -724,8 +726,8 @@ class App:
         p = self._project(pid)
         if not self.public_url:
             raise ApiError(400, "start the server with --public-url so the forge knows where to deliver")
-        if not p["token"]:
-            raise ApiError(400, "the project has no forge token")
+        if not (p["token"] or p["llm"].get("github_app")):
+            raise ApiError(400, "the project has no forge token or GitHub App")
         try:
             res = project_adapter(p).register_webhook(f"{self.public_url}/hooks/{p['slug']}", p["webhook_secret"])
         except Exception as exc:  # report forge/permission problems to the admin verbatim
