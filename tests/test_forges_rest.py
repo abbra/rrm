@@ -164,3 +164,28 @@ def test_github_issue_listing_paginates_and_respects_limit(mock: MockForge) -> N
     mock.requests.clear()  # limit reached on page 1: no second request
     assert [i.external_id for i in gh.fetch_issues(TopicClassifier(), state="open", limit=2)] == ["1", "2"]
     assert len(mock.requests) == 1
+
+
+def _paged_issues(mock: MockForge, route: str, cap: int, total: int, per_key: str) -> None:
+    """Serve `total` issues; the server clamps the requested page size to `cap`, like real forges."""
+    def reply(query: dict[str, list[str]]) -> list[dict[str, Any]]:
+        size = min(int(query[per_key][0]), cap)
+        start = (int(query["page"][0]) - 1) * size
+        return [{"number": n, "iid": n, "title": f"t{n}", "state": "open", "user": {"login": "u"}, "labels": []}
+                for n in range(start + 1, min(start + size, total) + 1)]
+    mock.responses[("GET", route)] = reply
+
+
+def test_gitlab_issue_listing_paginates(mock: MockForge) -> None:
+    _paged_issues(mock, "/api/v4/projects/g%2Fp/issues", cap=100, total=230, per_key="per_page")
+    got = adapter("gitlab", mock, "g/p").fetch_issues(TopicClassifier(), state="all", limit=150)
+    assert [i.external_id for i in got] == [str(n) for n in range(1, 151)]
+    assert [r["path"].split("?")[1] for r in mock.requests] == [
+        "state=all&per_page=100&page=1", "state=all&per_page=100&page=2"]
+
+
+def test_forgejo_issue_listing_paginates_with_server_page_cap(mock: MockForge) -> None:
+    _paged_issues(mock, "/api/v1/repos/o/r/issues", cap=50, total=120, per_key="limit")
+    got = adapter("forgejo", mock, "o/r").fetch_issues(TopicClassifier(), state="open", limit=500)
+    assert len(got) == 120 and got[-1].external_id == "120"  # ends on the short third page
+    assert len(mock.requests) == 3 and "limit=50&page=3" in mock.requests[-1]["path"]
