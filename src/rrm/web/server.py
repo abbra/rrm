@@ -29,6 +29,7 @@ from ..models import ReviewFinding, ReviewRecord
 from ..topics import TopicClassifier
 from . import totp
 from .db import OUTBOX_STATUSES, ROLES, WebDB, now_iso
+from .ldapauth import LDAP, LDAPDenied, LDAPError
 from .oidc import OIDC, OIDCError, STATE_TTL
 from .intake import handle_mail, handle_webhook, replay_webhook
 from .metrics import CONTENT_TYPE, WebhookCounters, render as render_metrics
@@ -125,8 +126,9 @@ def _int(value: str | None, default: int, lo: int = 0, hi: int = 1000) -> int:
 class App:
     def __init__(self, db: WebDB, root: Path, *, public_url: str = "", secure_cookies: bool = False,
                  worker: Worker | None = None, metrics_token: str = "", trusted_proxies: tuple[str, ...] = (),
-                 oidc: OIDC | None = None) -> None:
+                 oidc: OIDC | None = None, ldap: LDAP | None = None) -> None:
         self.oidc = oidc
+        self.ldap = ldap
         # X-Forwarded-For is honoured only when the TCP peer is inside one of these networks
         self.trusted_proxies = [ipaddress.ip_network(n, strict=False) for n in trusted_proxies]
         self.db, self.root, self.public_url = db, Path(root), public_url.rstrip("/")
@@ -317,7 +319,7 @@ class App:
     # ---- auth -----------------------------------------------------------------------
     def session(self, c: "Request") -> dict[str, Any]:
         return {"authenticated": bool(c.user), "setup_required": bool(self.setup_token),
-                "username": c.user["username"] if c.user else "", "role": c.user["role"] if c.user else "", "public_url": self.public_url, "oidc": self.oidc is not None,
+                "username": c.user["username"] if c.user else "", "role": c.user["role"] if c.user else "", "public_url": self.public_url, "oidc": self.oidc is not None, "ldap": self.ldap is not None,
                 "memberships": self.db.member_roles(c.user["id"]) if c.user else {}}
 
     def _login_response(self, c: "Request", user: dict[str, Any]) -> dict[str, Any]:
@@ -384,12 +386,14 @@ class App:
         if any(self._throttled(k) for k in keys):
             raise ApiError(429, "too many failed logins; try again later")
         user = self.db.check_login(str(b.get("username", "")), str(b.get("password", "")))
+        if not user and self.ldap:
+            user = self._ldap_login(c, str(b.get("username", "")), str(b.get("password", "")))
         if not user:
             for k in keys:
                 self._fail(k)
             self.db.audit(str(b.get("username", ""))[:64], "login_failed", c.ip)
             raise ApiError(401, "invalid username or password")
-        if user["totp_secret"]:
+        if user["totp_secret"] and not str(user["sso"] or "").startswith("ldap|"):  # the directory owns directory users' factors
             code = str(b.get("code", ""))
             if not code:
                 return {"totp_required": True}  # password was right; ask for the second factor
@@ -400,6 +404,20 @@ class App:
                 raise ApiError(401, "invalid authentication code")
         self.db.audit(user["username"], "login", c.ip)
         return self._login_response(c, user)
+
+    def _ldap_login(self, c: "Request", username: str, password: str) -> dict[str, Any] | None:
+        """Directory sign-in for names that are not local password accounts (a local account is never taken over)."""
+        local = self.db.one("SELECT sso FROM users WHERE username = ?", (username.strip(),))
+        if local and not str(local["sso"] or "").startswith("ldap|"):
+            return None
+        try:
+            dn, groups = self.ldap.authenticate(username, password)  # type: ignore[union-attr]
+            return self.db.sso_user(f"ldap|{dn.lower()}", username.strip().lower()[:64], self.ldap.role_for(groups), sync_role=bool(self.ldap.role_map))  # type: ignore[union-attr]
+        except LDAPDenied:
+            return None
+        except (LDAPError, ValueError) as exc:
+            self.db.audit(username.strip()[:64], "login_failed", f"{c.ip} (ldap: {exc})")
+            return None
 
     # ---- own account: two-factor and API tokens (session only, never via a bearer token) ----
     def _session_only(self, c: "Request") -> None:

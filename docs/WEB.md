@@ -366,3 +366,7 @@ Both forges are review-only: issue sync and triage are not available (sync jobs 
 | events | `patchset-created`, `change-merged`, `change-abandoned`, `comment-added` | PR created, updated, commented on |
 
 Events for other repositories of the same Gerrit/Azure instance are ignored. Azure has no unified-diff endpoint, so the diff is rebuilt from file contents (at most 100 files per PR); a Gerrit change is reviewed at its current patch set. CI context reads Azure PR statuses; Gerrit CI is not read.
+
+## LDAP sign-in
+
+`--ldap-url ldaps://ldap.example.org --ldap-user-dn 'uid={user},ou=people,dc=example,dc=org'` lets directory users sign in on the normal form. The server binds as the user (simple bind; a login name is DN-escaped and an empty password is refused) and reads that entry's `memberOf`. `--ldap-role-map 'cn=rrm-admins,ou=groups,dc=example,dc=org=admin;cn=devs,...=approver'` (`;`-separated, highest match wins, re-evaluated at each sign-in) and `--ldap-default-role` decide the role. First sign-in creates the account. Local password accounts are tried first and never taken over: a name that exists locally is not sent to the directory. Directory users skip the local 2FA prompt. Use `ldaps://`, or `ldap://` with `--ldap-starttls` (`--ldap-ca-file` for a private CA); plain `ldap://` logs a warning because passwords travel in clear. Limits: the DN comes from a template (no search-then-bind), no referrals, no SASL; tested against a fake directory only, not a real server.

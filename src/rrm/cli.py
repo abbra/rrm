@@ -278,6 +278,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--oidc-default-role", choices=("viewer", "approver", "admin"), default="viewer", help="Role of users created at first sign-in")
     p_ws.add_argument("--oidc-role-claim", default="", help="ID-token claim that lists the user's groups (e.g. groups); the role is then re-evaluated at every sign-in")
     p_ws.add_argument("--oidc-role-map", default="", help="group=role pairs, comma-separated (e.g. rrm-admins=admin,devs=approver); highest match wins")
+    p_ws.add_argument("--ldap-url", default="", help="Enable LDAP sign-in (ldaps://host or ldap://host with --ldap-starttls)")
+    p_ws.add_argument("--ldap-user-dn", default="", help="User DN template, e.g. uid={user},ou=people,dc=example,dc=org")
+    p_ws.add_argument("--ldap-starttls", action="store_true")
+    p_ws.add_argument("--ldap-ca-file", default="")
+    p_ws.add_argument("--ldap-default-role", choices=("viewer", "approver", "admin"), default="viewer")
+    p_ws.add_argument("--ldap-role-map", default="", help="group-DN=role pairs separated by ';' (the user's memberOf values); highest match wins")
     p_ws.add_argument("--oidc-allowed-domain", default="", help="Only accept e-mail addresses at this domain")
     p_ws.add_argument("--log-format", choices=("text", "json"), default="text", help="json: one JSON object per log line")
     p_ws.add_argument("--backup-dir", default="", help="Write timestamped backups here (outside --data-dir; created 0700, archives hold secret.key)")
@@ -359,7 +365,9 @@ def _run(args: argparse.Namespace) -> int:
                      backup_dir=args.backup_dir, backup_hours=args.backup_hours, backup_keep=args.backup_keep, backup_command=args.backup_command,
                      oidc_issuer=args.oidc_issuer, oidc_client_id=args.oidc_client_id,
                      oidc_default_role=args.oidc_default_role, oidc_allowed_domain=args.oidc_allowed_domain,
-                     oidc_role_claim=args.oidc_role_claim, oidc_role_map=args.oidc_role_map)
+                     oidc_role_claim=args.oidc_role_claim, oidc_role_map=args.oidc_role_map,
+                     ldap_url=args.ldap_url, ldap_user_dn=args.ldap_user_dn, ldap_starttls=args.ldap_starttls,
+                     ldap_default_role=args.ldap_default_role, ldap_role_map=args.ldap_role_map, ldap_ca_file=args.ldap_ca_file)
 
     if args.command == "db" and args.db_cmd == "inspect":
         _print_json(inspect_database(args.db_path))

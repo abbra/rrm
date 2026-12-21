@@ -203,6 +203,7 @@ function showAuth() {
   h('h1', null, setup ? 'Initial setup' : 'Sign in'),
   setup && h('p', { class: 'muted' }, 'Create the first administrator. The setup token is printed in the server log.'),
   setup && field('Setup token', token),
+  !setup && state.session.ldap && h('p', { class: 'muted' }, 'Directory (LDAP) accounts sign in here with their directory password.'),
   field('Username', user),
   field('Password', pass),
   codeField,
