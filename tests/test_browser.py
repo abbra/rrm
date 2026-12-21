@@ -221,3 +221,49 @@ def test_add_user_and_channel_wizards(web: Harness, chrome: CDP) -> None:  # noq
     chrome.wait_for("document.body.innerText.includes('webhook')")
     ch = web.req("GET", "/api/channels")[1]["items"]
     assert [(c["kind"], c["events"]) for c in ch] == [("webhook", ["outbox_pending"])]
+
+
+def test_team_and_project_edit_wizards(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    p = make_project(web)
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    step = "document.querySelector('.wizard-step:not([hidden])')"
+    submit = "[...document.querySelectorAll('form.wizard button[type=submit]')].pop()"
+
+    def go(route: str, ready: str) -> None:
+        chrome.call("Page.navigate", url=f"{web.base}/#/{route}")
+        chrome.eval("location.reload()")
+        chrome.wait_for(ready)
+
+    def set_(sel: str, v: str, ev: str = "input") -> None:
+        chrome.eval(f"(() => {{ const e = document.querySelector({json.dumps(sel)}); e.value = {json.dumps(v)}; e.dispatchEvent(new Event({json.dumps(ev)}, {{bubbles: true}})); }})()")
+
+    # team: quota fields appear only when limits are asked for; ticked members are added with their role
+    go("users", "[...document.querySelectorAll('.panel.add button')].some((b) => b.textContent.startsWith('Add team'))")
+    chrome.eval("[...document.querySelectorAll('.panel.add button')].find((b) => b.textContent.startsWith('Add team')).click()")
+    chrome.wait_for("document.querySelector('.panel.add form.wizard') !== null")
+    set_(".panel.add input[type=text]", "QA")
+    assert chrome.eval(f"!{step}.innerText.includes('Project quota')")
+    chrome.eval("document.getElementById([...document.querySelectorAll('.panel.add label')].find((l) => l.textContent.includes('Set limits')).htmlFor).click()")
+    assert chrome.eval(f"{step}.innerText.includes('Project quota')")
+    set_(".panel.add input[type=number]", "3")
+    chrome.eval(f"{submit}.click()")
+    chrome.wait_for(f"{step}.querySelector('h2').textContent === 'Members'")
+    chrome.eval("document.getElementById([...document.querySelectorAll('.panel.add label')].find((l) => l.textContent.includes('admin')).htmlFor).click()")
+    chrome.eval(f"{submit}.click()")
+    chrome.wait_for("document.body.innerText.includes('admin (approver)')")
+    team = web.req("GET", "/api/teams")[1]["items"][0]
+    assert (team["name"], team["max_projects"], team["members"]) == ("QA", 3, [{"username": "admin", "role": "approver"}])
+
+    # project edit: every step is open at once, nothing else changes when one field is saved
+    before = web.req("GET", f"/api/projects/{p['id']}")[1]
+    go(f"projects/{p['id']}", "document.querySelector('form.wizard') !== null")
+    assert chrome.eval("[...document.querySelectorAll('.stepper li')].map((l) => l.innerText).join()") == "Repository,Access,Behaviour,Model,Webhook"
+    assert chrome.eval("document.querySelectorAll('.stepper a').length") == 4  # all but the current step are links
+    set_("form.wizard input[type=text]", "Renamed")
+    chrome.eval(f"{submit}.click()")
+    chrome.wait_for("document.querySelector('main h1').textContent === 'Renamed'")
+    after = web.req("GET", f"/api/projects/{p['id']}")[1]
+    assert after["name"] == "Renamed" and {**after, "name": ""} == {**before, "name": ""}
