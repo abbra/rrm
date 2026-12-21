@@ -294,6 +294,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--backup-keep", type=int, default=7, help="Scheduled backups to keep (default 7)")
     p_ws.add_argument("--backup-command", default="", help="Run after each scheduled backup to copy it off-site; {file} is the archive (e.g. 'rclone copy {file} remote:rrm'); no shell")
     p_ws.add_argument("--admin-user", default="", help="Create this admin on first start with the password from $RRM_ADMIN_PASSWORD")
+    for name, helptext in (("queue", "List queue items of a running server"), ("show", "Show one queue item"),
+                           ("approve", "Approve (and publish) a queue item"), ("drop", "Drop a queue item")):
+        p_wc = web_sub.add_parser(name, help=f"{helptext} (API token in $RRM_TOKEN, server in $RRM_URL)")
+        p_wc.add_argument("--url", default="", help="Server URL (default $RRM_URL or http://127.0.0.1:8080)")
+        p_wc.add_argument("--token", default="", help="API token (default $RRM_TOKEN)")
+        if name == "queue":
+            p_wc.add_argument("--status", default="pending", help="pending|approved|published|dropped|failed (default pending)")
+        else:
+            p_wc.add_argument("id", type=int)
     p_wb = web_sub.add_parser("backup", help="Write a consistent .tar.gz of the data dir (includes secret.key; keep it private)")
     p_wb.add_argument("out", help="Archive to create (must not exist)")
     p_wv = web_sub.add_parser("verify-backup", help="Check a backup archive (members, web.db, SQLite integrity) without restoring it")
@@ -333,6 +342,12 @@ def _run(args: argparse.Namespace) -> int:
         cfg.save()
         with StoreBundle(cfg) as bundle:
             _print_json(bundle.summary_stats())
+        return 0
+
+    if args.command == "web" and args.web_cmd in ("queue", "show", "approve", "drop"):
+        from .web import client  # noqa: PLC0415
+
+        print(client.run(args))
         return 0
 
     if args.command == "web" and args.web_cmd == "eval":

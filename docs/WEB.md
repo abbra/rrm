@@ -499,3 +499,7 @@ With `RRM_SLACK_SIGNING_SECRET` set (the Slack app's signing secret), `outbox_pe
 ## Jira and Linear
 
 Channel kinds `jira` and `linear` create a ticket for every event the channel subscribes to (typically `escalated`, `sla_breach`, `job_failed`). Jira: target `https://site.atlassian.net/PROJECTKEY`, secret `email:api-token` (Jira Cloud, REST v2, issue type Task). Linear: target is the team id, secret the API key. One-way: tickets are not synced back, and nothing prevents duplicates when an event repeats. Not tested against live Jira or Linear.
+
+## Command-line client
+
+`rrm web queue [--status pending]`, `rrm web show ID`, `rrm web approve ID`, `rrm web drop ID` talk to a running server with an API token (`--token` or `$RRM_TOKEN`, create it under Users → API tokens; `--url` or `$RRM_URL`). Role rules and approval quorum apply as for the UI.
