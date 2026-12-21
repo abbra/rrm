@@ -2424,3 +2424,29 @@ def test_linked_issue_check_flags_closed_unrelated_and_missing_links(web: Harnes
     web.hook(p, "pull_request", pr_payload(7, "synchronize"), "d2")
     web.drain()
     assert last()["linked_problems"] == ['the PR does not link an issue ("fixes #N")'] and "**Linked issues**" in last()["notes"]
+
+
+def test_patterns_dismissed_repeatedly_are_left_out_of_new_reviews(web: Harness) -> None:
+    p = make_project(web, suppress_after_dismissals=2)
+
+    def review(n: int) -> tuple[int, dict[str, Any]]:
+        web.hook(p, "pull_request", pr_payload(n), f"d{n}")
+        web.drain()
+        row = web.db.q("SELECT id, detail_json FROM outbox ORDER BY id DESC LIMIT 1")[0]
+        return row["id"], json.loads(row["detail_json"])
+
+    def dismiss(oid: int, fid: str, dismissed: bool = True) -> None:
+        s, _ = web.req("POST", f"/api/outbox/{oid}/findings", {"finding_id": fid, "dismissed": dismissed})
+        assert s == 200
+
+    o1, d1 = review(1)
+    key, fid1 = d1["findings"][0]["pattern_key"], d1["findings"][0]["finding_id"]
+    dismiss(o1, fid1)
+    o2, d2 = review(2)
+    assert d2["suppressed_patterns"] == {} and any(f["pattern_key"] == key for f in d2["findings"])  # one dismissal is not enough
+    dismiss(o2, next(f["finding_id"] for f in d2["findings"] if f["pattern_key"] == key))
+    _, d3 = review(3)
+    assert d3["suppressed_patterns"] == {key: 2} and all(f["pattern_key"] != key for f in d3["findings"])
+    assert "Left out because admins keep dismissing" in d3["notes"]
+    dismiss(o2, next(f["finding_id"] for f in d2["findings"] if f["pattern_key"] == key), False)  # a restored finding lowers the count
+    assert review(4)[1]["suppressed_patterns"] == {}
