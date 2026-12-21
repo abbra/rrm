@@ -68,6 +68,8 @@ webhook -> verify -> policy filter -> job queue -> worker (review / triage)
 | `review_mode`, `window_days`, `max_diff_bytes` | review depth |
 | `publish.pr_review`, `publish.issue_triage` | `manual` (default) or `auto` |
 | `auto_publish_verdicts`, `auto_publish_min_confidence` | auto-publish only for these verdicts / confidence |
+| `auto_close_min_confidence` (0.97) | with `duplicate_action: comment_close`, auto-publishing needs this confidence instead |
+| `auto_publish_max_findings` | PR reviews with more findings than this are never auto-published (empty: no limit) |
 | `allowed_verdicts` | verdicts the bot may submit |
 | `duplicate_threshold`, `duplicate_action`, `duplicate_label` | duplicate handling (`comment`, `comment_label`, `comment_close`) |
 | `triage_labels`, `comment_on_non_duplicates` | extra triage output |

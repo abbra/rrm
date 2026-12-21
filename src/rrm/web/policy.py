@@ -23,6 +23,8 @@ DEFAULT_POLICY: dict[str, Any] = {
     "auto_publish_verdicts": ["approve", "comment"],
     "duplicate_threshold": 0.6,
     "auto_publish_min_confidence": 0.9,
+    "auto_close_min_confidence": 0.97,  # closing a duplicate automatically needs more certainty than commenting
+    "auto_publish_max_findings": None,  # None: no limit; else PR reviews with more findings wait for a human
     "duplicate_action": "comment",
     "duplicate_label": "duplicate",
     "triage_labels": False,
@@ -73,7 +75,10 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     rd = out["retention_days"]
     if rd is not None and (isinstance(rd, bool) or not isinstance(rd, int) or not 0 <= rd <= 36500):
         raise ValueError("policy.retention_days must be null or an integer between 0 and 36500")
-    for key in ("duplicate_threshold", "auto_publish_min_confidence"):
+    mf = out["auto_publish_max_findings"]
+    if mf is not None and (isinstance(mf, bool) or not isinstance(mf, int) or not 0 <= mf <= 1000):
+        raise ValueError("policy.auto_publish_max_findings must be null or an integer between 0 and 1000")
+    for key in ("duplicate_threshold", "auto_publish_min_confidence", "auto_close_min_confidence"):
         v = out[key]
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:
             raise ValueError(f"policy.{key} must be a number between 0 and 1")
@@ -111,13 +116,16 @@ def effective_verdict(policy: dict[str, Any], verdict: str) -> str:
 
 
 def should_auto_publish(policy: dict[str, Any], kind: str, *, verdict: str = "", confidence: float | None = None,
-                        is_duplicate: bool = False) -> bool:
+                        is_duplicate: bool = False, findings: int = 0) -> bool:
     if kind == "pr_review":
-        return policy["publish"]["pr_review"] == "auto" and verdict in policy["auto_publish_verdicts"]
+        cap = policy["auto_publish_max_findings"]
+        return (policy["publish"]["pr_review"] == "auto" and verdict in policy["auto_publish_verdicts"]
+                and (cap is None or findings <= cap))
     if kind == "issue_triage":
         if policy["publish"]["issue_triage"] != "auto":
             return False
         if not is_duplicate:
             return True  # plain triage comments carry no destructive action
-        return (confidence or 0.0) >= policy["auto_publish_min_confidence"]
+        need = policy["auto_close_min_confidence"] if policy["duplicate_action"] == "comment_close" else policy["auto_publish_min_confidence"]
+        return (confidence or 0.0) >= need
     return False

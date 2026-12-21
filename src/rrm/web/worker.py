@@ -274,7 +274,7 @@ class Worker:
             title=submission.title, url=submission.url,
             detail={"review_id": record.review_id, "summary": record.summary,
                     "findings": [dataclasses.asdict(f) for f in record.findings]},
-            auto=should_auto_publish(policy, "pr_review", verdict=verdict),
+            auto=should_auto_publish(policy, "pr_review", verdict=verdict, findings=len(record.findings)),
         )
         return ""
 
