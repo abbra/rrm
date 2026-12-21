@@ -32,6 +32,9 @@ CREATE TABLE IF NOT EXISTS users (
     role TEXT NOT NULL DEFAULT 'admin', totp_secret TEXT NOT NULL DEFAULT '', totp_pending TEXT NOT NULL DEFAULT '',
     totp_last INTEGER NOT NULL DEFAULT 0, sso TEXT NOT NULL DEFAULT '',
     active INTEGER NOT NULL DEFAULT 1, provisioned INTEGER NOT NULL DEFAULT 0, external_id TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS analysis (
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, ref TEXT NOT NULL, results_json TEXT NOT NULL,
+    received_at TEXT NOT NULL, PRIMARY KEY(project_id, ref));
 CREATE TABLE IF NOT EXISTS saved_filters (
     id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, name TEXT NOT NULL,
     filter_json TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(user_id, name));

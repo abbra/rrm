@@ -23,7 +23,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
 from ..storage.sync import StoreBundle
-from . import openapi
+from . import mail, openapi, sarif
 from ..forges import ForgeUnsupported, format_review_markdown
 from ..models import ReviewFinding, ReviewRecord
 from ..topics import TopicClassifier
@@ -319,6 +319,7 @@ class App:
         r("GET", "/api/audit/export", self.audit_export)
         r("POST", "/api/maintenance/cleanup", self.cleanup_now)
         r("POST", r"/hooks/([a-z0-9-]+)", self.webhook, auth=False)
+        r("POST", r"/hooks/([a-z0-9-]+)/sarif", self.sarif_upload, auth=False)
         r("POST", r"/hooks/([a-z0-9-]+)/mail", lambda c, slug: self.webhook(c, slug, handle_mail), auth=False)
 
     MAX_STREAMS = 64
@@ -1315,6 +1316,27 @@ class App:
                              headers=replay_headers(c.headers) if keep else None, payload=body if keep else None)
         self.webhook_counts.inc(slug, result["status"])
         return result
+
+    def sarif_upload(self, c: "Request", slug: str) -> dict[str, Any]:
+        p = self.db.get_project_by_slug(slug)
+        if not p:
+            raise ApiError(404, "unknown project")
+        body = c.body(MAX_HOOK_BODY)
+        try:
+            mail.verify(c.headers, body, p["webhook_secret"])
+        except WebhookError as exc:
+            raise ApiError(exc.status, str(exc)) from None
+        ref = c.query.get("ref", "").strip()
+        if not ref:
+            raise ApiError(400, "query parameter ref (the PR number) is required")
+        try:
+            results = sarif.parse(body)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        self.db.x("INSERT INTO analysis(project_id, ref, results_json, received_at) VALUES(?,?,?,?) "
+                  "ON CONFLICT(project_id, ref) DO UPDATE SET results_json=excluded.results_json, received_at=excluded.received_at",
+                  (p["id"], ref, json.dumps(results), now_iso()))
+        return {"stored": len(results)}
 
     def deliveries_list(self, c: "Request") -> dict[str, Any]:
         where, params = self._filters(c)

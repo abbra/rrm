@@ -20,7 +20,7 @@ from ..models import ForumItem, ReviewFinding, Submission
 from ..reviewer import ReviewEngine
 from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
-from . import backup, repoctx
+from . import backup, repoctx, sarif
 from .db import MAX_ATTEMPTS, WebDB, now_iso
 from .metrics import TimedLLM, Timings
 from .notify import Notifier
@@ -473,6 +473,10 @@ class Worker:
             raise JobSkipped("every changed file matches policy.skip_paths")
         ci: list[dict[str, str]] = []
         guidelines = policy["review_guidelines"]
+        analysis = self.db.one("SELECT results_json FROM analysis WHERE project_id = ? AND ref = ?", (project["id"], job["ref"]))
+        found = sarif.prompt_text(json.loads(analysis["results_json"]), files) if analysis else ""
+        if found:
+            guidelines = (guidelines + "\n\n" if guidelines else "") + found
         scoped = path_guidelines(policy["path_rules"], files)
         if scoped:
             guidelines = (guidelines + "\n\n" if guidelines else "") + scoped
