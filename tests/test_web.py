@@ -108,6 +108,7 @@ class Harness:
             pass
 
     def close(self) -> None:
+        self.app.closing.set()
         self.srv.shutdown()
         self.db.close()
 
@@ -1337,3 +1338,23 @@ def test_audit_export_csv_json_and_formula_guard(web: Harness) -> None:
     web2 = web
     _login_as(web2, "view", "viewer")
     assert get("/api/audit/export", web2.cookie)[0] == 403
+
+
+def test_live_update_stream_pushes_on_change_and_requires_login(web: Harness) -> None:
+    anon = urllib.request.Request(web.base + "/api/stream")
+    with pytest.raises(urllib.error.HTTPError) as err:
+        urllib.request.urlopen(anon)
+    assert err.value.code == 401
+
+    r = urllib.request.Request(web.base + "/api/stream", headers={"Cookie": web.cookie})
+    with urllib.request.urlopen(r, timeout=10) as resp:
+        assert resp.headers["Content-Type"] == "text/event-stream"
+        assert resp.readline() == b"retry: 3000\n"
+        resp.readline()
+        threading.Timer(0.3, lambda: web.db.audit("someone", "poke")).start()
+        assert resp.readline() == b"data: {}\n"  # a write woke the stream
+
+
+def test_stream_slots_are_capped(web: Harness) -> None:
+    web.app.MAX_STREAMS = 0
+    assert web.req("GET", "/api/stream")[0] == 503
