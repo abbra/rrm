@@ -284,3 +284,7 @@ The ID token's signature is not verified: it arrives straight from the issuer's 
 ## GitHub App credentials
 
 Instead of a personal access token, a GitHub project can use a GitHub App: project page → "GitHub App" (App ID, Installation ID, private key PEM), or `github_app: {app_id, installation_id, private_key}` in the project API (`{}` removes it; an empty `private_key` keeps the stored one). rrm signs a short-lived JWT with the key and exchanges it for an installation token (valid an hour, cached and renewed a minute before it expires), so the bot acts as `<app>[bot]` with only the permissions the app was given. The app takes precedence over a stored token. The key is encrypted like other secrets, never returned by the API and never part of a settings export. Signing uses the `openssl` binary, which must be on the server's `PATH`.
+
+## Comparing reviews
+
+When a pull request is reviewed again (new commits, `/rrm review`, re-review), the queue item's "Compare with the previous review" (`GET /api/outbox/<id>/compare`) lists the findings that are new, resolved and still open against the previous review of the same pull request. A finding is identified by its pattern and file, so moved lines do not count as changes.

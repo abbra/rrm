@@ -243,6 +243,7 @@ class App:
         r("GET", r"/api/outbox/(\d+)", lambda c, i: self._outbox_public(self._outbox(i), True))
         r("PUT", r"/api/outbox/(\d+)", self.outbox_edit)
         r("GET", r"/api/outbox/(\d+)/diff", self.outbox_diff)
+        r("GET", r"/api/outbox/(\d+)/compare", self.outbox_compare)
         r("POST", r"/api/outbox/(\d+)/findings", self.outbox_finding)
         r("POST", r"/api/outbox/(\d+)/(approve|drop|requeue)", self.outbox_decide)
         r("POST", r"/api/outbox/(\d+)/duplicate", self.outbox_duplicate)
@@ -884,6 +885,25 @@ class App:
         return page
 
     DIFF_MAX = 300_000  # characters sent to the browser
+
+    def outbox_compare(self, c: "Request", oid: str) -> dict[str, Any]:
+        """Findings of this review against the previous review of the same pull request."""
+        item = self._outbox(oid)
+        if item["kind"] != "pr_review":
+            raise ApiError(409, "only pull request reviews can be compared")
+        prev = self.db.one("SELECT id FROM outbox WHERE project_id=? AND kind='pr_review' AND target_ref=? AND id<? ORDER BY id DESC LIMIT 1",
+                           (item["project_id"], item["target_ref"], item["id"]))
+        if not prev:
+            return {"previous": None}
+        before = self._outbox(prev["id"])
+        # a line number moves between revisions, so a finding is identified by its pattern and file
+        key = lambda f: (f.get("pattern_key", ""), f.get("file_path", ""))  # noqa: E731
+        old = {key(f): f for f in before["detail"].get("findings", [])}
+        new = {key(f): f for f in item["detail"].get("findings", [])}
+        return {"previous": {k: before[k] for k in ("id", "status", "verdict", "created_at")},
+                "new": [f for k, f in new.items() if k not in old],
+                "resolved": [f for k, f in old.items() if k not in new],
+                "persisting": [f for k, f in new.items() if k in old]}
 
     def outbox_diff(self, c: "Request", oid: str) -> dict[str, Any]:
         """The PR diff a review was written against, from the project's review memory."""

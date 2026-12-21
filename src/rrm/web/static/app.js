@@ -463,6 +463,26 @@ function findingsTable(findings, toggle, dismissed = []) {
   ]), 'No findings.');
 }
 
+function compareView(id) {
+  const box = h('div');
+  const d = h('details', null, h('summary', null, 'Compare with the previous review'), box);
+  let loaded = false;
+  d.addEventListener('toggle', async () => {
+    if (!d.open || loaded) return;
+    loaded = true;
+    try {
+      const c = await api('GET', `/api/outbox/${id}/compare`);
+      if (!c.previous) { box.replaceChildren(h('p', { class: 'muted' }, 'This is the first review of this pull request.')); return; }
+      const part = (title, items) => [h('h4', null, `${title} (${items.length})`), items.length ? findingsTable(items) : h('p', { class: 'muted' }, 'None.')];
+      box.replaceChildren(h('p', { class: 'muted' }, `Against review #${c.previous.id} (${c.previous.status}, ${c.previous.verdict || 'no verdict'}).`),
+        ...part('New', c.new), ...part('Resolved', c.resolved), ...part('Still open', c.persisting));
+    } catch (e) {
+      box.replaceChildren(h('p', { class: 'muted' }, e.message));
+    }
+  });
+  return d;
+}
+
 function candidatesTable(cands, mark) {
   return table(['ID', 'Title', 'Similarity', 'Status', 'URL', ...(mark ? [''] : [])], cands.map((c) => [
     c.external_id, c.title, typeof c.similarity === 'number' ? c.similarity.toFixed(2) : '', c.status,
@@ -500,7 +520,7 @@ async function outboxDetail(id, reload) {
         full.body = r.body;
         if (r.body_regenerated) ta.value = r.body; else toast('Finding dismissed; the edited text was left as is', 'info');
         return off;
-      }), d.dismissed || []), diffView(id)]
+      }), d.dismissed || []), compareView(id), diffView(id)]
     : [h('h3', null, 'Triage'),
       d.summary && h('p', { class: 'summary' }, d.summary),
       d.reasoning && h('details', null, h('summary', null, 'Reasoning'), h('p', { class: 'summary' }, d.reasoning)),
