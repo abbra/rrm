@@ -160,7 +160,8 @@ def test_forgejo_issue_operations(mock: MockForge) -> None:
 
 def test_github_issue_listing_paginates_and_respects_limit(mock: MockForge) -> None:
     def issue(n: int, pr: bool = False) -> dict[str, Any]:
-        d: dict[str, Any] = {"number": n, "title": f"t{n}", "state": "open", "user": {"login": "u"}, "labels": []}
+        d: dict[str, Any] = {"number": n, "title": f"t{n}", "state": "open", "user": {"login": "u"}, "labels": [],
+             "comments": 2}  # the real REST API returns a count, not a list
         return {**d, "pull_request": {}} if pr else d
 
     # page 1 is full (2 issues + 1 PR = per_page 3), page 2 is short and ends the listing
