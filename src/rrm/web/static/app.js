@@ -215,7 +215,7 @@ function showApp() {
   else location.hash = '#/dashboard';
 }
 
-const ROUTES = { dashboard: viewDashboard, queue: viewQueue, projects: viewProjects, jobs: viewJobs, users: viewUsers, audit: viewAudit, channels: viewChannels };
+const ROUTES = { dashboard: viewDashboard, queue: viewQueue, projects: viewProjects, jobs: viewJobs, job: viewJob, users: viewUsers, audit: viewAudit, channels: viewChannels };
 
 async function route() {
   if (!state.session.authenticated) return;
@@ -761,6 +761,23 @@ function memoryPanel(id) {
 }
 
 // ---------------------------------------------------------------- jobs & events
+async function viewJob(q, [id]) {
+  const j = await api('GET', `/api/jobs/${encodeURIComponent(id || '')}`);
+  return h('div', null,
+    h('p', null, h('a', { href: '#/jobs' }, '← Jobs')),
+    h('h1', null, `Job #${j.id}: ${j.kind} ${j.ref}`),
+    h('p', null, statusBadge(j.status), ` project ${j.project_slug} · attempts ${j.attempts} · created `, when(j.created_at),
+      j.finished_at ? [' · finished ', when(j.finished_at)] : ''),
+    j.error && h('p', { class: 'error' }, j.error),
+    j.outbox.length > 0 && h('p', null, 'Results: ', j.outbox.map((o) => h('a', { href: '#/queue' }, `#${o.id} ${o.kind} (${o.status}) `))),
+    h('h2', null, 'Log'),
+    j.logs.length ? h('pre', { class: 'joblog' }, j.logs.map((l) => `${l.ts} ${l.level.padEnd(7)} ${l.msg}`).join('\n'))
+      : h('p', { class: 'muted' }, 'No log lines were recorded for this job.'),
+    h('h2', null, 'Payload'),
+    h('pre', { class: 'joblog' }, JSON.stringify(j.payload, null, 2)));
+}
+
+
 async function viewJobs(q) {
   const tab = ['events', 'deliveries'].includes(q.get('tab')) ? q.get('tab') : 'jobs';
   const status = tab === 'jobs' ? q.get('status') || '' : '';
@@ -798,7 +815,7 @@ async function viewJobs(q) {
 
   const content = tab === 'jobs'
     ? table(['ID', 'Project', 'Kind', 'Ref', 'Status', 'Attempts', 'Error', 'Created', 'Finished', ''], d.items.map((j) => [
-      j.id, j.project_slug, j.kind, j.ref, statusBadge(j.status), j.attempts,
+      h('a', { href: `#/job/${j.id}` }, `#${j.id}`), j.project_slug, j.kind, j.ref, statusBadge(j.status), j.attempts,
       h('span', { title: j.error }, (j.error || '').slice(0, 80)), when(j.created_at), when(j.finished_at),
       j.status === 'failed' && btn('Retry', async () => {
         await api('POST', `/api/jobs/${j.id}/retry`);

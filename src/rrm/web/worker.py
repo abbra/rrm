@@ -6,6 +6,7 @@ import dataclasses
 import logging
 import threading
 import time
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +73,26 @@ def fetch_issue_item(adapter: ForgeAdapter, project: dict[str, Any], ref: str, c
     return issue_to_forum_item(project["forge"], issue, classifier.classify(text=f"{issue['title']}\n{body}", labels=labels))
 
 
+class _JobLogHandler(logging.Handler):
+    """Copies `rrm.*` log records emitted on a worker thread into that thread's current job's log."""
+
+    def __init__(self, db: WebDB) -> None:
+        super().__init__(logging.INFO)
+        self.db, self.local = db, threading.local()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        job_id = getattr(self.local, "job_id", None)
+        if job_id is None:
+            return
+        try:
+            msg = record.getMessage()
+            if record.exc_info:
+                msg += "\n" + "".join(traceback.format_exception(*record.exc_info))
+            self.db.add_job_log(job_id, record.levelname, msg)
+        except Exception:  # noqa: BLE001  (a log line must never fail the job)
+            self.handleError(record)
+
+
 class Worker:
     def __init__(self, db: WebDB, root: Path, *, poll_interval: float = 2.0, retention_days: int = 0,
                  audit_retention_days: int = 0, cleanup_interval: float = 3600.0) -> None:
@@ -81,6 +102,11 @@ class Worker:
         self._cleanup_lock = threading.Lock()
         self.notifier = Notifier(db)
         self.timings = Timings()
+        self._job_log = _JobLogHandler(db)
+        rrm_log = logging.getLogger("rrm")
+        rrm_log.addHandler(self._job_log)
+        if not rrm_log.level or rrm_log.level > logging.INFO:
+            rrm_log.setLevel(logging.INFO)
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
 
@@ -182,6 +208,8 @@ class Worker:
     def _run_job(self, job: dict[str, Any]) -> None:
         project = self.db.get_project(job["project_id"])
         t0, outcome = time.monotonic(), "done"
+        self._job_log.local.job_id = job["id"]
+        log.info("started %s %s (attempt %s)", job["kind"], job["ref"], job["attempts"])
         handler = {"review_pr": self._review_pr, "triage_issue": self._triage_issue,
                    "ingest_issue": self._ingest_issue, "sync_issues": self._sync_issues}.get(job["kind"])
         try:
@@ -197,15 +225,18 @@ class Worker:
             self.db.x("UPDATE jobs SET error=? WHERE id=?", (str(exc), job["id"]))
         except Exception as exc:
             outcome = "failed"
-            log.warning("job %s (%s) failed: %s", job["id"], job["kind"], exc)
+            log.warning("job %s (%s) failed: %s", job["id"], job["kind"], exc, exc_info=True)
             retry = 30 * job["attempts"] if job["attempts"] < MAX_ATTEMPTS else None
             self.db.finish_job(job["id"], f"{type(exc).__name__}: {exc}", retry_in=retry)
             if retry is None and project:
                 self.notifier.emit("job_failed", project, f"[{project['slug']}] {job['kind']} {job['ref']} failed",
                                    f"{type(exc).__name__}: {exc}", {"job_id": job["id"], "ref": job["ref"]})
         finally:
+            took = time.monotonic() - t0
+            log.info("finished: %s in %.2fs", outcome, took)
+            self._job_log.local.job_id = None
             if project:
-                self.timings.job(project["slug"], job["kind"], outcome, time.monotonic() - t0)
+                self.timings.job(project["slug"], job["kind"], outcome, took)
 
     def _queue(self, project: dict[str, Any], job: dict[str, Any], kind: str, ref: str, *, verdict: str = "",
                confidence: float | None = None, body: str, title: str, url: str, labels: list[str] | None = None,
@@ -228,6 +259,8 @@ class Worker:
         cfg = project_config(self.root, project)
         classifier = TopicClassifier(cfg.topic_rules)
         submission = project_adapter(project).fetch_submission(job["ref"], classifier)
+        log.info("fetched PR %s: %r, %d files, %d diff bytes", job["ref"], submission.title,
+                 len(submission.files_changed), len(submission.diff_text))
         if len(submission.diff_text.encode()) > policy["max_diff_bytes"]:
             raise JobSkipped(f"diff larger than max_diff_bytes ({policy['max_diff_bytes']})")
         with StoreBundle(cfg) as bundle:

@@ -3,6 +3,7 @@ webhook counters live in memory (they restart from 0 with the process, which Pro
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections import Counter
@@ -71,7 +72,9 @@ class TimedLLM:
             outcome = "ok"
             return res
         finally:
-            self._timings.llm_call(self._project, outcome, time.monotonic() - t0)
+            took = time.monotonic() - t0
+            self._timings.llm_call(self._project, outcome, took)
+            logging.getLogger("rrm.web.llm").info("llm call %s in %.2fs", outcome, took)
 
 
 def _esc(v: str) -> str:

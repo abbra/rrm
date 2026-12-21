@@ -59,6 +59,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     run_after TEXT NOT NULL, created_at TEXT NOT NULL, started_at TEXT NOT NULL DEFAULT '',
     finished_at TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, run_after);
+CREATE TABLE IF NOT EXISTS job_logs (
+    id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    ts TEXT NOT NULL, level TEXT NOT NULL, msg TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_job_logs_job ON job_logs(job_id);
 CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     job_id INTEGER, kind TEXT NOT NULL, target_ref TEXT NOT NULL, target_title TEXT NOT NULL DEFAULT '',
@@ -516,6 +520,19 @@ class WebDB:
         else:
             self.x("UPDATE jobs SET status=?, error=?, finished_at=? WHERE id=?",
                    ("failed" if error else "done", error, now_iso(), job_id))
+
+    JOB_LOG_LINES = 300  # per job (all attempts); later lines are dropped
+    JOB_LOG_CHARS = 4000
+
+    def add_job_log(self, job_id: int, level: str, msg: str) -> None:
+        with self._lock:
+            if self.conn.execute("SELECT COUNT(*) FROM job_logs WHERE job_id=?", (job_id,)).fetchone()[0] < self.JOB_LOG_LINES:
+                self.conn.execute("INSERT INTO job_logs(job_id, ts, level, msg) VALUES (?,?,?,?)",
+                                  (job_id, now_iso(), level, msg[: self.JOB_LOG_CHARS]))
+                self.conn.commit()
+
+    def job_logs(self, job_id: int) -> list[dict[str, Any]]:
+        return self.q("SELECT ts, level, msg FROM job_logs WHERE job_id=? ORDER BY id", (job_id,))
 
     def reset_running_jobs(self) -> None:
         self.x("UPDATE jobs SET status='queued' WHERE status='running'")

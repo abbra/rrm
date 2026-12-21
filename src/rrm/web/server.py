@@ -170,6 +170,7 @@ class App:
         r("POST", r"/api/outbox/(\d+)/(approve|drop|requeue)", self.outbox_decide)
         r("POST", r"/api/outbox/(\d+)/duplicate", self.outbox_duplicate)
         r("GET", "/api/jobs", self.jobs_list)
+        r("GET", r"/api/jobs/(\d+)", self.job_detail)
         r("POST", r"/api/jobs/(\d+)/retry", self.job_retry)
         r("GET", "/api/events", self.events_list)
         r("GET", "/api/deliveries", self.deliveries_list)
@@ -468,6 +469,16 @@ class App:
                           "x.id, x.project_id, x.kind, x.ref, x.status, x.attempts, x.error, x.created_at, x.started_at, "
                           "x.finished_at, (SELECT slug FROM projects WHERE id = x.project_id) AS project_slug", "x.id DESC")
         return page
+
+    def job_detail(self, c: "Request", jid: str) -> dict[str, Any]:
+        job = self.db.one("SELECT j.*, (SELECT slug FROM projects WHERE id = j.project_id) AS project_slug "
+                          "FROM jobs j WHERE id=?", (int(jid),))
+        if not job:
+            raise ApiError(404, "no such job")
+        job["payload"] = json.loads(job.pop("payload_json"))
+        job["outbox"] = self.db.q("SELECT id, kind, status, verdict FROM outbox WHERE job_id=? ORDER BY id", (job["id"],))
+        job["logs"] = self.db.job_logs(job["id"])
+        return job
 
     def job_retry(self, c: "Request", jid: str) -> dict[str, Any]:
         cur = self.db.x("UPDATE jobs SET status='queued', attempts=0, error='', run_after=?, finished_at='' "

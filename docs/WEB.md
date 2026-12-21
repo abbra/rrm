@@ -121,3 +121,7 @@ REST calls honour `Retry-After` and the reset headers (`X-RateLimit-Reset`, GitL
 ### Logs
 
 Logs go to stderr. `--log-format json` emits one JSON object per line (`ts`, `level`, `logger`, `msg`, and `exc` for tracebacks) including the per-request access lines.
+
+### Job log
+
+**Jobs → #id** opens a job's log: start/finish lines with duration, fetch and LLM-call lines, and the traceback of a failure (all attempts, newest last; at most 300 lines per job, kept as long as the job), plus the job's payload and the queue items it produced. `GET /api/jobs/<id>` returns the same.
