@@ -172,6 +172,10 @@ class ForgeAdapter:
         """Commits of a pull/merge request over REST: `{sha, message}`, oldest first."""
         raise NotImplementedError
 
+    def fetch_ci(self, pr_id: str) -> list[dict[str, str]]:
+        """CI results for the PR's head over REST: `{name, state}` with state success|failure|pending."""
+        raise NotImplementedError
+
     def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
         """Open pull/merge requests over REST: `{ref, version (head commit), title, author, labels, draft}`."""
         raise NotImplementedError
@@ -322,6 +326,15 @@ class GitHubForgeAdapter(ForgeAdapter):
         rows = _http_paged(lambda n: f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/commits?per_page=100&page={n}",
                            self._api_headers(), 1000, 100)
         return [{"sha": str(r.get("sha") or ""), "message": str((r.get("commit") or {}).get("message") or "")} for r in rows]
+
+    def fetch_ci(self, pr_id: str) -> list[dict[str, str]]:
+        sha = (_http_json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}", self._api_headers()).get("head") or {}).get("sha")
+        runs = _http_json(f"{self._api_base()}/repos/{self.repo}/commits/{sha}/check-runs?per_page=100", self._api_headers()).get("check_runs") or []
+        def state(r: dict[str, Any]) -> str:
+            if r.get("status") != "completed":
+                return "pending"
+            return "success" if r.get("conclusion") in ("success", "neutral", "skipped") else "failure"
+        return [{"name": str(r.get("name") or ""), "state": state(r)} for r in runs]
 
     def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
         per_page = min(limit, 100)
@@ -536,6 +549,14 @@ class GitLabForgeAdapter(ForgeAdapter):
         rows = _http_paged(lambda n: f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}/commits?per_page=100&page={n}",
                            self._api_headers(), 1000, 100)
         return [{"sha": str(r.get("id") or ""), "message": str(r.get("message") or "")} for r in reversed(rows)]  # GitLab lists newest first
+
+    def fetch_ci(self, pr_id: str) -> list[dict[str, str]]:
+        proj = urllib.parse.quote(self.repo, safe="")
+        rows = _http_json(f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}/pipelines", self._api_headers())
+        if not rows:
+            return []
+        st = str(rows[0].get("status") or "")  # newest pipeline
+        return [{"name": "pipeline", "state": "success" if st in ("success", "skipped") else "failure" if st in ("failed", "canceled") else "pending"}]
 
     def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
         proj = urllib.parse.quote(self.repo, safe="")
@@ -781,6 +802,12 @@ class ForgejoForgeAdapter(ForgeAdapter):
                            self._api_headers(), 1000, 50)
         return [{"sha": str(r.get("sha") or ""), "message": str((r.get("commit") or {}).get("message") or "")} for r in rows]
 
+    def fetch_ci(self, pr_id: str) -> list[dict[str, str]]:
+        sha = (_http_json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}", self._api_headers()).get("head") or {}).get("sha")
+        rows = _http_json(f"{self._api_base()}/repos/{self.repo}/commits/{sha}/status", self._api_headers()).get("statuses") or []
+        return [{"name": str(r.get("context") or ""),
+                 "state": "success" if r.get("status") == "success" else "pending" if r.get("status") == "pending" else "failure"} for r in rows]
+
     def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
         per_page = min(limit, 50)
         rows = _http_paged(lambda n: f"{self._api_base()}/repos/{self.repo}/pulls?state=open&limit={per_page}&page={n}",
@@ -975,6 +1002,13 @@ class BitbucketForgeAdapter(ForgeAdapter):
         rows = _http_paged(lambda n: f"{self._api_base()}/repositories/{self.repo}/pullrequests/{pr_id}/commits?pagelen=50&page={n}",
                            self._api_headers(), 1000, 50, unwrap="values")
         return [{"sha": str(r.get("hash") or ""), "message": str(r.get("message") or "")} for r in reversed(rows)]  # newest first
+
+    def fetch_ci(self, pr_id: str) -> list[dict[str, str]]:
+        self._need_repo()
+        rows = _http_paged(lambda n: f"{self._api_base()}/repositories/{self.repo}/pullrequests/{pr_id}/statuses?pagelen=50&page={n}",
+                           self._api_headers(), 200, 50, unwrap="values")
+        return [{"name": str(r.get("name") or r.get("key") or ""),
+                 "state": "success" if r.get("state") == "SUCCESSFUL" else "pending" if r.get("state") == "INPROGRESS" else "failure"} for r in rows]
 
     def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
         self._need_repo()

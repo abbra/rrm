@@ -312,3 +312,7 @@ With the policy `incremental_review` on, a re-review after a push compares each 
 ## Patch hygiene
 
 Policy `patch_hygiene` adds a "Patch hygiene" note to the review (and `hygiene` to the queue item's detail) without using the model: commit subjects over 72 characters, empty messages, `fixup!`/`squash!`/WIP subjects, a missing blank line before the body, and, in the diff, added lines with trailing whitespace, conflict markers and mixed tab/space indentation. With `require_signoff`, commits without a `Signed-off-by:` trailer are flagged too. Commit data comes from the forge REST API (GitHub, GitLab, Forgejo/Gitea, Bitbucket); where it is unavailable only the diff checks run. Notes never change the verdict. With incremental review the diff checks cover the whole PR.
+
+## CI context
+
+Policy `ci_context` reads the PR's CI results from the forge REST API (GitHub check runs, Forgejo/Gitea commit statuses, the newest GitLab pipeline, Bitbucket statuses). Failing check names are added to the model's guidelines, and the review gets a "CI failing: …; pending: …" line. The results are also kept in the queue item (`ci`). If the status API fails the review goes ahead without them.

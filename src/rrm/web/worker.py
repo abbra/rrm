@@ -404,10 +404,22 @@ class Worker:
                                                  files_changed=[f for f in files if f in changed])
         if files and policy["skip_paths"] and all(matches_any(f, policy["skip_paths"]) for f in files):
             raise JobSkipped("every changed file matches policy.skip_paths")
+        ci: list[dict[str, str]] = []
+        guidelines = policy["review_guidelines"]
+        if policy["ci_context"]:
+            try:
+                ci = project_adapter(project).fetch_ci(job["ref"])
+            except (NotImplementedError, ForgeUnsupported):
+                pass
+            except Exception as exc:  # CI is extra context; a flaky status API must not fail the review
+                log.warning("CI results for %s unavailable: %s", job["ref"], exc)
+            failing = [c["name"] for c in ci if c["state"] == "failure"]
+            if failing:
+                guidelines = (guidelines + "\n\n" if guidelines else "") + "These CI checks fail on this PR: " + ", ".join(failing) + ". Take that into account."
         with StoreBundle(cfg) as bundle:
             record = ReviewEngine(bundle, self._llm(project)).review(
                 submission, mode=policy["review_mode"], window_days=policy["window_days"],
-                guidelines=policy["review_guidelines"], chunk=policy["chunk_large_diffs"])
+                guidelines=guidelines, chunk=policy["chunk_large_diffs"])
             suggested = (suggest_reviewers(bundle, submission, exclude=policy["ignore_authors"], limit=policy["suggest_reviewers"])
                          if policy["suggest_reviewers"] else [])
             issues = linked_issues(submission) if policy["pr_memory"] else []
@@ -426,14 +438,14 @@ class Worker:
             summary = f"Incremental review of {len(submission.files_changed)} changed file(s). {summary}"
         record = dataclasses.replace(record, verdict=verdict, findings=kept, summary=summary)
         problems = hygiene.run(project_adapter(project), job["ref"], full_diff, policy) if policy["patch_hygiene"] else []
-        notes = memory_note(issues, related) + reviewers_note(suggested) + hygiene.note(problems)
+        notes = memory_note(issues, related) + reviewers_note(suggested) + hygiene.note(problems) + hygiene.ci_note(ci)
         self._queue(
             project, job, "pr_review", job["ref"], verdict=verdict, body=format_review_markdown(record) + notes,
             title=submission.title, url=submission.url,
             detail={"review_id": record.review_id, "summary": record.summary, "file_hashes": file_hashes, "carried_over": len(carried),
                     "findings": [dataclasses.asdict(f) for f in record.findings], "inline": inline_comments(record.findings, submission.diff_text) if policy["inline_comments"] else [],
                     "model": record.model, "mode": record.mode, "notes": notes, "dismissed": [],
-                    "hygiene": problems, "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related},
+                    "hygiene": problems, "ci": ci, "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related},
             auto=should_auto_publish(policy, "pr_review", verdict=verdict, findings=len(record.findings), paths=files),
         )
         return ""

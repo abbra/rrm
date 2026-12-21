@@ -25,6 +25,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "min_severity": "info",  # findings below this severity are dropped
     "chunk_large_diffs": True,  # review diffs larger than one prompt file by file instead of truncating them
     "review_commands": True,  # a maintainer comment `/rrm review` on a PR queues a fresh review
+    "ci_context": False,  # tell the model which CI checks fail and mention failing/pending checks in the review
     "patch_hygiene": False,  # note long/empty/fixup commit subjects, trailing whitespace and conflict markers
     "require_signoff": False,  # with patch_hygiene: every commit needs a Signed-off-by trailer
     "incremental_review": False,  # after a push, review only files whose diff changed and carry over earlier findings
@@ -60,7 +61,7 @@ DEFAULT_POLICY: dict[str, Any] = {
 }
 
 _BOOLS = ("review_prs", "review_on_update", "triage_issues", "skip_draft_prs", "triage_labels", "labels_from_history",
-          "comment_on_non_duplicates", "dry_run", "pr_memory", "patch_hygiene", "require_signoff", "incremental_review", "inline_comments", "chunk_large_diffs", "review_commands", "ask_missing_info")
+          "comment_on_non_duplicates", "dry_run", "pr_memory", "ci_context", "patch_hygiene", "require_signoff", "incremental_review", "inline_comments", "chunk_large_diffs", "review_commands", "ask_missing_info")
 _ENUMS = {
     "review_mode": ("context", "tools", "hybrid"),
     "duplicate_action": ("comment", "comment_label", "comment_close"),

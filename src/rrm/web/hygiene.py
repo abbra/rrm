@@ -47,6 +47,13 @@ def note(problems: list[str]) -> str:
     return "\n\n**Patch hygiene**\n" + "\n".join(f"- {p}" for p in problems) if problems else ""
 
 
+def ci_note(checks: list[dict[str, str]]) -> str:
+    bad = [c["name"] for c in checks if c["state"] == "failure"]
+    wait = [c["name"] for c in checks if c["state"] == "pending"]
+    bits = ([f"failing: {', '.join(bad)}"] if bad else []) + ([f"pending: {', '.join(wait)}"] if wait else [])
+    return "\n\n**CI** " + "; ".join(bits) if bits else ""
+
+
 def run(adapter: Any, ref: str, diff: str, policy: dict[str, Any]) -> list[str]:
     problems = check_diff(diff)
     try:
