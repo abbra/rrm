@@ -42,6 +42,23 @@ def _http_json(url: str, headers: dict[str, str], *, method: str = "GET", payloa
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _http_paged(url_for_page: Any, headers: dict[str, str], limit: int, per_page: int, keep: Any = None) -> list[Any]:
+    """Fetch page 1, 2, ... until `limit` kept items or a short page.
+
+    `per_page` must not exceed the forge's own page-size cap, or a capped (short) page would end the listing early.
+    `keep` filters items; the end-of-listing check still counts the raw page.
+    """
+    out: list[Any] = []
+    page = 1
+    while len(out) < limit:
+        batch = _http_json(url_for_page(page), headers)
+        out.extend(i for i in batch if keep is None or keep(i))
+        if len(batch) < per_page:
+            break
+        page += 1
+    return out[:limit]
+
+
 def _http_text(url: str, headers: dict[str, str]) -> str:
     req = urllib.request.Request(url, headers=headers, method="GET")
     with urllib.request.urlopen(req, timeout=30) as resp:
@@ -233,17 +250,11 @@ class GitHubForgeAdapter(ForgeAdapter):
                 raise RuntimeError("`gh` CLI not available; pass --forge-repo owner/repo for GitHub REST fallback.")
             base_api = self._api_base()
             per_page = min(limit, 100)  # GitHub caps per_page at 100
-            issues = []
-            page = 1
-            while len(issues) < limit:
-                url = f"{base_api}/repos/{self.repo}/issues?state={state}&per_page={per_page}&page={page}"
-                batch = _http_json(url, self._api_headers())
-                # The issues endpoint also lists PRs; drop them but count the raw page for the end check.
-                issues.extend(i for i in batch if "pull_request" not in i)
-                if len(batch) < per_page:
-                    break
-                page += 1
-            issues = issues[:limit]
+            issues = _http_paged(
+                lambda n: f"{base_api}/repos/{self.repo}/issues?state={state}&per_page={per_page}&page={n}",
+                self._api_headers(), limit, per_page,
+                keep=lambda i: "pull_request" not in i,  # the issues endpoint also lists PRs
+            )
 
         items: list[ForumItem] = []
         for it in issues:
@@ -406,8 +417,11 @@ class GitLabForgeAdapter(ForgeAdapter):
             if not self.repo:
                 raise RuntimeError("`glab` CLI not available; pass --forge-repo group/project for GitLab REST fallback.")
             proj = urllib.parse.quote(self.repo, safe="")
-            url = f"{self._api_base()}/projects/{proj}/issues?state={state}&per_page={limit}"
-            issues = _http_json(url, self._api_headers())
+            per_page = min(limit, 100)  # GitLab caps per_page at 100
+            issues = _http_paged(
+                lambda n: f"{self._api_base()}/projects/{proj}/issues?state={state}&per_page={per_page}&page={n}",
+                self._api_headers(), limit, per_page,
+            )
 
         items: list[ForumItem] = []
         for it in issues:
@@ -616,8 +630,11 @@ class ForgejoForgeAdapter(ForgeAdapter):
 
         if not self.repo:
             raise RuntimeError("Pass --forge-repo owner/repo for Forgejo REST issue ingestion.")
-        url = f"{self._api_base()}/repos/{self.repo}/issues?type=issues&state={state}&limit={limit}"
-        issues = _http_json(url, self._api_headers())
+        per_page = min(limit, 50)  # Forgejo/Gitea default MAX_RESPONSE_ITEMS is 50
+        issues = _http_paged(
+            lambda n: f"{self._api_base()}/repos/{self.repo}/issues?type=issues&state={state}&limit={per_page}&page={n}",
+            self._api_headers(), limit, per_page,
+        )
         out_items: list[ForumItem] = []
         for it in issues:
             user = it.get("user") or {}
