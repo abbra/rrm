@@ -28,6 +28,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 STATIC_FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
                 "/style.css": ("style.css", "text/css; charset=utf-8")}
 MAX_API_BODY = 1 << 20
+BULK_REDELIVER_MAX = 200  # per request; the response says `more` when ignored deliveries remain
 MAX_STORED_PAYLOAD = 256 << 10  # larger accepted deliveries are logged but cannot be redelivered
 MAX_HOOK_BODY = 25 << 20  # GitHub caps webhook payloads at 25 MB
 COOKIE = "rrm_session"
@@ -130,6 +131,7 @@ class App:
         r("POST", r"/api/projects/(\d+)/test", self.project_test)
         r("POST", r"/api/projects/(\d+)/sync", self.project_sync)
         r("POST", r"/api/projects/(\d+)/enqueue", self.project_enqueue)
+        r("POST", r"/api/projects/(\d+)/redeliver-ignored", self.redeliver_ignored)
         r("GET", r"/api/projects/(\d+)/memory", self.project_memory)
         r("GET", "/api/outbox", self.outbox_list)
         r("POST", "/api/outbox/bulk", self.outbox_bulk)
@@ -444,6 +446,11 @@ class App:
         p = self.db.get_project(d["project_id"])
         if not p["enabled"]:
             raise ApiError(409, "project is disabled")
+        result = self._replay(c, p, d)
+        self.db.audit(c.user["username"], "webhook_redeliver", f"{p['slug']} delivery #{d['id']} -> {result['status']}")
+        return result
+
+    def _replay(self, c: "Request", p: dict[str, Any], d: dict[str, Any]) -> dict[str, Any]:
         replay_id = f"{d['delivery_id']}~replay-{secrets.token_hex(3)}"
         try:
             result = replay_webhook(self.db, p, d["headers"], d["payload"], replay_id)
@@ -453,8 +460,31 @@ class App:
                              f"redelivered #{d['id']}" + (f": {result['reason']}" if result.get("reason") else ""),
                              c.ip, d["size"], headers=d["headers"], payload=d["payload"])
         self.webhook_counts.inc(p["slug"], result["status"])
-        self.db.audit(c.user["username"], "webhook_redeliver", f"{p['slug']} delivery #{d['id']} -> {result['status']}")
         return result
+
+    def redeliver_ignored(self, c: "Request", pid: str) -> dict[str, Any]:
+        """Replay every ignored delivery of a project (oldest first) that was not already replayed into a job."""
+        p = self._project(pid)
+        if not p["enabled"]:
+            raise ApiError(409, "project is disabled")
+        rows = self.db.q(
+            "SELECT id FROM deliveries x WHERE project_id = ? AND outcome = 'ignored' AND payload IS NOT NULL "
+            "AND event != 'ping' AND reason NOT LIKE 'redelivered #%' AND NOT EXISTS ("
+            " SELECT 1 FROM deliveries r WHERE r.project_id = x.project_id AND r.outcome = 'queued' "
+            " AND (r.reason = 'redelivered #' || x.id OR r.reason LIKE 'redelivered #' || x.id || ':%')) "
+            "ORDER BY id LIMIT ?", (p["id"], BULK_REDELIVER_MAX + 1))
+        out = {"replayed": 0, "queued": 0, "ignored": 0, "failed": 0, "more": len(rows) > BULK_REDELIVER_MAX}
+        for row in rows[:BULK_REDELIVER_MAX]:
+            try:
+                status = self._replay(c, p, self.db.get_delivery(row["id"]))["status"]
+            except ApiError:
+                out["failed"] += 1
+                continue
+            out["replayed"] += 1
+            out[status if status in ("queued", "ignored") else "ignored"] += 1
+        self.db.audit(c.user["username"], "webhook_redeliver_ignored",
+                      f"{p['slug']}: " + ", ".join(f"{k}={v}" for k, v in out.items()))
+        return out
 
 
 class Request:

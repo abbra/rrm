@@ -656,6 +656,12 @@ function projectActions(p) {
       btn('Sync issues into memory', async () => {
         const r = await api('POST', path('sync'));
         toast(`Sync job #${r.job_id} queued`, 'ok');
+      }),
+      btn('Redeliver ignored webhooks', async () => {
+        if (!confirm('Re-run all ignored webhook deliveries of this project through its current policy?')) return;
+        const r = await api('POST', path('redeliver-ignored'));
+        toast(`Replayed ${r.replayed}: ${r.queued} queued, ${r.ignored} still ignored` +
+          `${r.failed ? `, ${r.failed} failed` : ''}${r.more ? '; more remain, run again' : ''}`, 'ok');
       })),
     h('form', {
       class: 'row',
