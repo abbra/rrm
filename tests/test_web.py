@@ -2749,3 +2749,40 @@ def test_ldap_login_maps_groups_and_never_takes_over_local_accounts(web: Harness
     assert login("admin", "correct horse") == 200
     assert escape_dn("a,uid=root") == "a\\,uid\\=root"
     srv.close()
+
+
+# ---- SCIM provisioning ----
+def test_scim_provisions_deactivates_and_never_touches_other_accounts(web: Harness) -> None:
+    web.app.scim_token = "scim-secret"
+    auth = {"Authorization": "Bearer scim-secret", "Content-Type": "application/scim+json"}
+
+    def call(method: str, path: str, body: Any = None, token: bool = True):
+        return web.req(method, "/scim/v2" + path, body, headers=auth if token else {}, csrf=False)
+
+    assert call("GET", "/Users", token=False)[0] == 401
+    code, made = call("POST", "/Users", {"userName": "Carol", "active": True, "roles": [{"value": "approver"}]})
+    assert code == 201 and made["userName"] == "carol" and made["roles"][0]["value"] == "approver"
+    assert call("POST", "/Users", {"userName": "carol"})[0] == 409
+    assert call("POST", "/Users", {"userName": "dave", "roles": [{"value": "root"}]})[0] == 400
+    assert call("GET", '/Users?filter=userName%20eq%20%22carol%22')[1]["totalResults"] == 1
+    assert call("GET", "/Users")[1]["totalResults"] == 1  # the local admin is invisible to SCIM
+    admin_id = web.db.one("SELECT id FROM users WHERE username='admin'")["id"]
+    assert call("GET", f"/Users/{admin_id}")[0] == 404
+    assert call("DELETE", f"/Users/{admin_id}")[0] == 404
+
+    uid = made["id"]
+    cookie = web.cookie
+    web.db.sso_user("oidc|carol", "carol", "viewer")  # first sign-in adopts the provisioned account instead of failing
+    assert web.db.one("SELECT sso FROM users WHERE username='carol'")["sso"] == "oidc|carol"
+    web.db.x("INSERT INTO sessions(token_hash, user_id, created_at, expires_at) VALUES ('h', ?, ?, '9999')", (uid, now_iso()))
+    patch = {"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], "Operations": [{"op": "replace", "path": "active", "value": False}]}
+    code, body = call("PATCH", f"/Users/{uid}", patch)
+    assert code == 200 and body["active"] is False
+    assert web.db.one("SELECT COUNT(*) n FROM sessions WHERE user_id=?", (uid,))["n"] == 0
+    with pytest.raises(ValueError):
+        web.db.sso_user("oidc|carol", "carol", "viewer")
+    patch["Operations"][0]["value"] = "True"  # Azure AD sends strings
+    assert call("PATCH", f"/Users/{uid}", patch)[1]["active"] is True
+    assert call("DELETE", f"/Users/{uid}")[0] == 204
+    assert call("GET", f"/Users/{uid}")[0] == 404
+    web.cookie = cookie
