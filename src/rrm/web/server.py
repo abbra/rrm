@@ -22,6 +22,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 from ..storage.sync import StoreBundle
+from ..forges import ForgeUnsupported
 from ..topics import TopicClassifier
 from . import totp
 from .db import OUTBOX_STATUSES, ROLES, WebDB, now_iso
@@ -616,6 +617,8 @@ class App:
         p = self._project(pid)
         try:
             items = project_adapter(p).fetch_issues(TopicClassifier(), state="open", limit=1)
+        except ForgeUnsupported as exc:  # reachable and authenticated; only the issue API is gone
+            return {"ok": True, "message": f"Connected to {p['forge']}:{p['repo']}, but {exc}"}
         except Exception as exc:  # report any connectivity/auth problem to the admin verbatim
             return {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
         return {"ok": True, "message": f"Connected to {p['forge']}:{p['repo']} ({len(items)} sample issue fetched)"}

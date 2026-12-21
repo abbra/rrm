@@ -750,6 +750,25 @@ class ForgejoForgeAdapter(ForgeAdapter):
         return {"forge": "forgejo", "via": "rest", "issue_id": issue_id, "state": "closed"}
 
 
+class ForgeUnsupported(RuntimeError):
+    """The forge no longer offers this feature (permanent, so retrying is pointless)."""
+
+
+def bitbucket_issues_gone(fn):
+    """Bitbucket Cloud retired its issue-tracker API (HTTP 410, CHANGE-3071); say so instead of a bare HTTP error."""
+    import functools  # noqa: PLC0415
+
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        try:
+            return fn(*a, **kw)
+        except urllib.error.HTTPError as err:
+            if err.code != 410:
+                raise
+            raise ForgeUnsupported("Bitbucket Cloud has retired its issue API (CHANGE-3071); only pull requests are supported") from None
+    return wrapper
+
+
 class BitbucketForgeAdapter(ForgeAdapter):
     """Bitbucket Cloud REST API 2.0 (token-authenticated; no CLI)."""
 
@@ -798,6 +817,7 @@ class BitbucketForgeAdapter(ForgeAdapter):
             metadata={"forge": "bitbucket", "via": "rest", "labels": [], "number": pr.get("id", pr_id)},
         )
 
+    @bitbucket_issues_gone
     def fetch_issues(self, classifier: TopicClassifier, *, state: str = "all", limit: int = 50) -> list[ForumItem]:
         self._need_repo()
         per_page = min(limit, 100)
@@ -835,15 +855,18 @@ class BitbucketForgeAdapter(ForgeAdapter):
     def _issue_api(self, issue_id: str, suffix: str = "") -> str:
         return f"{self._api_base()}/repositories/{self.repo}/issues/{issue_id}{suffix}"
 
+    @bitbucket_issues_gone
     def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
         res = _http_json(self._issue_api(issue_id, "/comments"), self._api_headers(), method="POST",
                          payload={"content": {"raw": body}})
         return {"forge": "bitbucket", "via": "rest", "issue_id": issue_id, "id": res.get("id")}
 
+    @bitbucket_issues_gone
     def add_issue_labels(self, issue_id: str, labels: list[str]) -> dict[str, Any]:
         # shortcut: Bitbucket issues have no free-form labels (only fixed kind/priority/component); labels are skipped.
         return {"forge": "bitbucket", "issue_id": issue_id, "skipped": "bitbucket issues have no labels", "labels": []}
 
+    @bitbucket_issues_gone
     def close_issue(self, issue_id: str) -> dict[str, Any]:
         _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"state": "closed"})
         return {"forge": "bitbucket", "via": "rest", "issue_id": issue_id, "state": "closed"}

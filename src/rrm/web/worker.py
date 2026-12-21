@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import RRMConfig
-from ..forges import BitbucketForgeAdapter, ForgeAdapter, create_forge_adapter, format_review_markdown
+from ..forges import BitbucketForgeAdapter, ForgeAdapter, ForgeUnsupported, bitbucket_issues_gone, create_forge_adapter, format_review_markdown
 from ..llm import create_llm_client
 from ..models import ForumItem
 from ..reviewer import ReviewEngine
@@ -54,7 +54,8 @@ def fetch_issue_item(adapter: ForgeAdapter, project: dict[str, Any], ref: str, c
     """Fetch one issue over REST and normalise it (used for manually enqueued triage jobs)."""
     from ..forges import _http_json  # noqa: PLC0415  (shared REST helper)
 
-    raw = _http_json(adapter._issue_api(ref), adapter._api_headers())  # type: ignore[attr-defined]
+    fetch = _http_json if project["forge"] != "bitbucket" else bitbucket_issues_gone(_http_json)
+    raw = fetch(adapter._issue_api(ref), adapter._api_headers())  # type: ignore[attr-defined]
     if project["forge"] == "bitbucket":
         return BitbucketForgeAdapter.issue_item(raw, classifier)
     if project["forge"] == "gitlab":
@@ -219,7 +220,7 @@ class Worker:
             self.db.finish_job(job["id"])
             if note:
                 self.db.x("UPDATE jobs SET error=? WHERE id=?", (note, job["id"]))
-        except JobSkipped as exc:
+        except (JobSkipped, ForgeUnsupported) as exc:
             outcome = "skipped"
             self.db.finish_job(job["id"])
             self.db.x("UPDATE jobs SET error=? WHERE id=?", (str(exc), job["id"]))
