@@ -1,0 +1,6 @@
+apiVersion: v2
+name: rrm
+description: Request-review-memory web app (webhooks, review queue, triage)
+type: application
+version: 0.1.0
+appVersion: "latest"

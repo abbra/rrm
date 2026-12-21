@@ -1,0 +1,23 @@
+image: rrm-web:latest            # build with deploy/Containerfile and push to your registry
+host: rrm.example.org            # Ingress host and --public-url
+tls:
+  enabled: true
+  secretName: rrm-tls
+ingress:
+  className: ""
+trustedProxy: 10.0.0.0/8         # the ingress controller's pod network
+adminUser: admin
+# Name of an existing Secret with RRM_ADMIN_PASSWORD (and optionally RRM_SECRET_KEY, RRM_METRICS_TOKEN,
+# plus any variables projects reference as env:NAME). Empty: the chart creates one from adminPassword.
+existingSecret: ""
+adminPassword: change-me-before-installing
+storage:
+  data: 5Gi
+  backups: 5Gi
+  className: ""
+backup:
+  hours: 24
+  keep: 7
+resources:
+  requests: {cpu: 100m, memory: 256Mi}
+  limits: {memory: 1Gi}

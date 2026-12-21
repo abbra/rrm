@@ -487,3 +487,7 @@ Deleting a team keeps its projects, without a team.
 ## Secrets from a vault
 
 The forge token, webhook secret and LLM API key may be references instead of values: `env:NAME` (environment variable) or `file:/path` (file contents, trimmed). References are resolved on every read, so rotating the value behind them needs no save or restart. This covers Kubernetes Secrets (env or mounted), and Vault or AWS Secrets Manager through an agent/sidecar that writes a file. There is no built-in Vault or AWS API client. The GitHub App private key and channel secrets stay stored values.
+
+## Helm chart
+
+`deploy/helm/rrm`: `helm install rrm deploy/helm/rrm --set host=rrm.example.org --set image=registry/rrm-web:1 --set adminPassword=...` (or `--set existingSecret=<name>`). Same shape as `deploy/k8s/rrm.yaml`: one replica, `Recreate`, two PVCs, Ingress. The chart has not been rendered with Helm here (not installed); only a test checks that its templates use defined values.
