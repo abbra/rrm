@@ -30,6 +30,10 @@ Then add a webhook on the forge pointing to `<public-url>/hooks/<slug>` with the
 
 `GET /metrics` (Prometheus text format) is **off** unless you set `--metrics-token` or `RRM_METRICS_TOKEN`; scrapers must send `Authorization: Bearer <token>`. It exports `rrm_projects`, `rrm_queue_depth`, `rrm_oldest_queued_job_age_seconds`, `rrm_jobs{project,status}`, `rrm_outbox_items{project,status}` (gauges read from the database) and `rrm_webhook_deliveries_total{project,outcome}` (a counter kept in memory, so it restarts at 0 with the process).
 
+## Redeliver
+
+*Jobs & events → Deliveries* has a **Redeliver** button on every accepted (queued or ignored) delivery. It re-runs the stored payload through the project's *current* policy, e.g. after enabling PR review, without waiting for the forge to resend. It is logged as a new delivery (`<id>~replay-xxxxxx`) and audited. Rejected and duplicate deliveries are never replayable, because their bodies were not authenticated. Payloads over 256 KiB are not kept. Stored payloads and the forge's event headers (never signatures or tokens) live in `web.db` and are purged with the delivery log.
+
 ## Retention
 
 An hourly cleanup in the worker deletes finished data older than `--retention-days` (default 90): finished and failed jobs, published and dropped outbox items, events and webhook deliveries. Audit entries go after `--audit-retention-days` (default 365). `0` keeps that class forever. Pending, approved and failed outbox items and queued or running jobs are never deleted, and expired sessions are removed on each run. Deleting an old event means a redelivery of that very old webhook would be processed again. A cleanup that removed rows leaves a `retention_cleanup` audit entry. Per-project memory under `projects/<slug>/` is not affected.

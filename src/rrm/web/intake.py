@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any, Mapping
 
 from .db import WebDB
@@ -43,12 +44,7 @@ def _decide(project: dict[str, Any], ev: WebhookEvent) -> tuple[str, str, str]:
     return "ignored", f"unsupported event {ev.raw_event or ev.kind!r}", ""
 
 
-def handle_webhook(db: WebDB, project: dict[str, Any], headers: Mapping[str, str], body: bytes) -> dict[str, Any]:
-    """Process one delivery. Raises WebhookError for unauthenticated or malformed requests."""
-    verify_signature(project["forge"], headers, body, project["webhook_secret"])
-    if not project["enabled"]:
-        return {"status": "ignored", "reason": "project disabled"}
-    ev = parse_event(project["forge"], headers, body)
+def _process(db: WebDB, project: dict[str, Any], ev: WebhookEvent) -> dict[str, Any]:
     status, reason, job_kind = _decide(project, ev)
     if not db.record_event(project["id"], ev.delivery_id, ev.kind, ev.action, ev.ref, status, reason):
         return {"status": "duplicate"}
@@ -58,4 +54,20 @@ def handle_webhook(db: WebDB, project: dict[str, Any], headers: Mapping[str, str
     return out
 
 
-__all__ = ["WebhookError", "handle_webhook"]
+def handle_webhook(db: WebDB, project: dict[str, Any], headers: Mapping[str, str], body: bytes) -> dict[str, Any]:
+    """Process one delivery. Raises WebhookError for unauthenticated or malformed requests."""
+    verify_signature(project["forge"], headers, body, project["webhook_secret"])
+    if not project["enabled"]:
+        return {"status": "ignored", "reason": "project disabled"}
+    return _process(db, project, parse_event(project["forge"], headers, body))
+
+
+def replay_webhook(db: WebDB, project: dict[str, Any], headers: Mapping[str, str], body: bytes, replay_id: str) -> dict[str, Any]:
+    """Re-run a stored, previously authenticated delivery through the *current* policy.
+
+    No signature check (the admin triggered it) and a fresh delivery id, so it is not dropped as a duplicate."""
+    ev = dataclasses.replace(parse_event(project["forge"], headers, body), delivery_id=replay_id)
+    return _process(db, project, ev)
+
+
+__all__ = ["WebhookError", "handle_webhook", "replay_webhook"]

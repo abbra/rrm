@@ -18,9 +18,9 @@ from urllib.parse import parse_qs, urlparse
 from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
 from .db import OUTBOX_STATUSES, WebDB, now_iso
-from .intake import handle_webhook
+from .intake import handle_webhook, replay_webhook
 from .metrics import CONTENT_TYPE, WebhookCounters, render as render_metrics
-from .webhooks import WebhookError, delivery_meta
+from .webhooks import WebhookError, delivery_meta, replay_headers
 from .worker import Worker, project_adapter, project_config
 
 log = logging.getLogger("rrm.web")
@@ -28,6 +28,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 STATIC_FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
                 "/style.css": ("style.css", "text/css; charset=utf-8")}
 MAX_API_BODY = 1 << 20
+MAX_STORED_PAYLOAD = 256 << 10  # larger accepted deliveries are logged but cannot be redelivered
 MAX_HOOK_BODY = 25 << 20  # GitHub caps webhook payloads at 25 MB
 COOKIE = "rrm_session"
 LOGIN_WINDOW, LOGIN_MAX_FAILURES = 300, 10
@@ -139,6 +140,7 @@ class App:
         r("POST", r"/api/jobs/(\d+)/retry", self.job_retry)
         r("GET", "/api/events", self.events_list)
         r("GET", "/api/deliveries", self.deliveries_list)
+        r("POST", r"/api/deliveries/(\d+)/redeliver", self.redeliver)
         r("GET", "/api/users", lambda c: {"items": self.db.q("SELECT id, username, created_at FROM users ORDER BY id"),
                                           "me": c.user["username"]})
         r("POST", "/api/users", self.user_create)
@@ -408,14 +410,17 @@ class App:
         event, delivery = delivery_meta(c.headers)
         size = _int(c.headers.get("Content-Length"), 0, 0, 10**12)
         try:
-            result = handle_webhook(self.db, p, c.headers, c.body(MAX_HOOK_BODY))
+            body = c.body(MAX_HOOK_BODY)
+            result = handle_webhook(self.db, p, c.headers, body)
         except (WebhookError, ApiError) as exc:
             status, msg = exc.status, str(exc) if isinstance(exc, WebhookError) else exc.message
             log.warning("webhook for %s rejected: %s", slug, msg)
             self.db.log_delivery(p["id"], delivery, event, "rejected", status, msg, c.ip, size)
             self.webhook_counts.inc(slug, "rejected")
             raise ApiError(status, msg) from None
-        self.db.log_delivery(p["id"], delivery, event, result["status"], 200, result.get("reason", ""), c.ip, size)
+        keep = result["status"] in ("queued", "ignored") and len(body) <= MAX_STORED_PAYLOAD  # only authenticated ones
+        self.db.log_delivery(p["id"], delivery, event, result["status"], 200, result.get("reason", ""), c.ip, size,
+                             headers=replay_headers(c.headers) if keep else None, payload=body if keep else None)
         self.webhook_counts.inc(slug, result["status"])
         return result
 
@@ -426,7 +431,30 @@ class App:
             where.append("x.outcome = ?")
             params.append(outcome)
         return self._page("deliveries", where, params, c,
-                          "x.*, (SELECT slug FROM projects WHERE id = x.project_id) AS project_slug", "x.id DESC")
+                          "x.id, x.project_id, x.delivery_id, x.event, x.outcome, x.http_status, x.reason, x.ip, x.size, "
+                          "x.received_at, x.payload IS NOT NULL AS has_payload, "
+                          "(SELECT slug FROM projects WHERE id = x.project_id) AS project_slug", "x.id DESC")
+
+    def redeliver(self, c: "Request", did: str) -> dict[str, Any]:
+        d = self.db.get_delivery(int(did))
+        if not d:
+            raise ApiError(404, "delivery not found")
+        if d["payload"] is None:
+            raise ApiError(409, "payload was not stored for this delivery (rejected, duplicate or too large), so it cannot be redelivered")
+        p = self.db.get_project(d["project_id"])
+        if not p["enabled"]:
+            raise ApiError(409, "project is disabled")
+        replay_id = f"{d['delivery_id']}~replay-{secrets.token_hex(3)}"
+        try:
+            result = replay_webhook(self.db, p, d["headers"], d["payload"], replay_id)
+        except WebhookError as exc:
+            raise ApiError(exc.status, f"stored payload no longer parses: {exc}") from None
+        self.db.log_delivery(p["id"], replay_id, d["event"], result["status"], 200,
+                             f"redelivered #{d['id']}" + (f": {result['reason']}" if result.get("reason") else ""),
+                             c.ip, d["size"], headers=d["headers"], payload=d["payload"])
+        self.webhook_counts.inc(p["slug"], result["status"])
+        self.db.audit(c.user["username"], "webhook_redeliver", f"{p['slug']} delivery #{d['id']} -> {result['status']}")
+        return result
 
 
 class Request:

@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS deliveries (
     id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     delivery_id TEXT NOT NULL DEFAULT '', event TEXT NOT NULL DEFAULT '', outcome TEXT NOT NULL,
     http_status INTEGER NOT NULL, reason TEXT NOT NULL DEFAULT '', ip TEXT NOT NULL DEFAULT '',
-    size INTEGER NOT NULL DEFAULT 0, received_at TEXT NOT NULL);
+    size INTEGER NOT NULL DEFAULT 0, received_at TEXT NOT NULL,
+    headers_json TEXT NOT NULL DEFAULT '{}', payload BLOB);
 CREATE INDEX IF NOT EXISTS idx_deliveries_project ON deliveries(project_id, id);
 CREATE TABLE IF NOT EXISTS jobs (
     id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -104,6 +105,9 @@ class WebDB:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(SCHEMA)
+        if "payload" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(deliveries)")}:  # pre-redeliver DBs
+            self.conn.execute("ALTER TABLE deliveries ADD COLUMN headers_json TEXT NOT NULL DEFAULT '{}'")
+            self.conn.execute("ALTER TABLE deliveries ADD COLUMN payload BLOB")
         self.conn.commit()
 
     def close(self) -> None:
@@ -273,14 +277,26 @@ class WebDB:
             return False
 
     def log_delivery(self, project_id: int, delivery_id: str, event: str, outcome: str, http_status: int,
-                     reason: str, ip: str, size: int) -> None:
-        """Record one webhook HTTP delivery (also rejected ones); keeps the newest DELIVERY_KEEP per project."""
-        self.x("INSERT INTO deliveries(project_id, delivery_id, event, outcome, http_status, reason, ip, size, received_at) "
-               "VALUES (?,?,?,?,?,?,?,?,?)",
-               (project_id, delivery_id[:128], event[:64], outcome, http_status, reason[:500], ip, size, now_iso()))
+                     reason: str, ip: str, size: int, *, headers: dict[str, str] | None = None,
+                     payload: bytes | None = None) -> int:
+        """Record one webhook HTTP delivery (also rejected ones); keeps the newest DELIVERY_KEEP per project.
+
+        `payload`/`headers` are kept only for deliveries the caller trusts enough to replay (see redeliver)."""
+        row_id = self.x(
+            "INSERT INTO deliveries(project_id, delivery_id, event, outcome, http_status, reason, ip, size, received_at, "
+            "headers_json, payload) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (project_id, delivery_id[:128], event[:64], outcome, http_status, reason[:500], ip, size, now_iso(),
+             json.dumps(headers or {}), payload)).lastrowid
         self.x("DELETE FROM deliveries WHERE project_id=? AND id <= "
                "(SELECT id FROM deliveries WHERE project_id=? ORDER BY id DESC LIMIT 1 OFFSET ?)",
                (project_id, project_id, DELIVERY_KEEP))
+        return row_id  # type: ignore[return-value]
+
+    def get_delivery(self, delivery_row_id: int) -> dict[str, Any] | None:
+        row = self.one("SELECT * FROM deliveries WHERE id = ?", (delivery_row_id,))
+        if row:
+            row["headers"] = json.loads(row.pop("headers_json"))
+        return row
 
     # ---- retention -----------------------------------------------------------------
     def purge(self, retention_days: int, audit_retention_days: int) -> dict[str, int]:

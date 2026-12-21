@@ -68,6 +68,16 @@ def delivery_meta(headers: Mapping[str, str]) -> tuple[str, str]:
     return event, delivery
 
 
+_FORGE_HEADER_PREFIXES = ("x-github-", "x-forgejo-", "x-gitea-", "x-gitlab-")
+_AUTH_HEADERS = ("x-hub-signature", "x-hub-signature-256", "x-gitea-signature", "x-forgejo-signature", "x-gitlab-token")
+
+
+def replay_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    """The forge event headers needed to re-parse a stored body; credentials and signatures are dropped."""
+    return {k.lower(): v for k, v in headers.items()
+            if k.lower().startswith(_FORGE_HEADER_PREFIXES) and k.lower() not in _AUTH_HEADERS}
+
+
 def parse_event(forge: str, headers: Mapping[str, str], body: bytes) -> WebhookEvent:
     """Normalise a verified delivery. Unsupported event types become kind='other' (ignored upstream)."""
     h = {k.lower(): v for k, v in headers.items()}

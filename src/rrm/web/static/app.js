@@ -708,9 +708,15 @@ async function viewJobs(q) {
       }, 'small'),
     ]), 'No jobs.')
     : tab === 'events' ? eventRows(d.items, true)
-    : table(['Received', 'Project', 'Event', 'Outcome', 'HTTP', 'Reason', 'Delivery', 'From', 'Bytes'], d.items.map((x) => [
+    : table(['Received', 'Project', 'Event', 'Outcome', 'HTTP', 'Reason', 'Delivery', 'From', 'Bytes', ''], d.items.map((x) => [
       when(x.received_at), x.project_slug, x.event, statusBadge(x.outcome), x.http_status, x.reason,
       h('code', null, x.delivery_id), x.ip, x.size,
+      x.has_payload && btn('Redeliver', async () => {
+        if (!confirm(`Re-run this delivery through ${x.project_slug}'s current policy?`)) return;
+        const r = await api('POST', `/api/deliveries/${x.id}/redeliver`);
+        toast(`Redelivered: ${r.status}${r.reason ? ` (${r.reason})` : ''}`, 'ok');
+        await route();
+      }, 'small'),
     ]), 'No webhook deliveries yet. Add the webhook on the forge, then use its "redeliver" or ping button.');
 
   return h('div', null, h('h1', null, 'Jobs & events'),
