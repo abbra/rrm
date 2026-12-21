@@ -2855,3 +2855,22 @@ def test_passkey_registration_and_login(web: Harness) -> None:
     assert login(2) == 200
     web.req("DELETE", "/api/me/passkeys/1")
     assert login(3) == 401
+
+
+def test_llm_cost_is_priced_reported_and_limited(web: Harness) -> None:
+    from rrm.web.budget import BudgetExceeded, check, cost
+
+    p = make_project(web, llm_price_in=3.0, llm_price_out=15.0, daily_llm_cost=0.5)
+    assert cost(p["policy"], 1_000_000, 100_000) == pytest.approx(4.5)
+    assert web.req("PUT", f"/api/projects/{p['id']}", {"policy": {"daily_llm_cost": -1}})[0] == 400
+    check(web.db, p)  # nothing spent yet
+    web.db.usage_add(p["id"], 100_000, 10_000)  # 0.30 + 0.15 = 0.45
+    check(web.db, p)
+    web.db.usage_add(p["id"], 10_000, 1_000)  # 0.495, still under
+    web.db.usage_add(p["id"], 1_000, 1_000)  # 0.513
+    with pytest.raises(BudgetExceeded):
+        check(web.db, p)
+    s, use = web.req("GET", f"/api/projects/{p['id']}/usage")
+    assert s == 200 and use["priced"] and use["today"]["cost"] == pytest.approx(0.513, abs=1e-3) and use["history"][0]["cost"] == use["today"]["cost"]
+    from rrm.web.metrics import render
+    assert f'rrm_llm_cost_today{{project="{p["slug"]}"}}' in render(web.db, web.app.webhook_counts)
