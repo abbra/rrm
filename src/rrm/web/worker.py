@@ -482,6 +482,22 @@ class Worker:
         profile = bundle.contributors.get_profile(item.author)
         return [f"topic:{t}" for t in (profile.expertise_topics[:2] if profile else [])]
 
+    def _other_projects_issues(self, project: dict[str, Any], item: ForumItem) -> list[ForumItem]:
+        """Similar issues of the projects named in policy.cross_project_duplicates, with ids rewritten to `slug#N`."""
+        out: list[ForumItem] = []
+        for slug in project["policy"]["cross_project_duplicates"]:
+            other = self.db.one("SELECT id FROM projects WHERE slug=?", (slug,))
+            if not other or other["id"] == project["id"]:
+                continue
+            try:
+                with StoreBundle(project_config(self.root, self.db.get_project(other["id"]))) as b:
+                    found = b.fanout_search("forums", f"{item.title} {item.body[:500]}", limit=10)
+            except Exception as exc:  # another project's store must not stop this triage
+                log.warning("cross-project search in %s failed: %s", slug, exc)
+                continue
+            out += [dataclasses.replace(f, external_id=f"{slug}#{f.external_id}") for f in found if f.source_kind.endswith("_issue")]
+        return out
+
     def _triage_issue(self, project: dict[str, Any], job: dict[str, Any]) -> str:
         policy = project["policy"]
         cfg = project_config(self.root, project)
@@ -491,7 +507,7 @@ class Worker:
         with StoreBundle(cfg) as bundle:
             res = triage_issue(bundle, self._llm(project), item, threshold=policy["duplicate_threshold"],
                                use_topic_labels=policy["triage_labels"], vocabulary=policy["label_vocabulary"],
-                               check_missing=policy["ask_missing_info"])
+                               check_missing=policy["ask_missing_info"], extra=self._other_projects_issues(project, item))
             bundle.forums.upsert_many([item])  # remember it only after matching so it cannot match itself
             history = self._history_labels(bundle, item) if policy["labels_from_history"] else []
         dup_title = next((c["title"] for c in res.candidates if c["external_id"] == res.duplicate_of), "")

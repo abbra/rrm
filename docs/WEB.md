@@ -328,3 +328,7 @@ Policy `suppress_after_dismissals` (0 = off) learns from dismissed findings: onc
 ## Policy backtest
 
 `POST /api/projects/<id>/backtest` with `{"policy": {fields to change}, "limit": 500}` replays the project's latest queue items under the changed policy (merged over the current one and validated; nothing is saved, no model is called) and reports how many would have been auto-published before and after, how many of the newly auto-published items admins had dropped, changed verdicts and removed findings, plus up to 20 examples. The project page has a "Policy backtest" panel for it. Findings the current policy already filtered out are not stored, so only a stricter filter can be simulated.
+
+## Cross-project duplicates
+
+Policy `cross_project_duplicates` lists project slugs whose synced issues are also searched for duplicates of a new issue. Matches from another project are named `slug#N` (for example "duplicate of other#12") in the candidates, the comment and the queue item's `duplicate_of`; unknown slugs and the project itself are ignored, and an unreadable store is skipped with a warning. Any admin of a project can name any other project here, so it exposes titles of those issues in comments: list only projects that are public anyway. With `comment_close`, a cross-project duplicate closes the issue the same way a local one does.

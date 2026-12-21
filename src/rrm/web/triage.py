@@ -78,9 +78,11 @@ def triage_issue(
     use_topic_labels: bool,
     vocabulary: list[str] | None = None,
     check_missing: bool = False,
+    extra: list[ForumItem] | None = None,
 ) -> TriageResult:
     """Rank earlier issues of the same source by similarity; let the LLM (if any) judge the top candidates."""
     found = bundle.fanout_search("forums", f"{item.title} {item.body[:SNIPPET]}", source_kind=item.source_kind, limit=10)
+    found = found + (extra or [])  # issues of other projects, ids already prefixed `slug#N`
     seen: set[str] = set()
     scored: list[tuple[float, ForumItem]] = []
     for cand in found:
@@ -142,7 +144,7 @@ def triage_issue(
 def triage_comment(res: TriageResult, dup_title: str) -> str:
     if res.is_duplicate:
         lines = [
-            f"Thanks for the report! This looks like a duplicate of #{res.duplicate_of}"
+            f"Thanks for the report! This looks like a duplicate of {res.duplicate_of if '#' in res.duplicate_of else '#' + res.duplicate_of}"
             + (f" (\"{dup_title}\")." if dup_title else "."),
         ]
         if res.reasoning:
