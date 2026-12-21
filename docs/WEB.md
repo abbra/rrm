@@ -491,3 +491,7 @@ The forge token, webhook secret and LLM API key may be references instead of val
 ## Helm chart
 
 `deploy/helm/rrm`: `helm install rrm deploy/helm/rrm --set host=rrm.example.org --set image=registry/rrm-web:1 --set adminPassword=...` (or `--set existingSecret=<name>`). Same shape as `deploy/k8s/rrm.yaml`: one replica, `Recreate`, two PVCs, Ingress. The chart has not been rendered with Helm here (not installed); only a test checks that its templates use defined values.
+
+## Slack buttons
+
+With `RRM_SLACK_SIGNING_SECRET` set (the Slack app's signing secret), `outbox_pending` messages to Slack channels carry **Approve** and **Drop** buttons. Set the app's Interactivity request URL to `<public-url>/integrations/slack`. Requests are verified by signature and timestamp (5 minutes). The Slack username must equal an rrm username with at least the approver role on the project; quorum rules apply. Not tested against a real Slack workspace.

@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import queue
 import threading
 import time
@@ -56,7 +57,15 @@ def _send_webhook(ch: dict[str, Any], subject: str, text: str, data: dict[str, A
 
 def _send_slack(ch: dict[str, Any], subject: str, text: str, data: dict[str, Any]) -> None:
     url = ch["target"]
-    req = urllib.request.Request(url, data=json.dumps({"text": f"*{subject}*\n{text}"}).encode(),
+    body: dict[str, Any] = {"text": f"*{subject}*\n{text}"}
+    if data.get("outbox_id") and os.environ.get("RRM_SLACK_SIGNING_SECRET"):  # buttons only work when we can verify the callback
+        oid = str(data["outbox_id"])
+        body["blocks"] = [
+            {"type": "section", "text": {"type": "mrkdwn", "text": body["text"]}},
+            {"type": "actions", "elements": [
+                {"type": "button", "text": {"type": "plain_text", "text": "Approve"}, "style": "primary", "action_id": "approve", "value": oid},
+                {"type": "button", "text": {"type": "plain_text", "text": "Drop"}, "style": "danger", "action_id": "drop", "value": oid}]}]
+    req = urllib.request.Request(url, data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"}, method="POST")
     with urlguard.urlopen(req, timeout=TIMEOUT):
         pass

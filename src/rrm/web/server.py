@@ -10,6 +10,7 @@ import ipaddress
 import ssl
 import json
 import logging
+import os
 import re
 import secrets
 import shutil
@@ -331,6 +332,7 @@ class App:
         r("POST", "/api/maintenance/cleanup", self.cleanup_now)
         r("POST", r"/hooks/([a-z0-9-]+)", self.webhook, auth=False)
         r("POST", r"/hooks/([a-z0-9-]+)/sarif", self.sarif_upload, auth=False)
+        r("POST", "/integrations/slack", self.slack_action, auth=False)
         r("POST", r"/hooks/([a-z0-9-]+)/mail", lambda c, slug: self.webhook(c, slug, handle_mail), auth=False)
 
     MAX_STREAMS = 64
@@ -1426,6 +1428,36 @@ class App:
                              headers=replay_headers(c.headers) if keep else None, payload=body if keep else None)
         self.webhook_counts.inc(slug, result["status"])
         return result
+
+    def slack_action(self, c: "Request") -> dict[str, Any]:
+        """Approve/Drop buttons on Slack messages. Slack signs the call; the Slack username must equal an rrm username."""
+        key = os.environ.get("RRM_SLACK_SIGNING_SECRET", "")
+        if not key:
+            raise ApiError(404, "Slack interactivity is not configured")
+        body = c.body(MAX_HOOK_BODY)
+        ts = c.headers.get("X-Slack-Request-Timestamp", "")
+        want = "v0=" + hmac.new(key.encode(), f"v0:{ts}:".encode() + body, hashlib.sha256).hexdigest()
+        if not ts.isdigit() or abs(time.time() - int(ts)) > 300 or not hmac.compare_digest(want, c.headers.get("X-Slack-Signature", "")):
+            raise ApiError(401, "bad Slack signature")
+        try:
+            payload = json.loads(parse_qs(body.decode())["payload"][0])
+            act = payload["actions"][0]
+            action, oid = act["action_id"], int(act["value"])
+            who = payload["user"]["username"]
+        except (KeyError, IndexError, ValueError, TypeError):
+            raise ApiError(400, "unexpected Slack payload") from None
+        if action not in ("approve", "drop"):
+            raise ApiError(400, "unknown action")
+        user = self.db.one("SELECT id, username, role FROM users WHERE username = ?", (who,))
+        row = self.db.one("SELECT project_id FROM outbox WHERE id=?", (oid,))
+        stub = type("SlackCall", (), {"user": user})()
+        if not user or not row or not self._can(stub, row["project_id"], "approver"):  # type: ignore[arg-type]
+            return {"response_type": "ephemeral", "replace_original": False, "text": f"{who} has no approver account in rrm."}
+        try:
+            self._decide(stub, oid, action)  # type: ignore[arg-type]
+        except ApiError as exc:
+            return {"response_type": "ephemeral", "replace_original": False, "text": str(exc)}
+        return {"replace_original": True, "text": f"#{oid} {'approved' if action == 'approve' else 'dropped'} by {who}."}
 
     def sarif_upload(self, c: "Request", slug: str) -> dict[str, Any]:
         p = self.db.get_project_by_slug(slug)
