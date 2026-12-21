@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from .policy import normalize_policy
+from .policy import DEFAULT_POLICY, normalize_policy
 from .secretbox import SecretBox
 
 SESSION_TTL = timedelta(days=7)
@@ -520,7 +520,7 @@ class WebDB:
         r["llm"]["api_key"] = self._open(r["llm"].get("api_key", ""))
         if r["llm"].get("github_app"):
             r["llm"]["github_app"]["private_key"] = self._open(r["llm"]["github_app"]["private_key"])
-        r["policy"] = json.loads(r.pop("policy_json"))
+        r["policy"] = {**DEFAULT_POLICY, **json.loads(r.pop("policy_json"))}  # projects saved before a policy key existed
         return r
 
     def get_project(self, project_id: int) -> dict[str, Any] | None:
