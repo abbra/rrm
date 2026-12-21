@@ -257,6 +257,14 @@ def test_team_and_project_edit_wizards(web: Harness, chrome: CDP) -> None:  # no
     team = web.req("GET", "/api/teams")[1]["items"][0]
     assert (team["name"], team["max_projects"], team["members"]) == ("QA", 3, [{"username": "admin", "role": "approver"}])
 
+    # existing team: untick the member, tick nobody else; only the difference is sent
+    chrome.eval("[...document.querySelectorAll('button')].find((b) => b.textContent.startsWith('Members')).click()")
+    chrome.wait_for("document.querySelector('form.nested') !== null")
+    chrome.eval("document.getElementById(document.querySelector('form.nested label').htmlFor).click()")
+    chrome.eval("document.querySelector('form.nested button[type=submit]').click()")
+    chrome.wait_for("!document.body.innerText.includes('admin (approver)')")
+    assert web.req("GET", "/api/teams")[1]["items"][0]["members"] == []
+
     # project edit: every step is open at once, nothing else changes when one field is saved
     before = web.req("GET", f"/api/projects/{p['id']}")[1]
     go(f"projects/{p['id']}", "document.querySelector('form.wizard') !== null")
