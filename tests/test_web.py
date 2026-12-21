@@ -1506,3 +1506,15 @@ def test_jobs_can_be_prioritised_cancelled_and_retried(web: Harness) -> None:
     assert web.req("POST", f"/api/jobs/{first}/priority", {"priority": 1})[0] == 409
     assert web.req("POST", f"/api/jobs/{first}/retry")[0] == 200
     assert web.db.claim_job()["id"] == first
+
+
+def test_scheduled_sync_queues_once_per_interval(web: Harness) -> None:
+    p = make_project(web, sync_hours=6)
+    _, off = web.req("POST", "/api/projects", {"slug": "off", "name": "Off", "forge": "github", "repo": "acme/off"})  # sync_hours 0
+    assert web.worker.schedule_syncs() == 1
+    assert web.worker.schedule_syncs() == 0  # one is already queued
+    web.db.finish_job(web.db.claim_job()["id"])
+    assert web.worker.schedule_syncs() == 0  # finished, but less than 6 h ago
+    web.db.x("UPDATE jobs SET created_at='2000-01-01T00:00:00+00:00' WHERE project_id=?", (p["id"],))
+    assert web.worker.schedule_syncs() == 1
+    assert web.db.one("SELECT COUNT(*) n FROM jobs WHERE project_id=?", (off["id"],))["n"] == 0
