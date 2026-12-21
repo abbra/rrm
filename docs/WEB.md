@@ -428,3 +428,7 @@ CI can upload a SARIF 2.1.0 report for a pull request: `POST /hooks/<slug>/sarif
 ## Suggested changes
 
 With the policy switch `suggested_changes`, the reviewer is asked to end a finding's suggestion with a ```` ```suggestion ```` block when the fix replaces exactly the line the finding points at. On line comments the block starts its own line, so GitHub and GitLab show an "apply suggestion" button; Forgejo shows plain code. In the review body (where nothing can be applied) the block is shown as inline code. The model's replacement is not checked against the file: an admin sees it in the queue before publishing, and it only applies if the author clicks it.
+
+## Review evaluation
+
+`rrm web eval-review dataset.json [--provider heuristic|openai|anthropic|ollama --model M --api-key K --guidelines "..."]` reviews labelled diffs and reports recall (expected findings met), precision (findings that met an expectation) and verdict accuracy, per case and overall. Run it before and after changing guidelines or the model to compare. The format is in `rrm.web.evalreview`; `docs/examples/review-eval.json` is a two-case sample. Matching is by file and keyword, so it measures whether known problems are caught, not whether other findings are wrong: a real defect outside the labels counts against precision.

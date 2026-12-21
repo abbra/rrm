@@ -301,6 +301,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_we = web_sub.add_parser("eval", help="Score the duplicate detector against labelled issues (see rrm.web.evaluate)")
     p_we.add_argument("dataset", help="JSON file with issues and labels")
     p_we.add_argument("--threshold", type=float, default=0.6, help="duplicate_threshold to report (default 0.6, the policy default)")
+    p_wer = web_sub.add_parser("eval-review", help="Score the PR reviewer against labelled diffs (see rrm.web.evalreview)")
+    p_wer.add_argument("dataset", help="JSON file with cases")
+    p_wer.add_argument("--provider", default="heuristic", help="openai|anthropic|ollama|heuristic (default heuristic; others read --api-key)")
+    p_wer.add_argument("--model", default="")
+    p_wer.add_argument("--api-key", default="")
+    p_wer.add_argument("--base-url", default="")
+    p_wer.add_argument("--guidelines", default="", help="Review guidelines to try, as a policy's review_guidelines")
     web_sub.add_parser("rotate-key", help="Re-encrypt stored secrets under a new key (server must be stopped)")
     p_wr = web_sub.add_parser("restore", help="Unpack a backup into --data-dir (server must be stopped)")
     p_wr.add_argument("archive")
@@ -332,6 +339,12 @@ def _run(args: argparse.Namespace) -> int:
         from .web import evaluate  # noqa: PLC0415
 
         print(evaluate.run(args.dataset, args.threshold))
+        return 0
+
+    if args.command == "web" and args.web_cmd == "eval-review":
+        from .web import evalreview  # noqa: PLC0415
+
+        print(evalreview.run(args.dataset, args.provider, args.model, args.api_key, args.base_url, args.guidelines))
         return 0
 
     if args.command == "web" and args.web_cmd == "rotate-key":

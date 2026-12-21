@@ -1,0 +1,8 @@
+{"cases": [
+  {"id": "eval-and-bare-except", "title": "auth: loader", "verdict": "request_changes",
+   "diff": "diff --git a/src/auth/session.py b/src/auth/session.py\n--- a/src/auth/session.py\n+++ b/src/auth/session.py\n@@ -1,2 +1,7 @@\n def load_session(raw):\n+    try:\n+        return eval(raw)\n+    except:\n+        return None\n",
+   "expect": [{"file": "src/auth/session.py", "any": ["eval"]}, {"file": "src/auth/session.py", "any": ["except"]}]},
+  {"id": "docs-only", "title": "docs: typo",
+   "diff": "diff --git a/docs/a.md b/docs/a.md\n--- a/docs/a.md\n+++ b/docs/a.md\n@@ -1,1 +1,1 @@\n-Helo\n+Hello\n",
+   "expect": []}
+]}
