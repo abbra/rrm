@@ -50,6 +50,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "daily_llm_calls": None,  # None: unlimited; else LLM calls per UTC day, then jobs wait for midnight
     "daily_llm_tokens": None,
     "sla_hours": 0,
+    "suggested_changes": False,  # ask for one-click ```suggestion fixes on line comments (GitHub, GitLab; Forgejo shows them as code)
     "repo_context": False,  # also show the model the changed files as they are at the PR head (and likely test files)
     "repo_context_bytes": 24000,
     "llm_price_in": 0.0,
@@ -79,7 +80,7 @@ DEFAULT_POLICY: dict[str, Any] = {
 }
 
 _BOOLS = ("review_prs", "review_on_update", "triage_issues", "skip_draft_prs", "triage_labels", "labels_from_history",
-          "comment_on_non_duplicates", "dry_run", "pr_memory", "assign_reviewers", "check_linked_issues", "require_linked_issue", "ci_context", "patch_hygiene", "require_signoff", "incremental_review", "inline_comments", "chunk_large_diffs", "review_commands", "ask_missing_info", "repo_context")
+          "comment_on_non_duplicates", "dry_run", "pr_memory", "assign_reviewers", "check_linked_issues", "require_linked_issue", "ci_context", "patch_hygiene", "require_signoff", "incremental_review", "inline_comments", "chunk_large_diffs", "review_commands", "ask_missing_info", "repo_context", "suggested_changes")
 _ENUMS = {
     "review_mode": ("context", "tools", "hybrid"),
     "duplicate_action": ("comment", "comment_label", "comment_close"),

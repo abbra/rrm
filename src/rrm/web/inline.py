@@ -6,6 +6,7 @@ import re
 from typing import Any, Iterable
 
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_FENCE_START = re.compile(r"(?<!\n)```suggestion")
 _SEVERITY_MARK = {"critical": "🔴", "high": "🔴", "medium": "🟠", "low": "🟡", "info": "ℹ️"}
 
 
@@ -41,6 +42,6 @@ def inline_comments(findings: Iterable[Any], diff: str) -> list[dict[str, Any]]:
         if f.file_path and f.line and f.line in visible.get(f.file_path, ()):
             body = f"{_SEVERITY_MARK.get(str(f.severity).lower(), '')} **{f.severity}**: {f.message}".strip()
             if f.suggestion:
-                body += f"\n\nSuggestion: {f.suggestion}"
+                body += "\n\nSuggestion: " + _FENCE_START.sub("\n```suggestion", f.suggestion)  # a forge applies a ```suggestion fence only at line start
             out.append({"finding_id": f.finding_id, "path": f.file_path, "line": int(f.line), "body": body})
     return out

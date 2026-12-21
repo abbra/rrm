@@ -424,3 +424,7 @@ With the policy switch `repo_context`, the review prompt also carries the change
 ## Static-analysis results
 
 CI can upload a SARIF 2.1.0 report for a pull request: `POST /hooks/<slug>/sarif?ref=<PR number>` with the report as the body and the header `X-RRM-Signature: sha256=<HMAC-SHA256 of the body with the project's webhook secret>` (the same scheme as mail ingestion). The latest upload per PR is kept (at most 500 results). When the PR is reviewed, results on its changed files (up to 40) are added to the prompt as tool output that may contain false positives. Upload before the PR event or before pushing the next commit: a review already done is not redone by an upload.
+
+## Suggested changes
+
+With the policy switch `suggested_changes`, the reviewer is asked to end a finding's suggestion with a ```` ```suggestion ```` block when the fix replaces exactly the line the finding points at. On line comments the block starts its own line, so GitHub and GitLab show an "apply suggestion" button; Forgejo shows plain code. In the review body (where nothing can be applied) the block is shown as inline code. The model's replacement is not checked against the file: an admin sees it in the queue before publishing, and it only applies if the author clicks it.

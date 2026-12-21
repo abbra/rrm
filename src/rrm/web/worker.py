@@ -21,6 +21,7 @@ from ..reviewer import ReviewEngine
 from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
 from . import backup, repoctx, sarif
+
 from .db import MAX_ATTEMPTS, WebDB, now_iso
 from .metrics import TimedLLM, Timings
 from .notify import Notifier
@@ -34,6 +35,9 @@ from .triage import issue_to_forum_item, looks_like_spam, priority_label, triage
 from . import hygiene, incremental, mail, trace
 from .intake import _process
 from .webhooks import WebhookEvent
+
+SUGGESTION_RULE = ("When the fix is to replace exactly the one line a finding points at (`line`), end that finding's `suggestion` with a fenced block "
+                   "```suggestion\n<the complete new text of that line, same indentation>\n``` and use it only then.")
 
 log = logging.getLogger("rrm.web.worker")
 
@@ -477,6 +481,8 @@ class Worker:
         found = sarif.prompt_text(json.loads(analysis["results_json"]), files) if analysis else ""
         if found:
             guidelines = (guidelines + "\n\n" if guidelines else "") + found
+        if policy["suggested_changes"]:
+            guidelines = (guidelines + "\n\n" if guidelines else "") + SUGGESTION_RULE
         scoped = path_guidelines(policy["path_rules"], files)
         if scoped:
             guidelines = (guidelines + "\n\n" if guidelines else "") + scoped

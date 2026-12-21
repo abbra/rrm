@@ -120,6 +120,9 @@ def _http_text(url: str, headers: dict[str, str]) -> str:
     return _urlopen_retry(req).decode("utf-8", errors="replace")
 
 
+_SUGGESTION_FENCE = re.compile(r"```suggestion[^\n]*\n(.*?)```", re.S)
+
+
 def format_review_markdown(record: ReviewRecord) -> str:
     """Format a ReviewRecord as a Markdown comment suitable for posting to a forge PR/MR."""
     lines = [
@@ -135,7 +138,7 @@ def format_review_markdown(record: ReviewRecord) -> str:
             loc_part = f" ({loc})" if loc else ""
             lines.append(f"- **[{f.severity.upper()}] `{f.pattern_key}`**{loc_part}: {f.message}")
             if f.suggestion:
-                lines.append(f"  - *Suggestion*: {f.suggestion}")
+                lines.append(f"  - *Suggestion*: {_SUGGESTION_FENCE.sub(lambda m: '`' + m.group(1).strip() + '`', f.suggestion)}")  # a one-click fence only works on a line comment
     lines.append("")
     lines.append(f"_Review ID: `{record.review_id}` | Model: `{record.model}` ({record.mode})_")
     return "\n".join(lines)
