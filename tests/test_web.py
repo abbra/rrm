@@ -70,6 +70,15 @@ class FakeAdapter:
         self.calls.append(("close", issue_id))
         return {}
 
+    open_prs: list[dict[str, Any]] = []
+    open_issues: list[Any] = []
+
+    def list_open_prs(self, limit=100):
+        return self.open_prs
+
+    def fetch_issues(self, classifier, *, state="all", limit=50):
+        return self.open_issues
+
 
 _REAL_PROJECT_ADAPTER = worker_mod.project_adapter  # the Harness replaces it with a fake
 
@@ -2280,3 +2289,40 @@ def test_oidc_group_claim_maps_to_a_role_at_every_sign_in(web: Harness) -> None:
     web.cookie = session
     assert web.req("GET", "/api/session")[1]["role"] == "viewer"
     assert idp.jwks_calls == 1  # keys are cached between sign-ins
+
+
+def _open_pr(ref: str, sha: str, **extra: Any) -> dict[str, Any]:
+    return {"ref": ref, "version": sha, "title": "auth: loader", "author": "alice", "labels": [], "draft": False, **extra}
+
+
+def test_polling_baselines_then_reviews_new_and_updated_prs_and_new_issues(web: Harness) -> None:
+    from rrm.models import ForumItem
+    p = make_project(web, poll_minutes=5)
+    project = web.db.get_project(p["id"])
+    web.adapter.open_prs = [_open_pr("1", "a1")]
+    web.adapter.open_issues = [ForumItem("github_issue", "50", "Old bug", "bob", "open", "2026-01-01", "2026-01-01")]
+    assert web.worker.poll_project(project) == 0  # first poll: baseline only
+    assert web.db.q("SELECT COUNT(*) n FROM jobs")[0]["n"] == 0
+    assert web.worker.poll_project(project) == 0  # nothing changed
+    web.adapter.open_prs = [_open_pr("1", "a1"), _open_pr("2", "b1"), _open_pr("3", "c1", draft=True)]
+    web.adapter.open_issues.append(ForumItem("github_issue", "51", "New bug", "bob", "open", "2026-12-01", "2026-12-01"))
+    assert web.worker.poll_project(project) == 2  # PR 2 and issue 51; the draft is skipped by policy
+    web.adapter.open_prs = [_open_pr("1", "a2"), _open_pr("2", "b1"), _open_pr("3", "c1", draft=True)]
+    assert web.worker.poll_project(project) == 1  # PR 1 got a new head commit
+    assert web.worker.poll_project(project) == 0
+    jobs = web.db.q("SELECT kind, ref FROM jobs ORDER BY id")
+    assert [(j["kind"], j["ref"]) for j in jobs] == [("review_pr", "2"), ("triage_issue", "51"), ("review_pr", "1")]
+
+
+def test_polling_does_not_review_a_pr_a_webhook_already_handled(web: Harness) -> None:
+    p = make_project(web, poll_minutes=5)
+    web.hook(p, "pull_request", pr_payload(7), "d1")
+    web.drain()
+    project = web.db.get_project(p["id"])
+    web.adapter.open_prs = []
+    web.worker.poll_project(project)  # baseline
+    web.adapter.open_prs = [_open_pr("7", "s1")]
+    assert web.worker.poll_project(project) == 0
+    assert len(web.db.q("SELECT 1 FROM jobs WHERE kind='review_pr'")) == 1
+    web.adapter.open_prs = [_open_pr("7", "s2")]
+    assert web.worker.poll_project(project) == 1  # a later push is a real update

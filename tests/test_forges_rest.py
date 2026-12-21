@@ -388,3 +388,19 @@ def test_register_webhook_creates_then_updates_in_place(mock: MockForge, forge: 
     assert a.register_webhook("https://rrm.example/hooks/demo", "new-secret")[ "created"] is False
     assert [m for m, _, _ in mock.sent()] == ["GET", update]
     assert "new-secret" in json.dumps(mock.sent()[-1][2])
+
+
+def test_every_forge_lists_open_prs_with_the_head_commit(mock: MockForge) -> None:
+    gh = {"number": 3, "title": "t", "user": {"login": "al"}, "draft": True, "labels": [{"name": "x"}], "head": {"sha": "abc"}}
+    mock.responses.update({
+        ("GET", "/api/v3/repos/o/r/pulls"): [gh],
+        ("GET", "/api/v1/repos/o/r/pulls"): [gh],
+        ("GET", "/api/v4/projects/o%2Fr/merge_requests"): [{"iid": 3, "title": "t", "author": {"username": "al"}, "work_in_progress": True,
+                                                            "labels": ["x"], "sha": "abc"}],
+        ("GET", "/2.0/repositories/o/r/pullrequests"): {"values": [{"id": 3, "title": "t", "author": {"nickname": "al"},
+                                                                     "source": {"commit": {"hash": "abc"}}}]}})
+    want = {"ref": "3", "version": "abc", "title": "t", "author": "al"}
+    for forge in ("github", "forgejo", "gitlab", "bitbucket"):
+        [pr] = adapter(forge, mock, "o/r").list_open_prs()
+        assert {k: pr[k] for k in want} == want, forge
+        assert pr["draft"] is (forge != "bitbucket"), forge
