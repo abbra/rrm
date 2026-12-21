@@ -1660,3 +1660,14 @@ def test_recovery_codes_replace_a_lost_authenticator_once_each(web: Harness) -> 
     assert login(codes[2]) == 401 and login(fresh[0]) == 200  # regenerating invalidates the old set
     web.req("POST", "/api/me/totp/disable", {"password": "correct horse"})
     assert web.db.one("SELECT COUNT(*) n FROM recovery_codes")["n"] == 0
+
+
+def test_queue_item_exposes_the_reviewed_diff(web: Harness) -> None:
+    p = make_project(web)
+    web.hook(p, "pull_request", pr_payload(), "d1")
+    web.drain()
+    item = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
+    s, r = web.req("GET", f"/api/outbox/{item['id']}/diff")
+    assert s == 200 and r["diff"] == BAD_DIFF and r["truncated"] is False
+    web.db.x("UPDATE outbox SET kind='issue_triage' WHERE id=?", (item["id"],))
+    assert web.req("GET", f"/api/outbox/{item['id']}/diff")[0] == 404
