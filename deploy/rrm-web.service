@@ -1,0 +1,16 @@
+[Unit]
+Description=rrm web admin and webhook backend
+After=network-online.target
+
+[Service]
+User=rrm
+ExecStart=/usr/local/bin/rrm --data-dir /var/lib/rrm web serve --host 127.0.0.1 --port 8080 --secure-cookies --public-url https://rrm.example.org
+StateDirectory=rrm
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

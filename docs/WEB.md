@@ -1,0 +1,59 @@
+# rrm web: admin UI and webhook backend
+
+`rrm web serve` runs three things in one process (stdlib only, no extra dependencies):
+
+1. an admin web UI (`/`) and JSON API (`/api/*`),
+2. webhook endpoints (`/hooks/<project-slug>`) for GitHub, GitLab and Forgejo/Gitea,
+3. a background worker that reviews PRs and triages issues, then queues the results in an **outbox**.
+
+Nothing is posted to a forge until an administrator approves it, unless the project policy explicitly allows auto-publishing.
+
+## Run
+
+```sh
+rrm --data-dir /var/lib/rrm web serve --port 8080 --public-url https://rrm.example.org --secure-cookies
+```
+
+On first start with no users, the server prints a one-time **setup token** on stderr; open the UI and create the first admin with it.
+For unattended deployments use `--admin-user NAME` with `RRM_ADMIN_PASSWORD` in the environment.
+State lives in `--data-dir`: `web.db` (users, projects, queue, audit; mode 0600, holds forge tokens and API keys in clear text) and `projects/<slug>/` (one rrm memory per project).
+Containers and systemd: see `deploy/`.
+Listen on 127.0.0.1 and put a TLS reverse proxy in front; the server speaks plain HTTP.
+
+## Tracking a project
+
+*Projects → New*: forge, repo, API token (needs read on PRs/issues and write for comments/labels), optional LLM (default is the offline heuristic reviewer), and a policy.
+Then add a webhook on the forge pointing to `<public-url>/hooks/<slug>` with the shown secret (GitHub/Forgejo: content type JSON, events *Pull requests* and *Issues*; GitLab: *Merge request* and *Issue* events, secret token). Deliveries are authenticated by HMAC-SHA256 (GitLab: token compare) and de-duplicated by delivery id.
+*Sync* queues an import of existing issues so that duplicate detection has history.
+
+## Flow
+
+```
+webhook -> verify -> policy filter -> job queue -> worker (review / triage)
+        -> outbox (pending) -> admin: edit / approve / drop -> worker publishes -> forge
+```
+
+* PR review: posted as a PR review with the verdict (approve / comment / request changes), restricted by `allowed_verdicts`; a verdict outside the list is downgraded to `comment`.
+* Issue triage: finds likely duplicates in the project's issue memory, suggests topic labels; publishes a comment, labels and optionally closes the issue (`duplicate_action`).
+* A newer result for the same PR/issue supersedes older pending items. Publishing is resumable: after a partial failure, *Retry* does not repeat completed steps.
+
+## Policy (per project)
+
+| Key | Meaning |
+|---|---|
+| `review_prs`, `review_on_update`, `skip_draft_prs`, `triage_issues` | what is processed |
+| `ignore_authors`, `ignore_labels` | never processed |
+| `review_mode`, `window_days`, `max_diff_bytes` | review depth |
+| `publish.pr_review`, `publish.issue_triage` | `manual` (default) or `auto` |
+| `auto_publish_verdicts`, `auto_publish_min_confidence` | auto-publish only for these verdicts / confidence |
+| `allowed_verdicts` | verdicts the bot may submit |
+| `duplicate_threshold`, `duplicate_action`, `duplicate_label` | duplicate handling (`comment`, `comment_label`, `comment_close`) |
+| `triage_labels`, `comment_on_non_duplicates` | extra triage output |
+| `dry_run` | do everything except write to the forge |
+
+## Security notes
+
+* Sessions: HttpOnly, SameSite=Strict cookie; mutating API calls require `X-Requested-With: rrm`; login failures are rate limited per IP.
+* CSP `default-src 'self'`; the UI never renders data as HTML.
+* Forge tokens and LLM keys never leave the server (API returns only `has_token` / `has_api_key`). They are stored unencrypted in `web.db`; protect the data directory.
+* All admin actions are written to the audit log.

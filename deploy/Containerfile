@@ -1,0 +1,11 @@
+FROM docker.io/library/python:3.12-slim
+WORKDIR /app
+COPY pyproject.toml README.md ./
+COPY src ./src
+RUN pip install --no-cache-dir .
+RUN useradd -r -u 10001 rrm && mkdir /data && chown rrm /data
+USER rrm
+VOLUME /data
+EXPOSE 8080
+# Put a TLS-terminating reverse proxy in front and pass --secure-cookies --public-url https://...
+CMD ["rrm", "--data-dir", "/data", "web", "serve", "--host", "0.0.0.0", "--port", "8080"]
