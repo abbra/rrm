@@ -77,7 +77,10 @@ class CDP:
     def wait_for(self, js: str, timeout: float = 10.0):
         end = time.time() + timeout
         while time.time() < end:
-            v = self.eval(js)
+            try:
+                v = self.eval(js)
+            except RuntimeError:  # the page is mid-reload, or the element is not there yet
+                v = None
             if v:
                 return v
             time.sleep(0.1)
