@@ -2196,3 +2196,15 @@ def test_compare_shows_new_resolved_and_persisting_findings_between_reviews(web:
     web.drain()
     triage = [i for i in web.req("GET", "/api/outbox?status=pending")[1]["items"] if i["kind"] == "issue_triage"][0]
     assert web.req("GET", f"/api/outbox/{triage['id']}/compare")[0] == 409
+
+
+def test_trends_count_events_and_results_per_day(web: Harness) -> None:
+    p = make_project(web)
+    web.hook(p, "pull_request", pr_payload(7), "d1")
+    web.drain()
+    s, t = web.req("GET", "/api/stats/trends?days=7")
+    assert s == 200 and len(t["days"]) == 7 and t["days"] == sorted(t["days"])
+    assert t["series"]["events"][-1] >= 1 and t["series"]["reviews"][-1] == 1 and t["series"]["published"] == [0] * 7
+    # another project's activity is excluded by the filter, a bad window is clamped
+    assert web.req("GET", f"/api/stats/trends?days=7&project_id={p['id'] + 1}")[1]["series"]["reviews"] == [0] * 7
+    assert len(web.req("GET", "/api/stats/trends?days=9999")[1]["days"]) == 365
