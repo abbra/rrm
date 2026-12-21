@@ -41,6 +41,7 @@ class FakeAdapter:
     def __init__(self) -> None:
         self.calls: list[tuple[str, Any]] = []
         self.fail_labels = False
+        self.inline: list[dict[str, Any]] = []
 
     def fetch_submission(self, pr_id: str, classifier: TopicClassifier):
         return parse_diff_submission(BAD_DIFF, classifier, title="auth: loader", author_name="alice",
@@ -49,6 +50,10 @@ class FakeAdapter:
     def post_review_body(self, pr_id, body, verdict="comment"):
         self.calls.append(("review", (pr_id, verdict, body)))
         return {"id": 1}
+
+    def post_review_inline(self, pr_id, body, verdict, comments):
+        self.inline = comments
+        return self.post_review_body(pr_id, body, verdict)
 
     def post_issue_comment(self, issue_id, body):
         self.calls.append(("comment", (issue_id, body)))
@@ -1687,3 +1692,23 @@ def test_bulk_label_adds_labels_to_pending_items_only(web: Harness) -> None:
     got = web.req("GET", f"/api/outbox/{a}")[1]
     assert got["labels"].count("team-x") == 1 and "needs-triage" in got["labels"] and got["edited"]
     assert "needs-triage" not in web.req("GET", f"/api/outbox/{b}")[1]["labels"]
+
+
+def test_inline_comments_cover_only_lines_the_diff_shows(web: Harness) -> None:
+    p = make_project(web)
+    web.hook(p, "pull_request", pr_payload(), "d1")
+    web.drain()
+    item = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
+    inline = web.req("GET", f"/api/outbox/{item['id']}")[1]["detail"]["inline"]
+    assert inline and all(c["path"] == "src/auth/session.py" and 1 <= c["line"] <= 6 for c in inline)
+    web.req("POST", f"/api/outbox/{item['id']}/approve")
+    web.drain()
+    assert web.adapter.inline == inline  # type: ignore[attr-defined]
+
+
+def test_inline_comments_can_be_turned_off(web: Harness) -> None:
+    p = make_project(web, inline_comments=False)
+    web.hook(p, "pull_request", pr_payload(), "d1")
+    web.drain()
+    item = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
+    assert web.req("GET", f"/api/outbox/{item['id']}")[1]["detail"]["inline"] == []
