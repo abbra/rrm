@@ -101,3 +101,7 @@ The dashboard shows, per project and verdict, how many generated results were ke
 ## Correcting duplicate decisions
 
 On a pending issue-triage item, "Mark as duplicate" picks another candidate as the original and "Not a duplicate" clears the decision; body, duplicate label and close flag are regenerated from the project policy (`POST /api/outbox/<id>/duplicate`). Corrections count as edits in the feedback stats.
+
+## Notification channels
+
+Admins add Slack (incoming-webhook URL) or email channels under **Notifications**, optionally per project, for these events: `outbox_pending` (result waiting for approval), `published`, `publish_failed`, `job_failed` (after the last retry). Delivery runs on a background thread, outcomes show on the channel, and the target is stored sealed and never returned by the API. Email needs `RRM_SMTP_HOST` in the server environment (optional `RRM_SMTP_PORT`, `RRM_SMTP_FROM`, `RRM_SMTP_USER`, `RRM_SMTP_PASSWORD`, `RRM_SMTP_SECURITY=starttls|ssl|none`). Events are not retried; use **Test** to check a channel.

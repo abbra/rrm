@@ -1,0 +1,104 @@
+"""Notification channels: tell people (Slack, email) when something needs their attention."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import queue
+import smtplib
+import threading
+import urllib.request
+from email.message import EmailMessage
+from typing import Any
+
+log = logging.getLogger("rrm.web.notify")
+
+EVENTS = ("outbox_pending", "published", "publish_failed", "job_failed")
+KINDS = ("slack", "email")
+TIMEOUT = 10
+
+
+def validate_target(kind: str, target: str) -> str:
+    target = target.strip()
+    if kind == "slack" and not target.startswith(("https://", "http://")):
+        raise ValueError("a Slack channel needs an incoming-webhook URL (https://...)")
+    if kind == "email" and not all("@" in a and " " not in a for a in target.split(",")):
+        raise ValueError("an email channel needs one or more comma-separated addresses")
+    return target
+
+
+def _send_slack(url: str, subject: str, text: str, data: dict[str, Any]) -> None:
+    req = urllib.request.Request(url, data=json.dumps({"text": f"*{subject}*\n{text}"}).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=TIMEOUT):  # noqa: S310 (admin-configured URL)
+        pass
+
+
+def _send_email(to: str, subject: str, text: str, data: dict[str, Any]) -> None:
+    host = os.environ.get("RRM_SMTP_HOST", "")
+    if not host:
+        raise RuntimeError("RRM_SMTP_HOST is not set")
+    sender = os.environ.get("RRM_SMTP_FROM", "rrm@localhost")
+    security = os.environ.get("RRM_SMTP_SECURITY", "starttls")  # starttls | ssl | none
+    port = int(os.environ.get("RRM_SMTP_PORT", "465" if security == "ssl" else "587"))
+    msg = EmailMessage()
+    msg["From"], msg["To"], msg["Subject"] = sender, to, subject
+    msg.set_content(text)
+    cls = smtplib.SMTP_SSL if security == "ssl" else smtplib.SMTP
+    with cls(host, port, timeout=TIMEOUT) as smtp:
+        if security == "starttls":
+            smtp.starttls()
+        if os.environ.get("RRM_SMTP_USER"):
+            smtp.login(os.environ["RRM_SMTP_USER"], os.environ.get("RRM_SMTP_PASSWORD", ""))
+        smtp.send_message(msg)
+
+
+SENDERS = {"slack": _send_slack, "email": _send_email}
+
+
+class Notifier:
+    """Delivers events to matching channels on a background thread so a slow endpoint never stalls the worker."""
+
+    def __init__(self, db: Any) -> None:
+        self.db = db
+        self._q: queue.Queue[tuple[dict[str, Any], str, str, str, dict[str, Any]]] = queue.Queue(maxsize=1000)
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    def emit(self, event: str, project: dict[str, Any], subject: str, text: str, data: dict[str, Any] | None = None) -> None:
+        payload = {"event": event, "project": project["slug"], **(data or {})}
+        for ch in self.db.channels_for(event, project["id"]):
+            try:
+                self._q.put_nowait((ch, event, subject, text, payload))
+            except queue.Full:
+                log.warning("notification queue full; dropping %s for channel %s", event, ch["name"])
+        self._ensure_thread()
+
+    def deliver(self, ch: dict[str, Any], event: str, subject: str, text: str, payload: dict[str, Any]) -> str:
+        """Send now; returns "" on success or the error text (also stored on the channel)."""
+        try:
+            SENDERS[ch["kind"]](ch["target"], subject, text, payload)
+            error = ""
+        except Exception as exc:  # any failure is reported on the channel, never raised into the worker
+            error = f"{type(exc).__name__}: {exc}"[:300]
+            log.warning("notification to %s failed: %s", ch["name"], error)
+        self.db.record_channel_result(ch["id"], error)
+        return error
+
+    def flush(self) -> None:
+        self._q.join()
+
+    def _ensure_thread(self) -> None:
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, name="rrm-notifier", daemon=True)
+                self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            item = self._q.get()
+            try:
+                self.deliver(*item)
+            finally:
+                self._q.task_done()

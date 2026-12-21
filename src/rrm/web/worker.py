@@ -17,6 +17,7 @@ from ..reviewer import ReviewEngine
 from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
 from .db import MAX_ATTEMPTS, WebDB, now_iso
+from .notify import Notifier
 from .policy import effective_verdict, should_auto_publish
 from .triage import issue_to_forum_item, triage_comment, triage_issue
 
@@ -75,6 +76,7 @@ class Worker:
         self.retention_days, self.audit_retention_days = retention_days, audit_retention_days
         self.cleanup_interval, self._next_cleanup = cleanup_interval, 0.0
         self._cleanup_lock = threading.Lock()
+        self.notifier = Notifier(db)
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
 
@@ -188,6 +190,9 @@ class Worker:
             log.warning("job %s (%s) failed: %s", job["id"], job["kind"], exc)
             retry = 30 * job["attempts"] if job["attempts"] < MAX_ATTEMPTS else None
             self.db.finish_job(job["id"], f"{type(exc).__name__}: {exc}", retry_in=retry)
+            if retry is None and project:
+                self.notifier.emit("job_failed", project, f"[{project['slug']}] {job['kind']} {job['ref']} failed",
+                                   f"{type(exc).__name__}: {exc}", {"job_id": job["id"], "ref": job["ref"]})
 
     def _queue(self, project: dict[str, Any], job: dict[str, Any], kind: str, ref: str, *, verdict: str = "",
                confidence: float | None = None, body: str, title: str, url: str, labels: list[str] | None = None,
@@ -200,6 +205,9 @@ class Worker:
                                      duplicate_of=duplicate_of, detail=detail)
         if auto:
             self.db.decide_outbox(item_id, "approved", "auto-policy", auto=True)
+        else:
+            self.notifier.emit("outbox_pending", project, f"[{project['slug']}] {kind.replace('_', ' ')} waiting for approval",
+                               f"{title or ref}\nVerdict: {verdict or '-'}\n{url}", {"outbox_id": item_id, "ref": ref, "url": url})
         return item_id
 
     def _review_pr(self, project: dict[str, Any], job: dict[str, Any]) -> str:
@@ -318,7 +326,13 @@ class Worker:
             result["done"] = done
             self.db.finish_outbox(item["id"], result=result)
             self.db.audit("worker", "publish", f"outbox {item['id']} -> {item['kind']} #{item['target_ref']}")
+            if project:
+                self.notifier.emit("published", project, f"[{project['slug']}] published {item['kind'].replace('_', ' ')} #{item['target_ref']}",
+                                   item["target_url"], {"outbox_id": item["id"], "ref": item["target_ref"], "url": item["target_url"]})
         except Exception as exc:
             log.warning("publish of outbox %s failed: %s", item["id"], exc)
             result["done"] = done
             self.db.finish_outbox(item["id"], result=result, error=f"{type(exc).__name__}: {exc}")
+            if project:
+                self.notifier.emit("publish_failed", project, f"[{project['slug']}] publishing #{item['target_ref']} failed",
+                                   f"{type(exc).__name__}: {exc}", {"outbox_id": item["id"], "ref": item["target_ref"]})

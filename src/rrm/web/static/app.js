@@ -210,11 +210,12 @@ function showApp() {
   document.getElementById('who').textContent = `${state.session.username} (${state.session.role})`;
   const admin = state.session.role === 'admin';
   nav.querySelector('[data-r="audit"]').hidden = !admin;
+  nav.querySelector('[data-r="channels"]').hidden = !admin;
   if (location.hash.length > 2) route();
   else location.hash = '#/dashboard';
 }
 
-const ROUTES = { dashboard: viewDashboard, queue: viewQueue, projects: viewProjects, jobs: viewJobs, users: viewUsers, audit: viewAudit };
+const ROUTES = { dashboard: viewDashboard, queue: viewQueue, projects: viewProjects, jobs: viewJobs, users: viewUsers, audit: viewAudit, channels: viewChannels };
 
 async function route() {
   if (!state.session.authenticated) return;
@@ -921,6 +922,47 @@ async function securityPanel() {
     toast('Token created', 'ok');
   }, 'primary'));
   return h('div', { class: 'panel' }, parts);
+}
+
+// ---------------------------------------------------------------- notification channels
+async function viewChannels() {
+  const [d, projects] = await Promise.all([api('GET', '/api/channels'), api('GET', '/api/projects')]);
+  const name = inp('text', '', { required: true });
+  const kind = sel(d.kinds, d.kinds[0]);
+  const target = inp('text', '', { required: true, autocomplete: 'off', placeholder: 'webhook URL or email address(es)' });
+  const proj = sel([['', 'All projects'], ...projects.items.map((p) => [p.id, p.slug])], '');
+  const events = d.events.map((e) => [e, cbox(e === 'outbox_pending')]);
+  return h('div', null, h('h1', null, 'Notifications'),
+    table(['Name', 'Kind', 'Target', 'Events', 'Last result', ''], d.items.map((c) => [
+      c.name + (c.enabled ? '' : ' (off)'), c.kind, c.target_hint, chips(c.events),
+      c.last_at ? [when(c.last_at), ' ', c.last_error ? badge(c.last_error, 'bad') : badge('ok', 'ok')] : 'never',
+      h('span', null,
+        btn('Test', async () => {
+          const r = await api('POST', `/api/channels/${c.id}/test`);
+          toast(r.ok ? 'Sent' : r.error, r.ok ? 'ok' : 'err');
+          await route();
+        }), ' ',
+        btn('Delete', async () => {
+          if (!confirm(`Delete channel ${c.name}?`)) return;
+          await api('DELETE', `/api/channels/${c.id}`);
+          await route();
+        }, 'danger')),
+    ]), 'No channels yet.'),
+    h('form', {
+      class: 'panel',
+      onsubmit: guard(async () => {
+        await api('POST', '/api/channels', {
+          name: name.value.trim(), kind: kind.value, target: target.value, project_id: proj.value ? +proj.value : null,
+          events: events.filter(([, cb]) => cb.checked).map(([e]) => e),
+        });
+        toast('Channel added', 'ok');
+        await route();
+      }),
+    }, h('h2', null, 'Add channel'),
+    h('p', { class: 'muted' }, 'Slack: incoming-webhook URL. Email needs RRM_SMTP_HOST (and optionally _PORT, _FROM, _USER, _PASSWORD, _SECURITY) in the server environment.'),
+    h('div', { class: 'fields' }, field('Name', name), field('Kind', kind), field('Target', target), field('Project', proj)),
+    h('fieldset', null, h('legend', null, 'Events'), events.map(([e, cb]) => checkField(e, cb))),
+    h('button', { type: 'submit', class: 'btn primary' }, 'Add channel')));
 }
 
 // ---------------------------------------------------------------- audit

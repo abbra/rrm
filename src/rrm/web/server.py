@@ -10,6 +10,7 @@ import logging
 import re
 import secrets
 import shutil
+import sqlite3
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -25,6 +26,7 @@ from .db import OUTBOX_STATUSES, ROLES, WebDB, now_iso
 from .intake import handle_webhook, replay_webhook
 from .metrics import CONTENT_TYPE, WebhookCounters, render as render_metrics
 from .webhooks import WebhookError, delivery_meta, replay_headers
+from .notify import EVENTS, KINDS, validate_target
 from .triage import TriageResult, triage_comment
 from .worker import Worker, project_adapter, project_config
 
@@ -173,6 +175,12 @@ class App:
         r("GET", "/api/deliveries", self.deliveries_list)
         r("POST", r"/api/deliveries/(\d+)/redeliver", self.redeliver)
         r("GET", "/api/stats/feedback", self.feedback_stats)
+        r("GET", "/api/channels", lambda c: {"items": [self._channel_public(x) for x in self.db.list_channels()],
+                                             "events": list(EVENTS), "kinds": list(KINDS)})
+        r("POST", "/api/channels", self.channel_save)
+        r("PUT", r"/api/channels/(\d+)", self.channel_save)
+        r("DELETE", r"/api/channels/(\d+)", self.channel_delete)
+        r("POST", r"/api/channels/(\d+)/test", self.channel_test)
         r("GET", "/api/users", lambda c: {
             "items": self.db.q("SELECT id, username, role, created_at FROM users ORDER BY id") if _is_admin(c) else [],
             "me": c.user["username"], "role": c.user["role"], "roles": list(ROLES)})
@@ -347,6 +355,57 @@ class App:
         return self._login_response(c, c.user)  # set_password revoked all sessions, including this one
 
     # ---- dashboard / lists ------------------------------------------------------------
+    @staticmethod
+    def _channel_public(ch: dict[str, Any]) -> dict[str, Any]:
+        t = ch["target"]  # a webhook URL is a credential: show only where it points
+        hint = t if ch["kind"] == "email" else re.sub(r"^(https?://[^/]+).*$", r"\1/…", t)
+        return {k: v for k, v in ch.items() if k not in ("target", "secret")} | {"target_hint": hint}
+
+    def channel_save(self, c: "Request", cid: str = "") -> dict[str, Any]:
+        b = c.json()
+        old = self.db.get_channel(int(cid)) if cid else None
+        if cid and not old:
+            raise ApiError(404, "channel not found")
+        old = old or {}
+        name = str(b.get("name", old.get("name", ""))).strip()
+        kind = str(b.get("kind", old.get("kind", "")))
+        events = b.get("events", old.get("events", []))
+        if not name or len(name) > 64:
+            raise ApiError(400, "name is required (max 64 characters)")
+        if kind not in KINDS:
+            raise ApiError(400, f"kind must be one of {', '.join(KINDS)}")
+        if not isinstance(events, list) or not events or any(e not in EVENTS for e in events):
+            raise ApiError(400, f"events must be a non-empty list from: {', '.join(EVENTS)}")
+        project_id = b.get("project_id", old.get("project_id"))
+        if project_id is not None and not self.db.get_project(int(project_id)):
+            raise ApiError(400, "unknown project")
+        try:
+            target = validate_target(kind, str(b.get("target") or old.get("target", "")))
+            saved = self.db.save_channel({"name": name, "kind": kind, "target": target, "events": events,
+                                          "project_id": project_id, "enabled": bool(b.get("enabled", old.get("enabled", True)))},
+                                         int(cid) if cid else None)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        except sqlite3.IntegrityError:
+            raise ApiError(409, "a channel with this name already exists") from None
+        self.db.audit(c.user["username"], "channel_save", f"{name} ({kind})")
+        return self._channel_public(self.db.get_channel(saved))  # type: ignore[arg-type]
+
+    def channel_delete(self, c: "Request", cid: str) -> dict[str, Any]:
+        if not self.db.delete_channel(int(cid)):
+            raise ApiError(404, "channel not found")
+        self.db.audit(c.user["username"], "channel_delete", cid)
+        return {"ok": True}
+
+    def channel_test(self, c: "Request", cid: str) -> dict[str, Any]:
+        ch = self.db.get_channel(int(cid))
+        if not ch:
+            raise ApiError(404, "channel not found")
+        if not self.worker:
+            raise ApiError(409, "no worker running")
+        err = self.worker.notifier.deliver(ch, "test", "RRM test notification", f"Sent by {c.user['username']}.", {"event": "test"})
+        return {"ok": not err, "error": err}
+
     def feedback_stats(self, c: "Request") -> dict[str, Any]:
         """How admins treat generated results: kept as-is, edited first, or dropped; per project and verdict."""
         def rows(by: str) -> list[dict[str, Any]]:
@@ -751,7 +810,7 @@ def required_role(method: str, path: str) -> str:
     """Least role allowed to call this endpoint: viewers read, approvers also decide on the outbox, admins do the rest."""
     if path in ("/api/session", "/api/password", "/api/logout") or path.startswith("/api/me/"):
         return "viewer"  # everyone manages their own account
-    if path == "/api/audit":
+    if path.startswith(("/api/audit", "/api/channels")):
         return "admin"
     if method in ("GET", "HEAD"):
         return "viewer"
