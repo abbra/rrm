@@ -687,3 +687,60 @@ def test_redeliver_selected_rejects_foreign_ids_and_bad_input(web: Harness, monk
     assert web.req("POST", url, {"delivery_ids": [theirs]})[0] == 409
     web.cookie = ""
     assert web.req("POST", url, {"delivery_ids": [theirs]})[0] == 401
+
+
+def test_redeliver_failed_replays_deliveries_whose_job_failed(web: Harness) -> None:
+    p = make_project(web)
+    jobs = {n: web.hook(p, "pull_request", pr_payload(n), f"d{n}")[1]["job_id"] for n in (1, 2, 3)}
+    web.db.finish_job(jobs[1], "boom")
+    web.db.finish_job(jobs[2], "boom")
+    web.db.finish_job(jobs[3])  # succeeded: not replayed
+    url = f"/api/projects/{p['id']}/redeliver-failed"
+    status, out = web.req("POST", url)
+    assert status == 200 and (out["replayed"], out["queued"], out["more"]) == (2, 2, False)
+    queued = web.req("GET", "/api/jobs?status=queued")[1]
+    assert sorted(j["ref"] for j in queued["items"]) == ["1", "2"]
+    assert web.req("POST", url)[1]["replayed"] == 0  # the replays are queued, not failed, and the originals are covered
+    # a replay that fails again is itself replayable, once; the original is not retried alongside it
+    replay_job = next(j["id"] for j in queued["items"] if j["ref"] == "1")
+    web.db.finish_job(replay_job, "boom again")
+    assert web.req("POST", url)[1]["replayed"] == 1
+    assert sorted(j["ref"] for j in web.req("GET", "/api/jobs?status=queued")[1]["items"]) == ["1", "2"]
+    ids = [r["delivery_id"] for r in web.req("GET", "/api/deliveries")[1]["items"] if "~replay" in r["delivery_id"]]
+    assert all(i.count("~replay-") == 1 for i in ids)  # ids do not grow with each replay
+    assert "webhook_redeliver_failed" in [a["action"] for a in web.req("GET", "/api/audit")[1]["items"]]
+
+
+def test_redeliver_failed_is_capped_and_guarded(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm.web import server
+
+    monkeypatch.setattr(server, "BULK_REDELIVER_MAX", 2)
+    p = make_project(web)
+    for n in (1, 2, 3):
+        web.db.finish_job(web.hook(p, "pull_request", pr_payload(n), f"d{n}")[1]["job_id"], "boom")
+    url = f"/api/projects/{p['id']}/redeliver-failed"
+    assert web.req("POST", url, csrf=False)[0] == 403
+    out = web.req("POST", url)[1]
+    assert (out["replayed"], out["more"]) == (2, True)
+    out = web.req("POST", url)[1]
+    assert (out["replayed"], out["more"]) == (1, False)
+    assert web.req("POST", "/api/projects/999/redeliver-failed")[0] == 404
+    web.req("PUT", f"/api/projects/{p['id']}", {"enabled": False})
+    assert web.req("POST", url)[0] == 409
+    web.cookie = ""
+    assert web.req("POST", url)[0] == 401
+
+
+def test_events_table_migrates_job_id_column(tmp_path: Path) -> None:
+    import sqlite3
+
+    path = tmp_path / "web.db"
+    conn = sqlite3.connect(path)
+    conn.executescript("CREATE TABLE events (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, delivery_id TEXT NOT NULL, "
+                       "kind TEXT NOT NULL, action TEXT NOT NULL DEFAULT '', ref TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, "
+                       "reason TEXT NOT NULL DEFAULT '', received_at TEXT NOT NULL, UNIQUE(project_id, delivery_id));")
+    conn.commit()
+    conn.close()
+    db = WebDB(path)
+    assert "job_id" in {r["name"] for r in db.conn.execute("PRAGMA table_info(events)")}
+    db.close()
