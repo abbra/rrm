@@ -744,3 +744,41 @@ def test_events_table_migrates_job_id_column(tmp_path: Path) -> None:
     db = WebDB(path)
     assert "job_id" in {r["name"] for r in db.conn.execute("PRAGMA table_info(events)")}
     db.close()
+
+
+def test_redeliver_all_pages_through_every_original_payload(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm.web import server
+
+    monkeypatch.setattr(server, "BULK_REDELIVER_MAX", 2)
+    p = make_project(web)
+    for n in (1, 2, 3):
+        web.hook(p, "pull_request", pr_payload(n), f"d{n}")
+    web.hook(p, "pull_request", pr_payload(9), "bad", secret="wrong-secret-value")  # no stored payload
+    for jid in [j["id"] for j in web.req("GET", "/api/jobs")[1]["items"]]:
+        web.db.finish_job(jid)  # all done, so replays create fresh jobs
+    url = f"/api/projects/{p['id']}/redeliver-all"
+    first = web.req("POST", url, {})[1]
+    assert (first["replayed"], first["queued"]) == (2, 2) and first["next_after"]
+    last = web.req("POST", url, {"after": first["next_after"]})[1]
+    assert (last["replayed"], last["queued"]) == (1, 1) and "next_after" not in last
+    assert sorted(j["ref"] for j in web.req("GET", "/api/jobs?status=queued")[1]["items"]) == ["1", "2", "3"]
+    # a second full run covers the same three originals again, never the replays it just created
+    again = web.req("POST", url, {})[1]
+    assert again["replayed"] == 2 and again["next_after"]
+    rest = web.req("POST", url, {"after": again["next_after"]})[1]
+    assert rest["replayed"] == 1
+    assert "webhook_redeliver_all" in [a["action"] for a in web.req("GET", "/api/audit")[1]["items"]]
+
+
+def test_redeliver_all_guards(web: Harness) -> None:
+    p = make_project(web)
+    url = f"/api/projects/{p['id']}/redeliver-all"
+    assert web.req("POST", url, {}, csrf=False)[0] == 403
+    for bad in (-1, "1", 1.5, True):
+        assert web.req("POST", url, {"after": bad})[0] == 400, bad
+    assert web.req("POST", url, {})[1]["replayed"] == 0  # nothing stored yet
+    assert web.req("POST", "/api/projects/999/redeliver-all", {})[0] == 404
+    web.req("PUT", f"/api/projects/{p['id']}", {"enabled": False})
+    assert web.req("POST", url, {})[0] == 409
+    web.cookie = ""
+    assert web.req("POST", url, {})[0] == 401
