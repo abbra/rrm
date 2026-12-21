@@ -455,7 +455,7 @@ class Worker:
             detail={"review_id": record.review_id, "summary": record.summary, "file_hashes": file_hashes, "carried_over": len(carried),
                     "findings": [dataclasses.asdict(f) for f in record.findings], "inline": inline_comments(record.findings, submission.diff_text) if policy["inline_comments"] else [],
                     "model": record.model, "mode": record.mode, "notes": notes, "dismissed": [],
-                    "hygiene": problems, "ci": ci, "suppressed_patterns": muted, "linked_problems": link_problems, "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related},
+                    "hygiene": problems, "ci": ci, "suppressed_patterns": muted, "paths": files, "linked_problems": link_problems, "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related},
             auto=should_auto_publish(policy, "pr_review", verdict=verdict, findings=len(record.findings), paths=files),
         )
         return ""

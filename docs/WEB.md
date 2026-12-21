@@ -324,3 +324,7 @@ Policy `check_linked_issues` judges the issues a PR says it closes ("fixes #12")
 ## Suppression from feedback
 
 Policy `suppress_after_dismissals` (0 = off) learns from dismissed findings: once admins have dismissed a finding pattern (`pattern_key`) in that many earlier PR reviews of the project (the latest 500 are examined), new reviews leave it out and say so. The patterns are recorded in the queue item as `suppressed_patterns`. Restoring a dismissed finding lowers the count again, and `ignore_patterns` still works as a fixed list.
+
+## Policy backtest
+
+`POST /api/projects/<id>/backtest` with `{"policy": {fields to change}, "limit": 500}` replays the project's latest queue items under the changed policy (merged over the current one and validated; nothing is saved, no model is called) and reports how many would have been auto-published before and after, how many of the newly auto-published items admins had dropped, changed verdicts and removed findings, plus up to 20 examples. The project page has a "Policy backtest" panel for it. Findings the current policy already filtered out are not stored, so only a stricter filter can be simulated.

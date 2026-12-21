@@ -35,7 +35,8 @@ from .metrics import CONTENT_TYPE, WebhookCounters, render as render_metrics
 from .webhooks import WebhookError, delivery_meta, replay_headers
 from .notify import EVENTS, KINDS, validate_target
 from .erase import erase_in_memory, erase_in_web
-from .policy import DEFAULT_POLICY
+from .backtest import backtest
+from .policy import DEFAULT_POLICY, normalize_policy
 from .triage import TriageResult, triage_comment
 from .tuning import tune
 from .worker import Worker, project_adapter, project_config
@@ -235,6 +236,7 @@ class App:
         r("POST", r"/api/projects/(\d+)/redeliver-ignored", self.redeliver_ignored)
         r("GET", r"/api/projects/(\d+)/memory", self.project_memory)
         r("GET", r"/api/projects/(\d+)/threshold", self.project_threshold)
+        r("POST", r"/api/projects/(\d+)/backtest", self.project_backtest)
         r("GET", r"/api/projects/(\d+)/usage", self.project_usage)
         r("GET", r"/api/projects/(\d+)/members", lambda c, pid: {"items": self.db.members(self._project(pid)["id"]), "roles": list(ROLES)})
         r("PUT", r"/api/projects/(\d+)/members", self.member_set)
@@ -890,6 +892,20 @@ class App:
         rows = self.db.q("SELECT * FROM outbox WHERE project_id=? AND kind='issue_triage' AND status NOT IN ('pending') "
                          "ORDER BY id DESC LIMIT 2000", (p["id"],))
         return tune([self.db.outbox_row(r) for r in rows], p["policy"]["duplicate_threshold"])
+
+    def project_backtest(self, c: "Request", pid: str) -> dict[str, Any]:
+        """Body: {policy: {changed fields}, limit?}. Replays the project's latest results under the proposed policy."""
+        p = self._project(pid)
+        b = c.json()
+        patch = b.get("policy")
+        if not isinstance(patch, dict):
+            raise ApiError(400, "policy must be an object with the fields to change")
+        try:
+            proposed = normalize_policy({**p["policy"], **patch})
+        except ValueError as exc:
+            raise ApiError(400, str(exc))
+        rows = self.db.q("SELECT * FROM outbox WHERE project_id=? ORDER BY id DESC LIMIT ?", (p["id"], _int(b.get("limit"), 500, 1, 2000)))
+        return backtest(proposed, [self.db.outbox_row(r) for r in rows])
 
     def project_memory(self, c: "Request", pid: str) -> dict[str, Any]:
         p = self._project(pid)

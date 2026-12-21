@@ -876,7 +876,7 @@ async function viewProject(id) {
 
   const root = h('div', null, h('p', null, h('a', { href: '#/projects' }, '← Projects')),
     h('h1', null, isNew ? 'New project' : (p.name || p.slug)), form);
-  if (!isNew) root.append(projectActions(p), membersPanel(p.id), usagePanel(p.id), thresholdPanel(p.id), memoryPanel(p.id));
+  if (!isNew) root.append(projectActions(p), membersPanel(p.id), usagePanel(p.id), thresholdPanel(p.id), backtestPanel(p.id), memoryPanel(p.id));
   return root;
 }
 
@@ -1024,6 +1024,23 @@ function thresholdPanel(id) {
   paint().catch(() => out.replaceChildren(h('p', { class: 'error' }, 'Could not load tuning data.')));
   return h('section', { class: 'panel' },
     h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Duplicate threshold tuning'), btn('Refresh', paint, 'small')), out);
+}
+
+function backtestPanel(id) {
+  const out = h('div');
+  const patch = h('textarea', { rows: '3', placeholder: '{"min_severity": "high", "auto_publish_verdicts": ["approve"]}' });
+  const run = async () => {
+    let policy;
+    try { policy = JSON.parse(patch.value || '{}'); } catch { toast('The policy change must be valid JSON', 'error'); return; }
+    const r = await api('POST', `/api/projects/${id}/backtest`, { policy });
+    out.replaceChildren(
+      h('p', null, `${r.items} results replayed. Auto-published: ${r.auto_before} before, ${r.auto_after} after (${r.newly_auto} new, ${r.no_longer_auto} fewer); ` +
+        `${r.newly_auto_but_dropped} of the new ones were dropped by admins; verdicts changed: ${r.verdict_changed}; findings removed: ${r.findings_removed}.`),
+      table(['#', 'Target', 'Was', 'Would change'], r.examples.map((x) => [x.id, x.title || x.ref, x.status, x.change]), 'Nothing would change.'));
+  };
+  return h('section', { class: 'panel' }, h('h2', null, 'Policy backtest'),
+    h('p', { class: 'muted' }, 'Replay past results under changed policy fields (JSON) without calling the model. Only stricter filtering can be simulated.'),
+    patch, h('div', { class: 'row' }, btn('Replay', run, 'small')), out);
 }
 
 function memoryPanel(id) {
