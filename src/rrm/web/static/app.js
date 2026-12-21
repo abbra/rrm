@@ -735,18 +735,18 @@ function projectActions(p) {
         toast(`Sync job #${r.job_id} queued`, 'ok');
       }),
       btn('Redeliver ALL webhooks', async () => {
-        if (!confirm('Replay EVERY stored webhook delivery of this project through its current policy? '
+        if (!await confirmReplay(path('redeliver-all'), 'Replay EVERY stored webhook delivery of this project through its current policy? '
           + 'This can queue many reviews and triage runs.')) return;
         toast(summarizeReplay(await pagedReplay(path('redeliver-all'))), 'ok');
       }, 'danger'),
       btn('Redeliver failed webhooks', async () => {
-        if (!confirm('Re-run every webhook delivery whose job failed? Each creates a new job.')) return;
+        if (!await confirmReplay(path('redeliver-failed'), 'Re-run every webhook delivery whose job failed? Each creates a new job.')) return;
         const r = await api('POST', path('redeliver-failed'));
         toast(`Replayed ${r.replayed}: ${r.queued} queued, ${r.ignored} now ignored` +
-          `${r.failed ? `, ${r.failed} failed` : ''}${r.more ? '; more remain, run again' : ''}`, 'ok');
+          `${r.capped ? '; hourly replay limit reached' : ''}${r.failed ? `, ${r.failed} failed` : ''}${r.more ? '; more remain, run again' : ''}`, 'ok');
       }),
       btn('Redeliver ignored webhooks', async () => {
-        if (!confirm('Re-run all ignored webhook deliveries of this project through its current policy?')) return;
+        if (!await confirmReplay(path('redeliver-ignored'), 'Re-run all ignored webhook deliveries of this project through its current policy?')) return;
         const r = await api('POST', path('redeliver-ignored'));
         toast(`Replayed ${r.replayed}: ${r.queued} queued, ${r.ignored} still ignored` +
           `${r.failed ? `, ${r.failed} failed` : ''}${r.more ? '; more remain, run again' : ''}`, 'ok');
@@ -763,10 +763,19 @@ function projectActions(p) {
       class: 'row',
       onsubmit: guard(async () => {
         if (!since.value && !until.value) throw new Error('Pick a start and/or end date');
-        if (!confirm(`Replay all webhook deliveries received ${since.value || '…'} to ${until.value || '…'} (UTC)?`)) return;
+        const range = { since: since.value, until: until.value };
+        if (!await confirmReplay(path('redeliver-range'), `Replay all webhook deliveries received ${since.value || '…'} to ${until.value || '…'} (UTC)?`, range)) return;
         toast(summarizeReplay(await pagedReplay(path('redeliver-range'), { since: since.value, until: until.value })), 'ok');
       }),
     }, h('strong', null, 'Redeliver by date:'), since, '–', until, h('button', { type: 'submit', class: 'btn' }, 'Redeliver range')));
+}
+
+// Ask the server what a bulk replay would touch (dry run) before the admin confirms it.
+async function confirmReplay(path, what, body = {}) {
+  const d = await api('POST', path, { ...body, dry_run: true });
+  if (!d.would_replay) { toast('Nothing to redeliver.', 'ok'); return false; }
+  const more = d.more || d.next_after ? ' (first batch; the rest follows in further batches)' : '';
+  return confirm(`${what}\n\nThis would replay ${d.would_replay} deliver${d.would_replay === 1 ? 'y' : 'ies'}${more}.`);
 }
 
 function memoryPanel(id) {

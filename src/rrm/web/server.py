@@ -38,6 +38,7 @@ STATIC_FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("ap
                 "/style.css": ("style.css", "text/css; charset=utf-8")}
 MAX_API_BODY = 1 << 20
 BULK_REDELIVER_MAX = 200  # per request; the response says `more` when ignored deliveries remain
+REPLAY_HOURLY_CAP = 1000  # replays per project per rolling hour; protects the queue from a runaway "redeliver all"
 MAX_STORED_PAYLOAD = 256 << 10  # larger accepted deliveries are logged but cannot be redelivered
 MAX_HOOK_BODY = 25 << 20  # GitHub caps webhook payloads at 25 MB
 COOKIE = "rrm_session"
@@ -763,9 +764,17 @@ class App:
         p = self.db.get_project(d["project_id"])
         if not p["enabled"]:
             raise ApiError(409, "project is disabled")
+        if self._replay_budget(p) < 1:
+            raise ApiError(429, f"replay limit reached ({REPLAY_HOURLY_CAP} per project per hour)")
         result = self._replay(c, p, d)
         self.db.audit(c.user["username"], "webhook_redeliver", f"{p['slug']} delivery #{d['id']} -> {result['status']}")
         return result
+
+    def _replay_budget(self, p: dict[str, Any]) -> int:
+        since = (datetime.now(timezone.utc) - timedelta(hours=1)).replace(microsecond=0).isoformat()
+        used = self.db.one("SELECT COUNT(*) AS n FROM deliveries WHERE project_id = ? AND received_at >= ? "
+                           "AND delivery_id LIKE '%~replay-%'", (p["id"], since))["n"]
+        return max(0, REPLAY_HOURLY_CAP - used)
 
     def _replay(self, c: "Request", p: dict[str, Any], d: dict[str, Any]) -> dict[str, Any]:
         replay_id = f"{d['delivery_id'].split('~replay-')[0]}~replay-{secrets.token_hex(3)}"
@@ -790,8 +799,10 @@ class App:
             " SELECT 1 FROM deliveries r WHERE r.project_id = x.project_id AND r.outcome = 'queued' "
             " AND (r.reason = 'redelivered #' || x.id OR r.reason LIKE 'redelivered #' || x.id || ':%')) "
             "ORDER BY id LIMIT ?", (p["id"], BULK_REDELIVER_MAX + 1))
-        out = self._replay_many(c, p, [r["id"] for r in rows[:BULK_REDELIVER_MAX]])
+        out = self._replay_many(c, p, [r["id"] for r in rows[:BULK_REDELIVER_MAX]], _dry(c))
         out["more"] = len(rows) > BULK_REDELIVER_MAX
+        if out.get("dry_run"):
+            return out
         self.db.audit(c.user["username"], "webhook_redeliver_ignored",
                       f"{p['slug']}: " + ", ".join(f"{k}={v}" for k, v in out.items()))
         return out
@@ -808,8 +819,10 @@ class App:
             "AND NOT EXISTS (SELECT 1 FROM deliveries r WHERE r.project_id = x.project_id AND r.outcome = 'queued' "
             " AND (r.reason = 'redelivered #' || x.id OR r.reason LIKE 'redelivered #' || x.id || ':%')) "
             "ORDER BY x.id LIMIT ?", (p["id"], BULK_REDELIVER_MAX + 1))
-        out = self._replay_many(c, p, [r["id"] for r in rows[:BULK_REDELIVER_MAX]])
+        out = self._replay_many(c, p, [r["id"] for r in rows[:BULK_REDELIVER_MAX]], _dry(c))
         out["more"] = len(rows) > BULK_REDELIVER_MAX
+        if out.get("dry_run"):
+            return out
         self.db.audit(c.user["username"], "webhook_redeliver_failed",
                       f"{p['slug']}: " + ", ".join(f"{k}={v}" for k, v in out.items()))
         return out
@@ -847,15 +860,23 @@ class App:
             f"AND reason NOT LIKE 'redelivered #%'{where} ORDER BY id LIMIT ?",
             (p["id"], after, *params, BULK_REDELIVER_MAX + 1))
         page = [r["id"] for r in rows[:BULK_REDELIVER_MAX]]
-        out = self._replay_many(c, p, page)
-        if len(rows) > BULK_REDELIVER_MAX:
+        out = self._replay_many(c, p, page, bool(b.get("dry_run")))
+        if len(rows) > BULK_REDELIVER_MAX and not out.get("capped"):
             out["next_after"] = page[-1]
+        if out.get("dry_run"):
+            return out
         detail = f"{p['slug']} after #{after}" + (f" [{b.get('since') or ''}, {b.get('until') or ''})" if ranged else "")
         self.db.audit(c.user["username"], action, f"{detail}: " + ", ".join(f"{k}={v}" for k, v in out.items()))
         return out
 
-    def _replay_many(self, c: "Request", p: dict[str, Any], ids: list[int]) -> dict[str, Any]:
-        out = {"replayed": 0, "queued": 0, "ignored": 0, "failed": 0}
+    def _replay_many(self, c: "Request", p: dict[str, Any], ids: list[int], dry: bool = False) -> dict[str, Any]:
+        """Replay `ids`, or with `dry` only report them. Stops early (`capped`) at the hourly replay limit."""
+        if dry:
+            return {"dry_run": True, "would_replay": len(ids), "delivery_ids": ids}
+        out: dict[str, Any] = {"replayed": 0, "queued": 0, "ignored": 0, "failed": 0}
+        budget = self._replay_budget(p)
+        if len(ids) > budget:
+            ids, out["capped"] = ids[:budget], True
         for i in ids:
             d = self.db.get_delivery(i)
             try:
@@ -882,11 +903,17 @@ class App:
         ok = [r["id"] for r in self.db.q(
             f"SELECT id FROM deliveries WHERE project_id = ? AND payload IS NOT NULL AND id IN ({marks}) ORDER BY id",
             (p["id"], *ids))]
-        out = self._replay_many(c, p, ok)
+        out = self._replay_many(c, p, ok, bool(c.json().get("dry_run")))
         out["skipped"] = len(ids) - len(ok)
+        if out.get("dry_run"):
+            return out
         self.db.audit(c.user["username"], "webhook_redeliver_selected",
                       f"{p['slug']}: " + ", ".join(f"{k}={v}" for k, v in out.items()))
         return out
+
+
+def _dry(c: "Request") -> bool:
+    return bool(c.json().get("dry_run"))
 
 
 def _bound(value: Any, name: str, end: bool) -> str:

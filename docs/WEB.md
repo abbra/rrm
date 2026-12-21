@@ -137,3 +137,7 @@ The UI opens `GET /api/stream` (server-sent events, any logged-in role). Every d
 ### Theme, small screens, accessibility
 
 The header's **Theme** button cycles auto (follow the OS) → light → dark and is remembered per browser. Below 640 px the navigation collapses behind a **Menu** button (`aria-expanded`). After each navigation focus moves to the page content so screen readers announce it; a skip link, visible focus rings and `aria-current` on the active link are always present.
+
+### Redelivery preview and replay cap
+
+Every bulk redeliver endpoint (`redeliver-all|range|selected|failed|ignored`) accepts `"dry_run": true` and then only returns `{dry_run, would_replay, delivery_ids}`; nothing is replayed or audited. The UI asks this first and shows the count in its confirmation. A project accepts at most 1000 replays per rolling hour: bulk calls stop early with `capped: true`, a single redeliver returns 429.
