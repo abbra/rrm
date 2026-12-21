@@ -50,6 +50,9 @@ DEFAULT_POLICY: dict[str, Any] = {
     "daily_llm_calls": None,  # None: unlimited; else LLM calls per UTC day, then jobs wait for midnight
     "daily_llm_tokens": None,
     "sla_hours": 0,
+    "assign_to": [],  # usernames; a new pending result goes to the one with the fewest pending items
+    "escalate_to": [],  # usernames; a result still pending after escalate_after_hours is handed to one of them
+    "escalate_after_hours": 0,
     "track_replies": False,  # the PR author's "fixed" / "won't fix" comment updates the memory of the last review
     "link_prs_to_issues": False,  # a triaged issue gets a note naming reviewed PRs that say they fix it or resemble it
     "pr_label_rules": [],  # "label:glob|glob": a PR touching a matching file gets the label when its review is published

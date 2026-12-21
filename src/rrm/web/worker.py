@@ -252,6 +252,30 @@ class Worker:
             self.db.record_event(pid, "poll:start", "other", "other", "", "ignored", "polling started")
         return made
 
+    def _least_loaded(self, users: list[str]) -> str:
+        """The listed user with the fewest pending items; ties go to the first listed. Unknown or inactive users are skipped."""
+        load = {u: self.db.one("SELECT COUNT(*) AS n FROM outbox WHERE assignee=? AND status='pending'", (u,))["n"]  # type: ignore[index]
+                for u in users if self.db.one("SELECT 1 FROM users WHERE username=? AND active=1", (u,))}
+        return min(load, key=lambda u: load[u]) if load else ""
+
+    def escalate(self) -> int:
+        """Hand each result still pending after the project's escalate_after_hours to its escalate_to list, once."""
+        made = 0
+        for project in self.db.list_projects():
+            hours, to = project["policy"]["escalate_after_hours"], project["policy"]["escalate_to"]
+            if not project["enabled"] or hours <= 0 or not to:
+                continue
+            cutoff = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - hours * 3600))
+            for r in self.db.q("SELECT id, target_ref, target_title, target_url, assignee FROM outbox WHERE project_id=? AND status='pending' "
+                               "AND created_at < ? AND json_extract(detail_json, '$.escalated') IS NULL LIMIT 100", (project["id"], cutoff)):
+                who = self._least_loaded([u for u in to if u != r["assignee"]] or to)
+                self.db.x("UPDATE outbox SET assignee=?, detail_json = json_set(detail_json, '$.escalated', ?) WHERE id=?", (who, now_iso(), r["id"]))
+                self.notifier.emit("escalated", project, f"[{project['slug']}] escalated to {who or 'nobody (no active user)'}",
+                                   f"{r['target_title'] or r['target_ref']}\nPending more than {hours} h; was assigned to {r['assignee'] or 'nobody'}\n{r['target_url']}",
+                                   {"outbox_id": r["id"], "ref": r["target_ref"], "url": r["target_url"]})
+                made += 1
+        return made
+
     def check_sla(self) -> int:
         """Raise `sla_breach` once for each result that has waited for a decision longer than the project's sla_hours."""
         made = 0
@@ -344,6 +368,7 @@ class Worker:
                 self.nudge_stale()
                 self.close_stale()
                 self.check_sla()
+                self.escalate()
                 self.schedule_syncs()
                 self.scheduled_backup()
         finally:
@@ -430,6 +455,10 @@ class Worker:
         if auto:
             self.db.decide_outbox(item_id, "approved", "auto-policy", auto=True)
         else:
+            who = self._least_loaded(project["policy"]["assign_to"])
+            if who:
+                self.db.x("UPDATE outbox SET assignee=? WHERE id=?", (who, item_id))
+                title = f"{title or ref} (assigned to {who})"
             self.notifier.emit("outbox_pending", project, f"[{project['slug']}] {kind.replace('_', ' ')} waiting for approval",
                                f"{title or ref}\nVerdict: {verdict or '-'}\n{url}", {"outbox_id": item_id, "ref": ref, "url": url})
         return item_id

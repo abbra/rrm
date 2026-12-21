@@ -359,6 +359,7 @@ async function viewQueue(q) {
   const status = q.get('status') || 'pending';
   const project = q.get('project') || '';
   const search = q.get('q') || '';
+  const assignee = q.get('assignee') || '';
   const offset = +q.get('offset') || 0;
   const projects = (await api('GET', '/api/projects')).items;
   const list = h('div');
@@ -366,10 +367,10 @@ async function viewQueue(q) {
   const selected = () => [...list.querySelectorAll('input.sel:checked')].map((e) => +e.dataset.id);
 
   const load = async () => {
-    const d = await api('GET', `/api/outbox${qs({ status, project_id: project, q: search, limit: LIMIT, offset })}`);
+    const d = await api('GET', `/api/outbox${qs({ status, project_id: project, q: search, assignee, limit: LIMIT, offset })}`);
     all.checked = false;
     list.replaceChildren(...(d.items.length ? d.items.map((i) => outboxCard(i, load)) : [h('p', { class: 'muted' }, 'No items.')]));
-    pg.replaceChildren(pager(d.total, offset, (o) => go('queue', { status, project, q: search, offset: o })));
+    pg.replaceChildren(pager(d.total, offset, (o) => go('queue', { status, project, q: search, assignee, offset: o })));
   };
   const bulk = (action) => async () => {
     const ids = selected();
@@ -417,7 +418,9 @@ async function viewQueue(q) {
         { onchange: (e) => go('queue', { status: e.target.value, project, q: search }) })),
       h('label', null, 'Project', sel([['', 'All projects'], ...projects.map((p) => [p.id, p.name || p.slug])], project,
         { onchange: (e) => go('queue', { status, project: e.target.value, q: search }) })),
-      searchBox(search, (v) => go('queue', { status, project, q: v }))),
+      h('label', null, 'Assigned', sel([['', 'Anyone'], ['me', 'Me'], ['none', 'Unassigned']], assignee,
+        { onchange: (e) => go('queue', { status, project, q: search, assignee: e.target.value }) })),
+      searchBox(search, (v) => go('queue', { status, project, q: v, assignee }))),
     h('div', { class: 'row' },
       h('label', null, all, ' Select all on page'),
       btn('Approve selected', bulk('approve'), 'primary small'),
@@ -483,6 +486,7 @@ function outboxCard(item, reload) {
           badge(KIND_LABEL[item.kind] || item.kind, 'kind'),
           statusBadge(item.status),
           item.auto && badge('auto', 'info'),
+          item.assignee && badge(`@${item.assignee}`, 'info'),
           when(item.created_at)),
         h('div', { class: 'title' }, link(item.target_url, `#${item.target_ref} ${item.target_title}`)),
         h('div', { class: 'badges' },
@@ -649,6 +653,15 @@ async function outboxDetail(id, reload) {
         toast('Review queued; the result will appear as a new item', 'ok');
       }, 'small')),
     editable && h('div', { class: 'row' },
+      btn('Assign to me', async () => { await api('POST', `/api/outbox/${id}/assign`, { assignee: state.session.username }); toast('Assigned', 'ok'); await reload(); }, 'small'),
+      btn('Assign to…', async () => {
+        const who = prompt('Username (empty to unassign)', full.assignee || '');
+        if (who == null) return;
+        await api('POST', `/api/outbox/${id}/assign`, { assignee: who });
+        toast('Assigned', 'ok');
+        await reload();
+      }, 'small')),
+    editable && h('div', { class: 'row' },
       btn('Save edits', async () => { toast((await save()) ? 'Saved' : 'No changes', 'ok'); }),
       full.status === 'pending' && btn('Approve & publish', async () => {
         await save();
@@ -690,7 +703,7 @@ const DEFAULT_POLICY = {
   ignore_authors: [], ignore_labels: [],
   publish: { pr_review: 'manual', issue_triage: 'manual' },
   allowed_verdicts: [...VERDICTS], auto_publish_verdicts: ['approve'],
-  duplicate_threshold: 0.85, auto_publish_min_confidence: 0.8, auto_close_min_confidence: 0.97, skip_paths: [], manual_paths: [], suggest_reviewers: 0, pr_memory: true, mail_reply_cc: [], assign_reviewers: false, cross_project_duplicates: [], suppress_after_dismissals: 0, check_linked_issues: false, require_linked_issue: false, ci_context: false, patch_hygiene: false, require_signoff: false, incremental_review: false, inline_comments: true, review_commands: true, review_guidelines: '', path_rules: '', ignore_patterns: [], min_severity: 'info', chunk_large_diffs: true, auto_publish_max_findings: null, daily_llm_calls: null, daily_llm_tokens: null, sla_hours: 0, repo_context: false, suggested_changes: false, second_model: '', pr_label_rules: [], link_prs_to_issues: false, track_replies: false, repo_context_bytes: 24000, llm_price_in: 0, llm_price_out: 0, daily_llm_cost: null,
+  duplicate_threshold: 0.85, auto_publish_min_confidence: 0.8, auto_close_min_confidence: 0.97, skip_paths: [], manual_paths: [], suggest_reviewers: 0, pr_memory: true, mail_reply_cc: [], assign_reviewers: false, cross_project_duplicates: [], suppress_after_dismissals: 0, check_linked_issues: false, require_linked_issue: false, ci_context: false, patch_hygiene: false, require_signoff: false, incremental_review: false, inline_comments: true, review_commands: true, review_guidelines: '', path_rules: '', ignore_patterns: [], min_severity: 'info', chunk_large_diffs: true, auto_publish_max_findings: null, daily_llm_calls: null, daily_llm_tokens: null, sla_hours: 0, repo_context: false, suggested_changes: false, second_model: '', pr_label_rules: [], link_prs_to_issues: false, track_replies: false, assign_to: [], escalate_to: [], escalate_after_hours: 0, repo_context_bytes: 24000, llm_price_in: 0, llm_price_out: 0, daily_llm_cost: null,
   duplicate_action: 'comment', duplicate_label: 'duplicate',
   triage_labels: true, label_vocabulary: [], ask_missing_info: false, needs_info_label: 'needs-info', labels_from_history: false, comment_on_non_duplicates: false, dry_run: false,
   poll_minutes: 0, sync_hours: 0, stale_days: 0, stale_message: 'This issue has had no activity for {days} days. Is it still relevant?', stale_label: 'stale', stale_close_days: 0, stale_close_message: 'Closing this issue after {days} days without activity. Feel free to reopen it if it is still relevant.', spam_action: 'off', spam_label: 'spam', priority_rules: [],
@@ -721,6 +734,9 @@ const POLICY_SECTIONS = [
     ['skip_paths', 'list', 'Skip PRs touching only these paths', 'Comma-separated globs, e.g. docs/*, *.md. The PR is not reviewed when every changed file matches.'],
     ['manual_paths', 'list', 'Always require approval for paths', 'Comma-separated globs, e.g. security/*. A PR touching any of them is never auto-published.'],
     ['auto_close_min_confidence', 'float', 'Auto-close min confidence (0–1)', 'Duplicates that would also be closed need at least this confidence to publish automatically.'],
+    ['assign_to', 'list', 'Assign new results to', 'Usernames, one per line. Each new pending result goes to the one with the fewest pending items.'],
+    ['escalate_to', 'list', 'Escalate to', 'Usernames, one per line. A result still pending after the time below goes to one of them (an escalated notification is raised).'],
+    ['escalate_after_hours', 'int', 'Escalate after (hours)', '0: never.'],
     ['track_replies', 'bool', 'Learn from author replies', 'A comment by the pull request author that says fixed or won\'t fix updates the review memory (GitHub and Forgejo).'],
     ['link_prs_to_issues', 'bool', 'Link related PRs on issues', 'A triaged issue gets a note naming reviewed pull requests that say they fix it or whose wording is close to it.'],
     ['pr_label_rules', 'list', 'PR label rules', 'Comma-separated rules label:glob|glob, e.g. area/docs:docs/*, area/auth:src/auth/*. A PR touching a matching file gets the label when its review is published (GitHub, GitLab, Forgejo).'],

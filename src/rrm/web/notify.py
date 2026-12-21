@@ -19,7 +19,7 @@ from . import mail
 
 log = logging.getLogger("rrm.web.notify")
 
-EVENTS = ("outbox_pending", "published", "publish_failed", "job_failed", "sla_breach")
+EVENTS = ("outbox_pending", "published", "publish_failed", "job_failed", "sla_breach", "escalated")
 KINDS = ("slack", "email", "webhook")
 TIMEOUT = 10
 RETRY_DELAYS = (5.0, 30.0, 300.0)

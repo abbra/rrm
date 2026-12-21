@@ -88,7 +88,8 @@ CREATE TABLE IF NOT EXISTS outbox (
     duplicate_of TEXT NOT NULL DEFAULT '', detail_json TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'pending', auto INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
     decided_by TEXT NOT NULL DEFAULT '', decided_at TEXT NOT NULL DEFAULT '', published_at TEXT NOT NULL DEFAULT '',
-    result_json TEXT NOT NULL DEFAULT 'null', error TEXT NOT NULL DEFAULT '', edited INTEGER NOT NULL DEFAULT 0);
+    result_json TEXT NOT NULL DEFAULT 'null', error TEXT NOT NULL DEFAULT '', edited INTEGER NOT NULL DEFAULT 0,
+    assignee TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, id);
 CREATE TABLE IF NOT EXISTS channels (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, target TEXT NOT NULL,
@@ -164,6 +165,8 @@ class WebDB:
             self.conn.execute("ALTER TABLE users ADD COLUMN sso TEXT NOT NULL DEFAULT ''")
         if "edited" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(outbox)")}:
             self.conn.execute("ALTER TABLE outbox ADD COLUMN edited INTEGER NOT NULL DEFAULT 0")
+        if "assignee" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(outbox)")}:
+            self.conn.execute("ALTER TABLE outbox ADD COLUMN assignee TEXT NOT NULL DEFAULT ''")
         if "secret" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(channels)")}:
             self.conn.execute("ALTER TABLE channels ADD COLUMN secret TEXT NOT NULL DEFAULT ''")
         if "job_id" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(events)")}:  # pre-redeliver-failed DBs

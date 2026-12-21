@@ -456,3 +456,9 @@ Under a pending PR review, each finding note in the Diff view has **Drop** (same
 ## Comment threads
 
 With `track_replies` (off by default), a comment by the pull request's own author on GitHub or Forgejo that says it is fixed ("fixed", "done", "addressed", "resolved") or will not be ("won't fix", "by design", "intentional", "not a bug", "false positive") marks the findings of the project's last published review of that PR as `fixed` or `wontfix` in the review memory (dismissed findings are left alone). "Not fixed yet" and similar are ignored, as is anything else; other people's comments never count. This is a keyword match over the whole comment and applies to the review as a whole, not to one finding; replies to individual inline comments are not followed. The change is audited as `reply_fixed` / `reply_wontfix`.
+
+## Assignment and escalation
+
+`assign_to` (usernames) gives each new pending result to the listed active user with the fewest pending items (ties: first listed); unknown or deactivated names are skipped. Anyone with the approver role can reassign a pending or failed item from its details ("Assign to me" / "Assign to…", `POST /api/outbox/<id>/assign {"assignee": "name"}`, empty to unassign; audited as `outbox_assign`). The queue filters on **Assigned** (`assignee=me|none|<user>`). Assignment is routing only: it does not restrict who may approve.
+
+`escalate_to` and `escalate_after_hours` hand an item still pending after that long to the least-loaded user of `escalate_to` and raise one `escalated` notification (a new channel event) for it; this runs with the other maintenance work, so it is checked roughly every cleanup interval. Each item escalates once. Not covered: CODEOWNERS-aware routing, on-call calendars, out-of-office handling.

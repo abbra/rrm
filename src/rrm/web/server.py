@@ -272,6 +272,7 @@ class App:
         r("POST", r"/api/outbox/(\d+)/findings", self.outbox_finding)
         r("POST", r"/api/outbox/(\d+)/(approve|drop|requeue)", self.outbox_decide)
         r("POST", r"/api/outbox/(\d+)/duplicate", self.outbox_duplicate)
+        r("POST", r"/api/outbox/(\d+)/assign", self.outbox_assign)
         r("GET", "/api/jobs", self.jobs_list)
         r("GET", r"/api/jobs/(\d+)", self.job_detail)
         r("POST", r"/api/jobs/(\d+)/retry", self.job_retry)
@@ -1148,6 +1149,10 @@ class App:
     # ---- outbox -----------------------------------------------------------------------
     def outbox_list(self, c: "Request") -> dict[str, Any]:
         where, params = self._filters(c, OUTBOX_STATUSES, ("x.target_title", "x.target_ref", "x.body", "x.verdict"))
+        who = c.query.get("assignee", "")
+        if who:  # "me", "none" (unassigned) or a user name
+            where.append("x.assignee = ?")
+            params.append("" if who == "none" else c.user["username"] if who == "me" else who)
         page = self._page("outbox", where, params, c, "x.*", "x.id DESC")
         page["items"] = [self._outbox_public(self.db.outbox_row(r)) for r in page["items"]]
         return page
@@ -1225,6 +1230,17 @@ class App:
         out = self._outbox_public(self._outbox(oid), with_detail=True)
         out["body_regenerated"] = regenerated
         return out
+
+    def outbox_assign(self, c: "Request", oid: str) -> dict[str, Any]:
+        """Give a pending item to a user (or to nobody with an empty name)."""
+        item, who = self._outbox(oid), str(c.json().get("assignee", "")).strip()
+        if item["status"] not in ("pending", "failed"):
+            raise ApiError(409, f"item is {item['status']} and can no longer be assigned")
+        if who and not self.db.one("SELECT 1 FROM users WHERE username=? AND active=1", (who,)):
+            raise ApiError(404, "no such active user")
+        self.db.x("UPDATE outbox SET assignee=? WHERE id=?", (who, item["id"]))
+        self.db.audit(c.user["username"], "outbox_assign", f"{oid} -> {who or 'nobody'}")
+        return self._outbox_public(self._outbox(oid))
 
     def outbox_edit(self, c: "Request", oid: str) -> dict[str, Any]:
         item, b = self._outbox(oid), c.json()
