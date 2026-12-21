@@ -1,0 +1,110 @@
+"""Per-project policy: defaults, validation, and publish-mode decisions."""
+
+from __future__ import annotations
+
+import copy
+from typing import Any
+
+VERDICTS = ("approve", "comment", "request_changes")
+
+DEFAULT_POLICY: dict[str, Any] = {
+    "review_prs": True,
+    "review_on_update": True,
+    "triage_issues": True,
+    "review_mode": "hybrid",
+    "window_days": 30,
+    "max_diff_bytes": 200_000,
+    "skip_draft_prs": True,
+    "ignore_authors": [],
+    "ignore_labels": [],
+    "publish": {"pr_review": "manual", "issue_triage": "manual"},
+    # Conservative: the bot may comment or request changes, but never approve on its own.
+    "allowed_verdicts": ["comment", "request_changes"],
+    "auto_publish_verdicts": ["approve", "comment"],
+    "duplicate_threshold": 0.6,
+    "auto_publish_min_confidence": 0.9,
+    "duplicate_action": "comment",
+    "duplicate_label": "duplicate",
+    "triage_labels": False,
+    "comment_on_non_duplicates": False,
+    "dry_run": False,
+}
+
+_BOOLS = ("review_prs", "review_on_update", "triage_issues", "skip_draft_prs", "triage_labels",
+          "comment_on_non_duplicates", "dry_run")
+_ENUMS = {
+    "review_mode": ("context", "tools", "hybrid"),
+    "duplicate_action": ("comment", "comment_label", "comment_close"),
+}
+
+
+def _str_list(value: Any, field: str) -> list[str]:
+    if isinstance(value, str):
+        value = [v for v in (x.strip() for x in value.split(",")) if v]
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ValueError(f"policy.{field} must be a list of strings")
+    return [v.strip() for v in value if v.strip()]
+
+
+def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Merge `raw` over the defaults and validate every field; raises ValueError."""
+    raw = raw or {}
+    if not isinstance(raw, dict):
+        raise ValueError("policy must be an object")
+    out = copy.deepcopy(DEFAULT_POLICY)
+    for key, value in raw.items():
+        if key not in DEFAULT_POLICY:
+            raise ValueError(f"unknown policy field: {key}")
+        out[key] = value
+    for key in _BOOLS:
+        if not isinstance(out[key], bool):
+            raise ValueError(f"policy.{key} must be a boolean")
+    for key, allowed in _ENUMS.items():
+        if out[key] not in allowed:
+            raise ValueError(f"policy.{key} must be one of {', '.join(allowed)}")
+    for key, lo, hi in (("window_days", 1, 3650), ("max_diff_bytes", 1_000, 10_000_000)):
+        if isinstance(out[key], bool) or not isinstance(out[key], int) or not lo <= out[key] <= hi:
+            raise ValueError(f"policy.{key} must be an integer between {lo} and {hi}")
+    for key in ("duplicate_threshold", "auto_publish_min_confidence"):
+        v = out[key]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:
+            raise ValueError(f"policy.{key} must be a number between 0 and 1")
+        out[key] = float(v)
+    for key in ("ignore_authors", "ignore_labels", "allowed_verdicts", "auto_publish_verdicts"):
+        out[key] = _str_list(out[key], key)
+    for key in ("allowed_verdicts", "auto_publish_verdicts"):
+        bad = [v for v in out[key] if v not in VERDICTS]
+        if bad:
+            raise ValueError(f"policy.{key} contains unknown verdicts: {', '.join(bad)}")
+    out["ignore_authors"] = [a.lower() for a in out["ignore_authors"]]
+    out["ignore_labels"] = [a.lower() for a in out["ignore_labels"]]
+    pub = out["publish"]
+    if not isinstance(pub, dict):
+        raise ValueError("policy.publish must be an object")
+    merged = dict(DEFAULT_POLICY["publish"])
+    merged.update(pub)
+    if set(merged) != {"pr_review", "issue_triage"} or any(m not in ("manual", "auto") for m in merged.values()):
+        raise ValueError("policy.publish must set pr_review and issue_triage to 'manual' or 'auto'")
+    out["publish"] = merged
+    if not isinstance(out["duplicate_label"], str) or not out["duplicate_label"].strip():
+        raise ValueError("policy.duplicate_label must be a non-empty string")
+    out["duplicate_label"] = out["duplicate_label"].strip()
+    return out
+
+
+def effective_verdict(policy: dict[str, Any], verdict: str) -> str:
+    """Downgrade verdicts the bot is not allowed to post to a plain comment."""
+    return verdict if verdict in policy["allowed_verdicts"] else "comment"
+
+
+def should_auto_publish(policy: dict[str, Any], kind: str, *, verdict: str = "", confidence: float | None = None,
+                        is_duplicate: bool = False) -> bool:
+    if kind == "pr_review":
+        return policy["publish"]["pr_review"] == "auto" and verdict in policy["auto_publish_verdicts"]
+    if kind == "issue_triage":
+        if policy["publish"]["issue_triage"] != "auto":
+            return False
+        if not is_duplicate:
+            return True  # plain triage comments carry no destructive action
+        return (confidence or 0.0) >= policy["auto_publish_min_confidence"]
+    return False

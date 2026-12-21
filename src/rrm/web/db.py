@@ -1,0 +1,361 @@
+"""SQLite state for the web app: users, sessions, projects, events, jobs, outbox, audit log."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import sqlite3
+import threading
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+from .policy import normalize_policy
+
+SESSION_TTL = timedelta(days=7)
+SLUG_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-")
+FORGES = ("github", "gitlab", "forgejo")
+OUTBOX_STATUSES = ("pending", "approved", "publishing", "published", "dropped", "failed")
+MAX_ATTEMPTS = 3
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, pw_hash TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL, expires_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, forge TEXT NOT NULL,
+    repo TEXT NOT NULL, host TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,
+    bot_login TEXT NOT NULL DEFAULT '', token TEXT NOT NULL DEFAULT '', webhook_secret TEXT NOT NULL,
+    llm_json TEXT NOT NULL, policy_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    delivery_id TEXT NOT NULL, kind TEXT NOT NULL, action TEXT NOT NULL DEFAULT '', ref TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', received_at TEXT NOT NULL,
+    UNIQUE(project_id, delivery_id));
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL, ref TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '',
+    run_after TEXT NOT NULL, created_at TEXT NOT NULL, started_at TEXT NOT NULL DEFAULT '',
+    finished_at TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, run_after);
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    job_id INTEGER, kind TEXT NOT NULL, target_ref TEXT NOT NULL, target_title TEXT NOT NULL DEFAULT '',
+    target_url TEXT NOT NULL DEFAULT '', verdict TEXT NOT NULL DEFAULT '', confidence REAL,
+    body TEXT NOT NULL, labels_json TEXT NOT NULL DEFAULT '[]', close INTEGER NOT NULL DEFAULT 0,
+    duplicate_of TEXT NOT NULL DEFAULT '', detail_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'pending', auto INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
+    decided_by TEXT NOT NULL DEFAULT '', decided_at TEXT NOT NULL DEFAULT '', published_at TEXT NOT NULL DEFAULT '',
+    result_json TEXT NOT NULL DEFAULT 'null', error TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, id);
+CREATE TABLE IF NOT EXISTS audit (
+    id INTEGER PRIMARY KEY, at TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '');
+"""
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def hash_password(password: str) -> str:
+    salt = os.urandom(16)
+    dk = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+    return f"scrypt${salt.hex()}${dk.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        _, salt_hex, dk_hex = stored.split("$")
+        dk = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt_hex), n=2**14, r=8, p=1)
+    except ValueError:
+        return False
+    return hmac.compare_digest(dk.hex(), dk_hex)
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+class WebDB:
+    """Thread-safe wrapper around one SQLite connection (serialised by a lock)."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fresh = not self.path.exists()
+        self._lock = threading.RLock()
+        self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        if fresh:  # the file stores forge tokens and API keys in clear text
+            os.close(os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600))
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self.conn.executescript(SCHEMA)
+        self.conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self.conn.close()
+
+    def q(self, sql: str, params: Iterable[Any] = ()) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self.conn.execute(sql, tuple(params)).fetchall()]
+
+    def one(self, sql: str, params: Iterable[Any] = ()) -> dict[str, Any] | None:
+        rows = self.q(sql, params)
+        return rows[0] if rows else None
+
+    def x(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
+        with self._lock:
+            cur = self.conn.execute(sql, tuple(params))
+            self.conn.commit()
+            return cur
+
+    # ---- audit -------------------------------------------------------------------
+    def audit(self, actor: str, action: str, detail: str = "") -> None:
+        self.x("INSERT INTO audit(at, actor, action, detail) VALUES (?,?,?,?)", (now_iso(), actor, action, detail))
+
+    # ---- users & sessions --------------------------------------------------------
+    def user_count(self) -> int:
+        return self.q("SELECT COUNT(*) AS n FROM users")[0]["n"]
+
+    def create_user(self, username: str, password: str) -> int:
+        username = username.strip()
+        if not username or len(username) > 64:
+            raise ValueError("username must be 1-64 characters")
+        if len(password) < 8:
+            raise ValueError("password must be at least 8 characters")
+        try:
+            return self.x("INSERT INTO users(username, pw_hash, created_at) VALUES (?,?,?)",
+                          (username, hash_password(password), now_iso())).lastrowid
+        except sqlite3.IntegrityError:
+            raise ValueError(f"user {username!r} already exists") from None
+
+    def check_login(self, username: str, password: str) -> dict[str, Any] | None:
+        row = self.one("SELECT * FROM users WHERE username = ?", (username.strip(),))
+        # Verify against a dummy hash for unknown users so timing does not reveal existence.
+        ok = verify_password(password, row["pw_hash"] if row else "scrypt$00$00")
+        return row if row and ok else None
+
+    def set_password(self, user_id: int, password: str) -> None:
+        if len(password) < 8:
+            raise ValueError("password must be at least 8 characters")
+        self.x("UPDATE users SET pw_hash = ? WHERE id = ?", (hash_password(password), user_id))
+        self.x("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+
+    def delete_user(self, user_id: int) -> None:
+        if self.user_count() <= 1:
+            raise ValueError("cannot delete the last user")
+        self.x("DELETE FROM users WHERE id = ?", (user_id,))
+
+    def new_session(self, user_id: int) -> str:
+        token = secrets.token_urlsafe(32)
+        now = datetime.now(timezone.utc)
+        self.x("DELETE FROM sessions WHERE expires_at < ?", (now.isoformat(),))
+        self.x("INSERT INTO sessions(token_hash, user_id, created_at, expires_at) VALUES (?,?,?,?)",
+               (_token_hash(token), user_id, now.isoformat(), (now + SESSION_TTL).isoformat()))
+        return token
+
+    def session_user(self, token: str) -> dict[str, Any] | None:
+        if not token:
+            return None
+        return self.one(
+            "SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?",
+            (_token_hash(token), datetime.now(timezone.utc).isoformat()),
+        )
+
+    def end_session(self, token: str) -> None:
+        self.x("DELETE FROM sessions WHERE token_hash = ?", (_token_hash(token),))
+
+    # ---- projects ----------------------------------------------------------------
+    @staticmethod
+    def _project_row(r: dict[str, Any]) -> dict[str, Any]:
+        r["enabled"] = bool(r["enabled"])
+        r["llm"] = json.loads(r.pop("llm_json"))
+        r["policy"] = json.loads(r.pop("policy_json"))
+        return r
+
+    def get_project(self, project_id: int) -> dict[str, Any] | None:
+        r = self.one("SELECT * FROM projects WHERE id = ?", (project_id,))
+        return self._project_row(r) if r else None
+
+    def get_project_by_slug(self, slug: str) -> dict[str, Any] | None:
+        r = self.one("SELECT * FROM projects WHERE slug = ?", (slug,))
+        return self._project_row(r) if r else None
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        return [self._project_row(r) for r in self.q("SELECT * FROM projects ORDER BY name")]
+
+    def project_counts(self, project_id: int) -> dict[str, int]:
+        return {
+            "outbox_pending": self.q("SELECT COUNT(*) n FROM outbox WHERE project_id=? AND status='pending'", (project_id,))[0]["n"],
+            "jobs_queued": self.q("SELECT COUNT(*) n FROM jobs WHERE project_id=? AND status='queued'", (project_id,))[0]["n"],
+        }
+
+    def save_project(self, data: dict[str, Any], project_id: int | None = None) -> int:
+        """Create (project_id None) or update a project. Empty token / llm.api_key keep stored values."""
+        existing = self.get_project(project_id) if project_id else None
+        if project_id and not existing:
+            raise LookupError("project not found")
+        slug = str(data.get("slug", existing["slug"] if existing else "")).strip().lower()
+        if existing and slug != existing["slug"]:
+            raise ValueError("slug cannot be changed")
+        if not slug or len(slug) > 40 or not set(slug) <= SLUG_CHARS or slug.startswith("-"):
+            raise ValueError("slug must be 1-40 chars of a-z, 0-9, '-'")
+        name = str(data.get("name") or slug).strip()
+        forge = str(data.get("forge", existing["forge"] if existing else "")).lower()
+        if forge not in FORGES:
+            raise ValueError(f"forge must be one of {', '.join(FORGES)}")
+        repo = str(data.get("repo", existing["repo"] if existing else "")).strip().strip("/")
+        if not repo or repo.count("/") < 1:
+            raise ValueError("repo must look like owner/name (or group/project)")
+        host = str(data.get("host", existing["host"] if existing else "")).strip()
+        llm_in = data.get("llm") or {}
+        llm = dict(existing["llm"]) if existing else {"provider": "heuristic", "model": "", "base_url": "", "api_key": ""}
+        for k in ("provider", "model", "base_url"):
+            if k in llm_in:
+                llm[k] = str(llm_in[k]).strip()
+        if llm_in.get("api_key"):
+            llm["api_key"] = str(llm_in["api_key"])
+        if llm["provider"] not in ("heuristic", "openai", "anthropic", "ollama"):
+            raise ValueError("llm.provider must be heuristic|openai|anthropic|ollama")
+        policy = normalize_policy(data["policy"] if "policy" in data else (existing["policy"] if existing else None))
+        token = str(data.get("token") or "") or (existing["token"] if existing else "")
+        secret = str(data.get("webhook_secret") or "") or (existing["webhook_secret"] if existing else secrets.token_hex(16))
+        if len(secret) < 8:
+            raise ValueError("webhook_secret must be at least 8 characters")
+        enabled = bool(data.get("enabled", existing["enabled"] if existing else True))
+        bot = str(data.get("bot_login", existing["bot_login"] if existing else "")).strip()
+        now = now_iso()
+        try:
+            if existing:
+                self.x(
+                    "UPDATE projects SET name=?, forge=?, repo=?, host=?, enabled=?, bot_login=?, token=?, "
+                    "webhook_secret=?, llm_json=?, policy_json=?, updated_at=? WHERE id=?",
+                    (name, forge, repo, host, int(enabled), bot, token, secret, json.dumps(llm), json.dumps(policy), now, project_id),
+                )
+                return project_id  # type: ignore[return-value]
+            return self.x(
+                "INSERT INTO projects(slug, name, forge, repo, host, enabled, bot_login, token, webhook_secret, "
+                "llm_json, policy_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (slug, name, forge, repo, host, int(enabled), bot, token, secret, json.dumps(llm), json.dumps(policy), now, now),
+            ).lastrowid  # type: ignore[return-value]
+        except sqlite3.IntegrityError:
+            raise ValueError(f"project slug {slug!r} already exists") from None
+
+    def delete_project(self, project_id: int) -> None:
+        self.x("DELETE FROM projects WHERE id = ?", (project_id,))
+
+    # ---- events ------------------------------------------------------------------
+    def record_event(self, project_id: int, delivery_id: str, kind: str, action: str, ref: str,
+                     status: str, reason: str = "") -> bool:
+        """Insert a webhook event; False when this delivery was already seen (replay/redelivery)."""
+        try:
+            self.x(
+                "INSERT INTO events(project_id, delivery_id, kind, action, ref, status, reason, received_at) VALUES (?,?,?,?,?,?,?,?)",
+                (project_id, delivery_id, kind, action, ref, status, reason, now_iso()),
+            )
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+    # ---- jobs --------------------------------------------------------------------
+    def enqueue_job(self, project_id: int, kind: str, ref: str = "", payload: dict[str, Any] | None = None) -> int:
+        """Queue a job; an identical queued job (same project/kind/ref) is reused and its payload refreshed."""
+        with self._lock:
+            dup = self.one("SELECT id FROM jobs WHERE project_id=? AND kind=? AND ref=? AND status='queued'",
+                           (project_id, kind, ref))
+            if dup:
+                self.x("UPDATE jobs SET payload_json=? WHERE id=?", (json.dumps(payload or {}), dup["id"]))
+                return dup["id"]
+            return self.x(
+                "INSERT INTO jobs(project_id, kind, ref, payload_json, run_after, created_at) VALUES (?,?,?,?,?,?)",
+                (project_id, kind, ref, json.dumps(payload or {}), now_iso(), now_iso()),
+            ).lastrowid  # type: ignore[return-value]
+
+    def claim_job(self) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.one("SELECT * FROM jobs WHERE status='queued' AND run_after <= ? ORDER BY id LIMIT 1", (now_iso(),))
+            if not row:
+                return None
+            self.x("UPDATE jobs SET status='running', attempts=attempts+1, started_at=? WHERE id=?", (now_iso(), row["id"]))
+            row["payload"] = json.loads(row.pop("payload_json"))
+            row["attempts"] += 1
+            return row
+
+    def finish_job(self, job_id: int, error: str = "", *, retry_in: int | None = None) -> None:
+        if error and retry_in is not None:
+            run_after = (datetime.now(timezone.utc) + timedelta(seconds=retry_in)).replace(microsecond=0).isoformat()
+            self.x("UPDATE jobs SET status='queued', error=?, run_after=? WHERE id=?", (error, run_after, job_id))
+        else:
+            self.x("UPDATE jobs SET status=?, error=?, finished_at=? WHERE id=?",
+                   ("failed" if error else "done", error, now_iso(), job_id))
+
+    def reset_running_jobs(self) -> None:
+        self.x("UPDATE jobs SET status='queued' WHERE status='running'")
+
+    # ---- outbox ------------------------------------------------------------------
+    @staticmethod
+    def outbox_row(r: dict[str, Any]) -> dict[str, Any]:
+        r["labels"] = json.loads(r.pop("labels_json"))
+        r["close"] = bool(r["close"])
+        r["auto"] = bool(r["auto"])
+        r["result"] = json.loads(r.pop("result_json"))
+        r["detail"] = json.loads(r.pop("detail_json"))
+        return r
+
+    def add_outbox(self, project_id: int, job_id: int | None, kind: str, target_ref: str, *, title: str = "",
+                   url: str = "", verdict: str = "", confidence: float | None = None, body: str,
+                   labels: list[str] | None = None, close: bool = False, duplicate_of: str = "",
+                   detail: dict[str, Any] | None = None) -> int:
+        return self.x(
+            "INSERT INTO outbox(project_id, job_id, kind, target_ref, target_title, target_url, verdict, confidence, "
+            "body, labels_json, close, duplicate_of, detail_json, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (project_id, job_id, kind, target_ref, title, url, verdict, confidence, body, json.dumps(labels or []),
+             int(close), duplicate_of, json.dumps(detail or {}), now_iso()),
+        ).lastrowid  # type: ignore[return-value]
+
+    def get_outbox(self, item_id: int) -> dict[str, Any] | None:
+        r = self.one("SELECT * FROM outbox WHERE id = ?", (item_id,))
+        return self.outbox_row(r) if r else None
+
+    def decide_outbox(self, item_id: int, new_status: str, actor: str, *, auto: bool = False) -> dict[str, Any]:
+        """pending|failed -> approved|dropped. Atomic so two admins cannot both publish the same item."""
+        allowed = ("pending", "failed") if new_status == "approved" else ("pending", "failed", "approved")
+        with self._lock:
+            cur = self.x(
+                f"UPDATE outbox SET status=?, decided_by=?, decided_at=?, auto=?, error='' "
+                f"WHERE id=? AND status IN ({','.join('?' for _ in allowed)})",
+                (new_status, actor, now_iso(), int(auto), item_id, *allowed),
+            )
+            if cur.rowcount == 0:
+                item = self.get_outbox(item_id)
+                if not item:
+                    raise LookupError("outbox item not found")
+                raise ValueError(f"item is {item['status']}; cannot set {new_status}")
+        return self.get_outbox(item_id)  # type: ignore[return-value]
+
+    def claim_approved(self) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.one("SELECT id FROM outbox WHERE status='approved' ORDER BY id LIMIT 1")
+            if not row:
+                return None
+            self.x("UPDATE outbox SET status='publishing' WHERE id=?", (row["id"],))
+            return self.get_outbox(row["id"])
+
+    def finish_outbox(self, item_id: int, *, result: Any, error: str = "") -> None:
+        if error:
+            self.x("UPDATE outbox SET status='failed', error=?, result_json=? WHERE id=?",
+                   (error, json.dumps(result), item_id))
+        else:
+            self.x("UPDATE outbox SET status='published', published_at=?, result_json=?, error='' WHERE id=?",
+                   (now_iso(), json.dumps(result), item_id))
+
+    def reset_publishing(self) -> None:
+        self.x("UPDATE outbox SET status='approved' WHERE status='publishing'")
