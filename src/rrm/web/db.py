@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     kind TEXT NOT NULL, ref TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '',
+    priority INTEGER NOT NULL DEFAULT 0,
     run_after TEXT NOT NULL, created_at TEXT NOT NULL, started_at TEXT NOT NULL DEFAULT '',
     finished_at TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, run_after);
@@ -135,6 +136,8 @@ class WebDB:
             self.conn.execute("ALTER TABLE channels ADD COLUMN secret TEXT NOT NULL DEFAULT ''")
         if "job_id" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(events)")}:  # pre-redeliver-failed DBs
             self.conn.execute("ALTER TABLE events ADD COLUMN job_id INTEGER")
+        if "priority" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(jobs)")}:
+            self.conn.execute("ALTER TABLE jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
         if "payload" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(deliveries)")}:  # pre-redeliver DBs
             self.conn.execute("ALTER TABLE deliveries ADD COLUMN headers_json TEXT NOT NULL DEFAULT '{}'")
             self.conn.execute("ALTER TABLE deliveries ADD COLUMN payload BLOB")
@@ -490,7 +493,7 @@ class WebDB:
             c, pid = cutoff(days), p["id"]
             n["events"] += self.x("DELETE FROM events WHERE project_id=? AND received_at < ?", (pid, c)).rowcount
             n["deliveries"] += self.x("DELETE FROM deliveries WHERE project_id=? AND received_at < ?", (pid, c)).rowcount
-            n["jobs"] += self.x("DELETE FROM jobs WHERE project_id=? AND status IN ('done','failed') "
+            n["jobs"] += self.x("DELETE FROM jobs WHERE project_id=? AND status IN ('done','failed','cancelled') "
                                 "AND finished_at != '' AND finished_at < ?", (pid, c)).rowcount
             n["outbox"] += self.x(
                 "DELETE FROM outbox WHERE project_id=? AND ((status='published' AND published_at < ?) "
@@ -516,7 +519,7 @@ class WebDB:
 
     def claim_job(self) -> dict[str, Any] | None:
         with self._lock:
-            row = self.one("SELECT * FROM jobs WHERE status='queued' AND run_after <= ? ORDER BY id LIMIT 1", (now_iso(),))
+            row = self.one("SELECT * FROM jobs WHERE status='queued' AND run_after <= ? ORDER BY priority DESC, id LIMIT 1", (now_iso(),))
             if not row:
                 return None
             self.x("UPDATE jobs SET status='running', attempts=attempts+1, started_at=? WHERE id=?", (now_iso(), row["id"]))

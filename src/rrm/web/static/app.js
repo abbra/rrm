@@ -54,7 +54,7 @@ const muted = (t) => h('span', { class: 'muted' }, t);
 
 const STATUS_CLS = {
   pending: 'warn', approved: 'info', published: 'ok', dropped: '', failed: 'bad',
-  queued: 'info', running: 'warn', done: 'ok', ignored: '', rejected: 'bad',
+  queued: 'info', running: 'warn', done: 'ok', cancelled: '', ignored: '', rejected: 'bad',
 };
 const statusBadge = (s) => badge(s, STATUS_CLS[s] || '');
 
@@ -859,11 +859,21 @@ async function viewJobs(q) {
     ? table(['ID', 'Project', 'Kind', 'Ref', 'Status', 'Attempts', 'Error', 'Created', 'Finished', ''], d.items.map((j) => [
       h('a', { href: `#/job/${j.id}` }, `#${j.id}`), j.project_slug, j.kind, j.ref, statusBadge(j.status), j.attempts,
       h('span', { title: j.error }, (j.error || '').slice(0, 80)), when(j.created_at), when(j.finished_at),
-      j.status === 'failed' && btn('Retry', async () => {
-        await api('POST', `/api/jobs/${j.id}/retry`);
-        toast(`Job #${j.id} requeued`, 'ok');
-        await route();
-      }, 'small'),
+      h('span', null,
+        (j.status === 'failed' || j.status === 'cancelled') && btn('Retry', async () => {
+          await api('POST', `/api/jobs/${j.id}/retry`);
+          toast(`Job #${j.id} requeued`, 'ok');
+          await route();
+        }, 'small'),
+        j.status === 'queued' && btn(j.priority > 0 ? 'Normal' : 'Run next', async () => {
+          await api('POST', `/api/jobs/${j.id}/priority`, { priority: j.priority > 0 ? 0 : 10 });
+          await route();
+        }, 'small'),
+        j.status === 'queued' && btn('Cancel', async () => {
+          await api('POST', `/api/jobs/${j.id}/cancel`);
+          toast(`Job #${j.id} cancelled`, 'ok');
+          await route();
+        }, 'small')),
     ]), 'No jobs.')
     : tab === 'events' ? eventRows(d.items, true)
     : table([allBox, 'Received', 'Project', 'Event', 'Outcome', 'HTTP', 'Reason', 'Delivery', 'From', 'Bytes', ''], d.items.map((x) => [
@@ -884,7 +894,7 @@ async function viewJobs(q) {
       h('a', { href: '#/jobs?tab=events', 'aria-current': tab === 'events' ? 'page' : null }, 'Events'),
       h('a', { href: '#/jobs?tab=deliveries', 'aria-current': tab === 'deliveries' ? 'page' : null }, 'Deliveries')),
     h('div', { class: 'filters' },
-      tab === 'jobs' && h('label', null, 'Status', sel([['', 'All'], 'queued', 'running', 'done', 'failed'], status,
+      tab === 'jobs' && h('label', null, 'Status', sel([['', 'All'], 'queued', 'running', 'done', 'failed', 'cancelled'], status,
         { onchange: (e) => go('jobs', { tab, status: e.target.value, project, q: search }) })),
       tab === 'deliveries' && h('label', null, 'Outcome', sel([['', 'All'], 'queued', 'ignored', 'duplicate', 'rejected'], outcome,
         { onchange: (e) => go('jobs', { tab, outcome: e.target.value, project }) })),

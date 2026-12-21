@@ -219,6 +219,8 @@ class App:
         r("GET", "/api/jobs", self.jobs_list)
         r("GET", r"/api/jobs/(\d+)", self.job_detail)
         r("POST", r"/api/jobs/(\d+)/retry", self.job_retry)
+        r("POST", r"/api/jobs/(\d+)/cancel", self.job_cancel)
+        r("POST", r"/api/jobs/(\d+)/priority", self.job_priority)
         r("GET", "/api/events", self.events_list)
         r("GET", "/api/deliveries", self.deliveries_list)
         r("POST", r"/api/deliveries/(\d+)/redeliver", self.redeliver)
@@ -531,7 +533,7 @@ class App:
     def jobs_list(self, c: "Request") -> dict[str, Any]:
         where, params = self._filters(c, search=("x.ref", "x.kind", "x.error"))
         page = self._page("jobs", where, params, c,
-                          "x.id, x.project_id, x.kind, x.ref, x.status, x.attempts, x.error, x.created_at, x.started_at, "
+                          "x.id, x.project_id, x.kind, x.ref, x.status, x.priority, x.attempts, x.error, x.created_at, x.started_at, "
                           "x.finished_at, (SELECT slug FROM projects WHERE id = x.project_id) AS project_slug", "x.id DESC")
         return page
 
@@ -547,12 +549,31 @@ class App:
 
     def job_retry(self, c: "Request", jid: str) -> dict[str, Any]:
         cur = self.db.x("UPDATE jobs SET status='queued', attempts=0, error='', run_after=?, finished_at='' "
-                        "WHERE id=? AND status='failed'", (now_iso(), int(jid)))
+                        "WHERE id=? AND status IN ('failed','cancelled')", (now_iso(), int(jid)))
         if not cur.rowcount:
-            raise ApiError(409, "only failed jobs can be retried")
+            raise ApiError(409, "only failed or cancelled jobs can be retried")
         self.db.audit(c.user["username"], "job_retry", jid)
         return self.db.one("SELECT id, project_id, kind, ref, status, attempts, error, created_at, started_at, finished_at "
                            "FROM jobs WHERE id=?", (int(jid),)) or {}
+
+    def job_cancel(self, c: "Request", jid: str) -> dict[str, Any]:
+        # shortcut: a running job cannot be interrupted (handlers are synchronous); cancel it before it starts
+        cur = self.db.x("UPDATE jobs SET status='cancelled', finished_at=?, error='cancelled by ' || ? "
+                        "WHERE id=? AND status='queued'", (now_iso(), c.user["username"], int(jid)))
+        if not cur.rowcount:
+            raise ApiError(409, "only queued jobs can be cancelled")
+        self.db.audit(c.user["username"], "job_cancel", jid)
+        return {"id": int(jid), "status": "cancelled"}
+
+    def job_priority(self, c: "Request", jid: str) -> dict[str, Any]:
+        prio = c.json().get("priority")
+        if isinstance(prio, bool) or not isinstance(prio, int) or not -100 <= prio <= 100:
+            raise ApiError(400, "priority must be an integer between -100 and 100")
+        cur = self.db.x("UPDATE jobs SET priority=? WHERE id=? AND status='queued'", (prio, int(jid)))
+        if not cur.rowcount:
+            raise ApiError(409, "only queued jobs can be reprioritised")
+        self.db.audit(c.user["username"], "job_priority", f"{jid} priority={prio}")
+        return {"id": int(jid), "priority": prio}
 
     def audit_list(self, c: "Request") -> dict[str, Any]:
         where, params = _search(c.query.get("q", ""), ("x.actor", "x.action", "x.detail"))

@@ -12,7 +12,7 @@ from typing import Any
 
 from .db import OUTBOX_STATUSES, WebDB
 
-JOB_STATUSES = ("queued", "running", "done", "failed")
+JOB_STATUSES = ("queued", "running", "done", "failed", "cancelled")
 WEBHOOK_OUTCOMES = ("queued", "ignored", "duplicate", "rejected")
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 

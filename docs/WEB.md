@@ -168,3 +168,7 @@ If a new push arrives while a PR review is running (or retrying), the older revi
 ### PR memory
 
 With `pr_memory` (default on) a PR review comment also lists the issues the PR says it closes (`fixes #N`, `closes #N`, `resolves #N`) and up to three earlier PRs of the project whose title and description are at least `duplicate_threshold` similar (same lexical measure as issue duplicates). Both lists are also stored in the queue item's detail.
+
+### Job control
+
+Admins can cancel a *queued* job (status `cancelled`; a running job cannot be interrupted and finishes normally), move a queued job to the front with "Run next" (`POST /api/jobs/<id>/priority`, integer -100..100, higher runs first, default 0), and retry failed or cancelled jobs. All three are audited.
