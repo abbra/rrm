@@ -3221,3 +3221,19 @@ def test_pr_label_rules_label_the_pr_when_its_review_is_published(web: Harness) 
     web.req("POST", f"/api/outbox/{item['id']}/approve")
     web.drain()
     assert ("pr_labels", ("31", ["area/auth"])) in web.adapter.calls
+
+
+def test_release_notes_draft_groups_published_prs_by_label_and_skips_unpublished(web: Harness) -> None:
+    p = make_project(web, pr_label_rules=["area/auth:src/auth/*"])
+    for n in (41, 42):
+        web.hook(p, "pull_request", pr_payload(n), f"rn{n}")
+    web.drain()
+    items = web.req("GET", "/api/outbox?status=pending")[1]["items"]
+    first = next(i for i in items if i["target_ref"] == "41")
+    web.req("POST", f"/api/outbox/{first['id']}/approve")  # #42 stays pending
+    web.drain()
+    status, notes = web.req("GET", f"/api/projects/{p['id']}/release-notes?days=7")
+    assert status == 200 and notes["count"] == 1
+    assert "## area/auth" in notes["markdown"] and "(#41)" in notes["markdown"] and "#42" not in notes["markdown"]
+    web.db.x("UPDATE outbox SET published_at = ?", (_ago(30),))
+    assert web.req("GET", f"/api/projects/{p['id']}/release-notes?days=7")[1]["count"] == 0  # outside the period
