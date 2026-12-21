@@ -513,3 +513,15 @@ def test_file_text_at_the_pr_head_on_github_gitlab_and_forgejo(mock: MockForge) 
     assert any(r["path"].endswith("ref=abc") for r in mock.requests)  # asked for the head commit, not the default branch
     mock.responses[("GET", "/api/v3/repos/o/r/contents/bin.dat")] = "a\0b"
     assert adapter("github", mock, "o/r").fetch_file("3", "bin.dat") is None  # binary
+
+
+def test_pull_requests_are_labelled_on_github_gitlab_and_forgejo_but_not_bitbucket(mock: MockForge) -> None:
+    from rrm.forges import ForgeUnsupported
+
+    mock.responses.update({("POST", "/api/v3/repos/o/r/issues/3/labels"): [], ("POST", "/api/v1/repos/o/r/issues/3/labels"): [],
+                           ("PUT", "/api/v4/projects/o%2Fr/merge_requests/3"): {}})
+    for forge in ("github", "forgejo", "gitlab"):
+        assert adapter(forge, mock, "o/r").add_pr_labels("3", ["a", "b"])["labels"] == ["a", "b"]
+    assert {"labels": ["a", "b"]} in [s[2] for s in mock.sent()] and {"add_labels": "a,b"} in [s[2] for s in mock.sent()]
+    with pytest.raises(ForgeUnsupported):
+        adapter("bitbucket", mock, "o/r").add_pr_labels("3", ["a"])

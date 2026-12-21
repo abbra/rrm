@@ -91,6 +91,10 @@ class FakeAdapter:
         self.calls.append(("labels", (issue_id, labels)))
         return {}
 
+    def add_pr_labels(self, pr_id, labels):
+        self.calls.append(("pr_labels", (pr_id, labels)))
+        return {}
+
     def close_issue(self, issue_id):
         self.calls.append(("close", issue_id))
         return {}
@@ -3201,3 +3205,19 @@ def test_a_second_model_that_disagrees_removes_findings_and_holds_the_item(web: 
     d = json.loads(item["detail_json"])
     assert d["findings"] == [] and d["unconfirmed"] and item["verdict"] != "request_changes"  # approve is downgraded to comment unless allowed
     assert item["status"] == "pending"  # a disagreement is never auto-published
+
+
+def test_pr_label_rules_label_the_pr_when_its_review_is_published(web: Harness) -> None:
+    from rrm.web.policy import normalize_policy, pr_labels
+
+    assert pr_labels(["area/auth:src/auth/*", "area/docs:docs/*|*.md", "area/auth:x"], ["src/auth/a.py", "README.md"]) == ["area/auth", "area/docs"]
+    with pytest.raises(ValueError, match="label:glob"):
+        normalize_policy({"pr_label_rules": ["nolabel"]})
+    p = make_project(web, pr_label_rules=["area/auth:src/auth/*", "area/docs:docs/*"])
+    web.hook(p, "pull_request", pr_payload(31), "lab1")
+    web.drain()
+    item = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
+    assert item["labels"] == ["area/auth"]
+    web.req("POST", f"/api/outbox/{item['id']}/approve")
+    web.drain()
+    assert ("pr_labels", ("31", ["area/auth"])) in web.adapter.calls
