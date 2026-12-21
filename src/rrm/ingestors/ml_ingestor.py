@@ -143,7 +143,10 @@ def ingest_hyperkitty_json(
     """Ingest a HyperKitty / Mailman JSON export (list of email dicts or {'results': [...]})."""
     path = Path(json_path)
     raw = json.loads(path.read_text(encoding="utf-8"))
-    items: list[dict[str, Any]] = raw.get("results", raw) if isinstance(raw, dict) else raw
+    if isinstance(raw, dict):
+        items: list[dict[str, Any]] = raw.get("results") or [raw]
+    else:
+        items = raw
     lname = list_name or path.stem
     records: list[MailingListMessage] = []
     for item in items:
