@@ -133,3 +133,29 @@ def test_federated_merge_across_deployments(tmp_path: Path) -> None:
         assert note.severity == "high"
         assert set(note.topics) == {"auth", "storage"}
         assert len(note.evidence) == 2
+
+
+def test_merge_preserves_contributor_stats(tmp_path: Path) -> None:
+    cfg_a = RRMConfig(data_dir=tmp_path / "a", project_id="demo", origin_id="a")
+    cfg_b = RRMConfig(data_dir=tmp_path / "b", project_id="demo", origin_id="b")
+    with StoreBundle(cfg_a) as a:
+        a.contributors.record_review_outcome(
+            author_email="alice@example.com",
+            author_name="Alice",
+            submission_id="pr-1",
+            topics=["storage"],
+            findings=[],
+        )
+        a.contributors.conn.execute(
+            "UPDATE contributors SET total_submissions = 3, total_findings = 6"
+        )
+        a.contributors.conn.commit()
+
+    with StoreBundle(cfg_b) as b:
+        b.contributors.ensure_contributor(email="alice@example.com", name="Alice")
+        merge_database(b, cfg_a.db_path("contributors"))
+        prof = b.contributors.get_profile("alice@example.com")
+        assert prof is not None
+        assert prof.total_submissions == 3
+        assert prof.total_findings == 6
+        assert "storage" in prof.expertise_topics
