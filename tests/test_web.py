@@ -1817,3 +1817,51 @@ def test_gitlab_and_bitbucket_comments_parse_to_the_same_command() -> None:
     issue_note = parse_event("gitlab", {}, j.dumps({"object_kind": "note", "object_attributes": {
         "noteable_type": "Issue", "note": "/rrm review"}}).encode())
     assert issue_note.kind == "other"
+
+
+def test_bug_report_missing_details_gets_a_needs_info_comment(web: Harness) -> None:
+    p = make_project(web, ask_missing_info=True)
+    web.hook(p, "issues", issue_payload(1, "App crashes on start", "It just breaks.", "2026-12-01T10:00:00+00:00"), "m1")
+    web.hook(p, "issues", issue_payload(2, "Add dark mode", "Would be nice.", "2026-12-01T11:00:00+00:00"), "m2")
+    web.drain()
+    items = web.req("GET", "/api/outbox?status=pending")[1]["items"]
+    assert [i["target_ref"] for i in items] == ["1"]  # the feature request is not nagged
+    full = web.req("GET", f"/api/outbox/{items[0]['id']}")[1]
+    assert "needs-info" in full["labels"] and "steps to reproduce" in full["body"] and "the version" in full["body"]
+    assert full["detail"]["missing_info"]
+
+
+def test_complete_bug_report_is_not_asked_for_more(web: Harness) -> None:
+    p = make_project(web, ask_missing_info=True)
+    body = "Version 2.3.1. Steps: run `app start` twice.\n```\nTraceback (most recent call last):\nKeyError: 'x'\n```"
+    web.hook(p, "issues", issue_payload(1, "Crash on second start", body, "2026-12-01T10:00:00+00:00"), "m1")
+    web.drain()
+    assert web.req("GET", "/api/outbox?status=all")[1]["total"] == 0
+
+
+def test_label_vocabulary_restricts_model_suggestions() -> None:
+    from rrm.llm.base import LLMClient, LLMResponse
+    from rrm.models import ForumItem
+    from rrm.web.triage import triage_issue
+
+    class Stub(LLMClient):
+        model_name = "stub"
+
+        def chat(self, messages, **kw):  # type: ignore[no-untyped-def]
+            self.system = messages[0]["content"]
+            return LLMResponse(content='{"duplicate_of":"","confidence":0,"labels":["Bug","wontfix","docs"],"summary":"s"}')
+
+    def item(i: str, title: str) -> ForumItem:
+        return ForumItem(source_kind="github_issue", external_id=i, title=title, author="a", status="open",
+                         created_at="2026-01-0%sT00:00:00+00:00" % i, updated_at="", url="", body="b", labels=[], topics=[])
+
+    class Bundle:
+        def fanout_search(self, *a, **k):  # type: ignore[no-untyped-def]
+            return [item("1", "crash on start")]
+
+    stub = Stub()
+    res = triage_issue(Bundle(), stub, item("2", "crash on start"), threshold=0.9, use_topic_labels=False,  # type: ignore[arg-type]
+                       vocabulary=["bug", "docs"])
+    assert res.suggested_labels == ["bug", "docs"] and "bug, docs" in stub.system
+    free = triage_issue(Bundle(), stub, item("2", "crash on start"), threshold=0.9, use_topic_labels=False)  # type: ignore[arg-type]
+    assert free.suggested_labels == ["Bug", "wontfix", "docs"]
