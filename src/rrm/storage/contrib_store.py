@@ -244,6 +244,7 @@ class ContributorStore(SQLiteBaseStore):
         topics: list[str],
         findings: list[ReviewFinding],
         observations: list[dict[str, Any]] | None = None,
+        already_reviewed: bool = False,
     ) -> str:
         cid = self.ensure_contributor(email=author_email, name=author_name)
         now = utc_now_iso()

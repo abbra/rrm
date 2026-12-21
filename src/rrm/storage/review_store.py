@@ -146,6 +146,14 @@ class ReviewStore(SQLiteBaseStore):
         self.touch_updated()
         self.conn.commit()
 
+    def has_review_for_submission(self, submission_id: str) -> bool:
+        """True when a review is already persisted for this submission (re-review guard)."""
+        row = self.conn.execute(
+            "SELECT 1 FROM reviews WHERE submission_id = ? LIMIT 1",
+            (submission_id,),
+        ).fetchone()
+        return row is not None
+
     def save_review(self, sub: Submission, review: ReviewRecord) -> None:
         self.upsert_submission(sub)
         now = utc_now_iso()

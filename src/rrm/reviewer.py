@@ -189,6 +189,7 @@ class ReviewEngine:
         )
 
         if persist:
+            already_reviewed = self.bundle.reviews.has_review_for_submission(submission.submission_id)
             self.bundle.reviews.save_review(submission, record)
             self.bundle.contributors.record_review_outcome(
                 author_email=submission.author_email,
