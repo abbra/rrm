@@ -419,3 +419,74 @@ def test_metrics_escape_label_values(web: Harness) -> None:
     c.inc('we"ird\\slug\n', "queued")  # a deleted project's slug could contain anything that was once valid
     text = render(web.db, c)
     assert 'project="we\\"ird\\\\slug\\n"' in text
+
+
+def _ago(days: int) -> str:
+    from datetime import datetime, timedelta, timezone
+
+    return (datetime.now(timezone.utc) - timedelta(days=days)).replace(microsecond=0).isoformat()
+
+
+def _seed_history(db: WebDB, pid: int) -> None:
+    """One old and one fresh row of every kind, plus old rows that must never be purged."""
+    for i, age in enumerate((100, 1)):
+        db.x("INSERT INTO events(project_id, delivery_id, kind, status, received_at) VALUES (?,?,?,?,?)",
+             (pid, f"e{i}", "pull_request", "queued", _ago(age)))
+        db.x("INSERT INTO deliveries(project_id, delivery_id, outcome, http_status, received_at) VALUES (?,?,?,?,?)",
+             (pid, f"e{i}", "queued", 200, _ago(age)))
+        db.x("INSERT INTO jobs(project_id, kind, status, run_after, created_at, finished_at) VALUES (?,?,?,?,?,?)",
+             (pid, "review_pr", "done", _ago(age), _ago(age), _ago(age)))
+        db.x("INSERT INTO audit(at, actor, action) VALUES (?,?,?)", (_ago(age * 5), "admin", f"act{i}"))  # 500d / 5d
+    # old but unfinished work is kept whatever its age
+    db.x("INSERT INTO jobs(project_id, kind, status, run_after, created_at) VALUES (?,?,?,?,?)", (pid, "review_pr", "queued", _ago(100), _ago(100)))
+    db.x("INSERT INTO jobs(project_id, kind, status, run_after, created_at, finished_at) VALUES (?,?,?,?,?,?)",
+         (pid, "review_pr", "failed", _ago(100), _ago(100), _ago(100)))
+    for status, field in (("published", "published_at"), ("dropped", "decided_at")):
+        for age in (100, 1):
+            db.x(f"INSERT INTO outbox(project_id, kind, target_ref, body, status, created_at, {field}) VALUES (?,?,?,?,?,?,?)",
+                 (pid, "pr_review", str(age), "b", status, _ago(age), _ago(age)))
+    for status in ("pending", "approved", "failed"):
+        db.x("INSERT INTO outbox(project_id, kind, target_ref, body, status, created_at) VALUES (?,?,?,?,?,?)",
+             (pid, "pr_review", "old", "b", status, _ago(100)))
+
+
+def _counts(db: WebDB) -> dict[str, int]:
+    return {t: db.q(f"SELECT COUNT(*) n FROM {t}")[0]["n"] for t in ("events", "deliveries", "jobs", "outbox", "audit")}
+
+
+def test_purge_removes_only_old_finished_rows(tmp_path: Path) -> None:
+    db = WebDB(tmp_path / "web.db")
+    pid = db.save_project({"slug": "demo", "forge": "github", "repo": "a/b"}, None)
+    _seed_history(db, pid)
+    assert _counts(db) == {"events": 2, "deliveries": 2, "jobs": 4, "outbox": 7, "audit": 2}
+
+    n = db.purge(retention_days=30, audit_retention_days=0)  # audit kept forever
+    assert (n["events"], n["deliveries"], n["jobs"], n["outbox"]) == (1, 1, 2, 2)
+    assert _counts(db) == {"events": 1, "deliveries": 1, "jobs": 2, "outbox": 5, "audit": 2}
+    # the queued job and the old pending/approved/failed outbox items survive
+    assert {r["status"] for r in db.q("SELECT status FROM outbox WHERE created_at < ?", (_ago(50),))} == {"pending", "approved", "failed"}
+    assert db.one("SELECT 1 FROM jobs WHERE status='queued'")
+
+    assert db.purge(retention_days=0, audit_retention_days=30)["audit"] == 1  # only the 500-day-old entry
+    assert [r["action"] for r in db.q("SELECT action FROM audit")] == ["act1"]
+    assert db.purge(0, 0).keys() == {"sessions"}  # zero disables everything but expired sessions
+    db.close()
+
+
+def test_worker_cleanup_runs_on_schedule_and_audits(tmp_path: Path) -> None:
+    db = WebDB(tmp_path / "web.db")
+    pid = db.save_project({"slug": "demo", "forge": "github", "repo": "a/b"}, None)
+    _seed_history(db, pid)
+    w = Worker(db, tmp_path, retention_days=30, audit_retention_days=365, cleanup_interval=3600)
+    w._maybe_cleanup()
+    assert _counts(db)["jobs"] == 2
+    entry = db.q("SELECT actor, detail FROM audit WHERE action='retention_cleanup'")[0]
+    assert entry["actor"] == "system" and "jobs=2" in entry["detail"]
+    db.x("INSERT INTO events(project_id, delivery_id, kind, status, received_at) VALUES (?,?,?,?,?)",
+         (pid, "late", "pull_request", "queued", _ago(100)))
+    w._maybe_cleanup()  # within the interval: no second run
+    assert db.one("SELECT 1 FROM events WHERE delivery_id='late'")
+    w._next_cleanup = 0.0
+    w._maybe_cleanup()
+    assert not db.one("SELECT 1 FROM events WHERE delivery_id='late'")
+    db.close()
