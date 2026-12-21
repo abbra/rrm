@@ -137,6 +137,12 @@ def format_review_markdown(record: ReviewRecord) -> str:
     return "\n".join(lines)
 
 
+def _inline_fallback(comments: list[dict[str, Any]]) -> str:
+    """Line comments the forge refused, folded into the review body so nothing is lost."""
+    lines = "\n".join(f"- `{c['path']}:{c['line']}`: {c['body']}" for c in comments)
+    return f"\n\n**Line comments** (could not be attached to the diff):\n{lines}"
+
+
 class ForgeAdapter:
     """Base interface for GitHub (`gh`), GitLab (`glab`), and Forgejo (`fj`) integrations."""
 
@@ -170,6 +176,10 @@ class ForgeAdapter:
 
     def post_review_body(self, pr_id: str, body: str, verdict: str = "comment") -> dict[str, Any]:
         raise NotImplementedError
+
+    def post_review_inline(self, pr_id: str, body: str, verdict: str, comments: list[dict[str, Any]]) -> dict[str, Any]:
+        """Post a review with line comments (`path`, `line`, `body`). Forges without support get the plain review."""
+        return self.post_review_body(pr_id, body, verdict)
 
     # Issue write operations (used by the web backend; REST only, token-authenticated).
     def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
@@ -369,6 +379,19 @@ class GitHubForgeAdapter(ForgeAdapter):
         )
         return {"forge": "github", "via": "rest", "pr_id": pr_id, "id": res.get("id")}
 
+    def post_review_inline(self, pr_id: str, body: str, verdict: str, comments: list[dict[str, Any]]) -> dict[str, Any]:
+        if not (comments and self.repo and self.token):
+            return self.post_review_body(pr_id, body, verdict)
+        event = {"approve": "APPROVE", "request_changes": "REQUEST_CHANGES"}.get(verdict, "COMMENT")
+        payload = {"body": body, "event": event,
+                   "comments": [{"path": c["path"], "line": c["line"], "side": "RIGHT", "body": c["body"]} for c in comments]}
+        try:  # the review is atomic: one comment on a line GitHub rejects fails them all
+            res = _http_json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/reviews", self._api_headers(),
+                             method="POST", payload=payload)
+        except urllib.error.HTTPError:
+            return {**self.post_review_body(pr_id, body + _inline_fallback(comments), verdict), "inline_fallback": True}
+        return {"forge": "github", "via": "rest", "pr_id": pr_id, "id": res.get("id"), "inline": len(comments)}
+
     def _issue_api(self, issue_id: str, suffix: str = "") -> str:
         base_api = self._api_base()
         return f"{base_api}/repos/{self.repo}/issues/{issue_id}{suffix}"
@@ -524,6 +547,28 @@ class GitLabForgeAdapter(ForgeAdapter):
             payload={"body": body},
         )
         return {"forge": "gitlab", "via": "rest", "pr_id": pr_id, "id": res.get("id")}
+
+    def post_review_inline(self, pr_id: str, body: str, verdict: str, comments: list[dict[str, Any]]) -> dict[str, Any]:
+        if not (comments and self.repo and self.token):
+            return self.post_review_body(pr_id, body, verdict)
+        proj = urllib.parse.quote(self.repo, safe="")
+        mr = f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}"
+        try:
+            versions = _http_json(f"{mr}/versions", self._api_headers())
+        except urllib.error.HTTPError:
+            versions = []
+        if not versions:
+            return self.post_review_body(pr_id, body + _inline_fallback(comments), verdict)
+        v, failed = versions[0], []
+        for c in comments:  # discussions are independent, so one bad position loses only that comment
+            pos = {"position_type": "text", "base_sha": v["base_commit_sha"], "head_sha": v["head_commit_sha"],
+                   "start_sha": v["start_commit_sha"], "new_path": c["path"], "old_path": c["path"], "new_line": c["line"]}
+            try:
+                _http_json(f"{mr}/discussions", self._api_headers(), method="POST", payload={"body": c["body"], "position": pos})
+            except urllib.error.HTTPError:
+                failed.append(c)
+        res = self.post_review_body(pr_id, body + (_inline_fallback(failed) if failed else ""), verdict)
+        return {**res, "inline": len(comments) - len(failed), "inline_failed": len(failed)}
 
     def _issue_api(self, issue_id: str, suffix: str = "") -> str:
         proj = urllib.parse.quote(self.repo, safe="")
@@ -734,6 +779,19 @@ class ForgejoForgeAdapter(ForgeAdapter):
         )
         return {"forge": "forgejo", "via": "rest", "pr_id": pr_id, "id": res.get("id")}
 
+    def post_review_inline(self, pr_id: str, body: str, verdict: str, comments: list[dict[str, Any]]) -> dict[str, Any]:
+        if not (comments and self.repo and self.token):
+            return self.post_review_body(pr_id, body, verdict)
+        event = {"approve": "APPROVED", "request_changes": "REQUEST_CHANGES"}.get(verdict, "COMMENT")
+        payload = {"body": body, "event": event,
+                   "comments": [{"path": c["path"], "new_position": c["line"], "body": c["body"]} for c in comments]}
+        try:
+            res = _http_json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/reviews", self._api_headers(),
+                             method="POST", payload=payload)
+        except urllib.error.HTTPError:
+            return {**self.post_review_body(pr_id, body + _inline_fallback(comments), verdict), "inline_fallback": True}
+        return {"forge": "forgejo", "via": "rest", "pr_id": pr_id, "id": res.get("id"), "inline": len(comments)}
+
     def _issue_api(self, issue_id: str, suffix: str = "") -> str:
         return f"{self._api_base()}/repos/{self.repo}/issues/{issue_id}{suffix}"
 
@@ -851,6 +909,17 @@ class BitbucketForgeAdapter(ForgeAdapter):
         res = _http_json(f"{self._api_base()}/repositories/{self.repo}/pullrequests/{pr_id}/comments",
                          self._api_headers(), method="POST", payload={"content": {"raw": body}})
         return {"forge": "bitbucket", "via": "rest", "pr_id": pr_id, "id": res.get("id")}
+
+    def post_review_inline(self, pr_id: str, body: str, verdict: str, comments: list[dict[str, Any]]) -> dict[str, Any]:
+        failed: list[dict[str, Any]] = []
+        for c in comments:
+            try:
+                _http_json(f"{self._api_base()}/repositories/{self.repo}/pullrequests/{pr_id}/comments", self._api_headers(),
+                           method="POST", payload={"content": {"raw": c["body"]}, "inline": {"path": c["path"], "to": c["line"]}})
+            except urllib.error.HTTPError:
+                failed.append(c)
+        res = self.post_review_body(pr_id, body + (_inline_fallback(failed) if failed else ""), verdict)
+        return {**res, "inline": len(comments) - len(failed), "inline_failed": len(failed)}
 
     def _issue_api(self, issue_id: str, suffix: str = "") -> str:
         return f"{self._api_base()}/repositories/{self.repo}/issues/{issue_id}{suffix}"

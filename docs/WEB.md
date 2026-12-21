@@ -216,3 +216,7 @@ On the queue page: `j`/`k` move between items, `x` selects, `Enter` opens detail
 ### Compose and CI
 
 `deploy/compose.yaml` builds the image and runs it with a named volume, daily backups (7 kept) and the first admin taken from `$RRM_ADMIN_PASSWORD`: `RRM_ADMIN_PASSWORD=… docker compose -f deploy/compose.yaml up -d`. `.github/workflows/test.yml` runs the suite on Python 3.11–3.13 plus a syntax check of `app.js`.
+
+## Inline review comments
+
+With `inline_comments` on (default), findings that name a file and a line the diff shows are published as line comments: GitHub and Forgejo get one review with all comments, GitLab one discussion per comment (positioned from the MR's latest version), Bitbucket one inline comment each. The review text still lists every finding. If a forge refuses a comment, it is added to the review text under "Line comments" instead of being lost (GitHub/Forgejo reviews are atomic, so one refusal moves them all). The built-in heuristic reviewer now reports the line of its match. The CLI/`gh`-only path (no token) posts the plain review. Comments are stored in the queue item's `detail.inline` so you can see what will be sent.

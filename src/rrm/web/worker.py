@@ -22,6 +22,7 @@ from . import backup
 from .db import MAX_ATTEMPTS, WebDB, now_iso
 from .metrics import TimedLLM, Timings
 from .notify import Notifier
+from .inline import inline_comments
 from .routing import linked_issues, memory_note, reviewers_note, similar_prs, suggest_reviewers
 from .policy import effective_verdict, matches_any, should_auto_publish
 from .triage import issue_to_forum_item, triage_comment, triage_issue
@@ -324,7 +325,8 @@ class Worker:
             project, job, "pr_review", job["ref"], verdict=verdict, body=format_review_markdown(record) + memory_note(issues, related) + reviewers_note(suggested),
             title=submission.title, url=submission.url,
             detail={"review_id": record.review_id, "summary": record.summary,
-                    "findings": [dataclasses.asdict(f) for f in record.findings], "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related},
+                    "findings": [dataclasses.asdict(f) for f in record.findings], "inline": inline_comments(record.findings, submission.diff_text) if policy["inline_comments"] else [],
+                    "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related},
             auto=should_auto_publish(policy, "pr_review", verdict=verdict, findings=len(record.findings), paths=files),
         )
         return ""
@@ -409,7 +411,11 @@ class Worker:
                 ref = item["target_ref"]
                 if item["kind"] == "pr_review":
                     if "review" not in done:
-                        result["review"] = adapter.post_review_body(ref, item["body"], item["verdict"])
+                        inline = [c for c in (item["detail"] or {}).get("inline", []) if c["finding_id"] not in (item["detail"] or {}).get("dismissed", [])]
+                        if inline:
+                            result["review"] = adapter.post_review_inline(ref, item["body"], item["verdict"], inline)
+                        else:
+                            result["review"] = adapter.post_review_body(ref, item["body"], item["verdict"])
                         done.append("review")
                 else:  # each step is recorded so a retry after a partial failure never double-comments
                     if item["body"].strip() and "comment" not in done:

@@ -64,6 +64,25 @@ RULES = [
 ]
 
 
+_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)")
+
+
+def _new_line_at(section: str, offset: int) -> int | None:
+    """New-file line number of the diff line containing `offset`, or None before the first hunk or on a removed line."""
+    line, pos = None, 0
+    for raw in section.splitlines(keepends=True):
+        end = pos + len(raw)
+        if m := _HUNK.match(raw):
+            line = int(m.group(1))
+        elif line is not None and not raw.startswith(("---", "+++", "\\")):
+            if pos <= offset < end:
+                return None if raw.startswith("-") else line
+            if not raw.startswith("-"):
+                line += 1
+        pos = end
+    return None
+
+
 class HeuristicClient(LLMClient):
     """Offline reviewer that also demonstrates tool-calling when tools are advertised."""
 
@@ -117,14 +136,15 @@ class HeuristicClient(LLMClient):
 
         for fpath, section in file_sections:
             for regex, sev, cat, pkey, msg, sugg in RULES:
-                if regex.search(section):
+                hit = regex.search(section)
+                if hit:
                     findings.append(
                         {
                             "severity": sev,
                             "category": cat,
                             "pattern_key": pkey,
                             "file_path": fpath,
-                            "line": None,
+                            "line": _new_line_at(section, hit.start()),
                             "message": msg,
                             "suggestion": sugg,
                             "evidence_refs": [],
