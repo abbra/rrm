@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, last_used_at TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    created_at TEXT NOT NULL, expires_at TEXT NOT NULL);
+    created_at TEXT NOT NULL, expires_at TEXT NOT NULL, ip TEXT NOT NULL DEFAULT '', agent TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS projects (
     id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, forge TEXT NOT NULL,
     repo TEXT NOT NULL, host TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,
@@ -136,6 +136,9 @@ class WebDB:
             self.conn.execute("ALTER TABLE channels ADD COLUMN secret TEXT NOT NULL DEFAULT ''")
         if "job_id" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(events)")}:  # pre-redeliver-failed DBs
             self.conn.execute("ALTER TABLE events ADD COLUMN job_id INTEGER")
+        if "ip" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(sessions)")}:
+            self.conn.execute("ALTER TABLE sessions ADD COLUMN ip TEXT NOT NULL DEFAULT ''")
+            self.conn.execute("ALTER TABLE sessions ADD COLUMN agent TEXT NOT NULL DEFAULT ''")
         if "priority" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(jobs)")}:
             self.conn.execute("ALTER TABLE jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
         if "payload" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(deliveries)")}:  # pre-redeliver DBs
@@ -268,12 +271,12 @@ class WebDB:
             raise ValueError("cannot demote the last admin")
         self.x("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
 
-    def new_session(self, user_id: int) -> str:
+    def new_session(self, user_id: int, ip: str = "", agent: str = "") -> str:
         token = secrets.token_urlsafe(32)
         now = datetime.now(timezone.utc)
         self.x("DELETE FROM sessions WHERE expires_at < ?", (now.isoformat(),))
-        self.x("INSERT INTO sessions(token_hash, user_id, created_at, expires_at) VALUES (?,?,?,?)",
-               (_token_hash(token), user_id, now.isoformat(), (now + SESSION_TTL).isoformat()))
+        self.x("INSERT INTO sessions(token_hash, user_id, created_at, expires_at, ip, agent) VALUES (?,?,?,?,?,?)",
+               (_token_hash(token), user_id, now.isoformat(), (now + SESSION_TTL).isoformat(), ip, agent[:200]))
         return token
 
     def session_user(self, token: str) -> dict[str, Any] | None:
@@ -375,6 +378,20 @@ class WebDB:
         if row:
             self.x("UPDATE api_tokens SET last_used_at = ? WHERE id = ?", (now_iso(), row["token_id"]))
         return row
+
+    def list_sessions(self, user_id: int, current_token: str) -> list[dict[str, Any]]:
+        cur = _token_hash(current_token)
+        rows = self.q("SELECT rowid AS id, token_hash, created_at, expires_at, ip, agent FROM sessions "
+                      "WHERE user_id = ? AND expires_at > ? ORDER BY rowid DESC", (user_id, now_iso()))
+        for r in rows:
+            r["current"] = r.pop("token_hash") == cur
+        return rows
+
+    def revoke_session(self, user_id: int, session_id: int) -> bool:
+        return self.x("DELETE FROM sessions WHERE rowid = ? AND user_id = ?", (session_id, user_id)).rowcount > 0
+
+    def revoke_other_sessions(self, user_id: int, current_token: str) -> int:
+        return self.x("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?", (user_id, _token_hash(current_token))).rowcount
 
     def end_session(self, token: str) -> None:
         self.x("DELETE FROM sessions WHERE token_hash = ?", (_token_hash(token),))

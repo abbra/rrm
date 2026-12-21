@@ -243,6 +243,9 @@ class App:
         r("POST", "/api/me/totp/disable", self.totp_disable)
         r("GET", "/api/me/tokens", self.tokens_list)
         r("POST", "/api/me/tokens", self.token_create)
+        r("GET", "/api/me/sessions", self.sessions_list)
+        r("POST", "/api/me/sessions/revoke-others", self.sessions_revoke_others)
+        r("DELETE", r"/api/me/sessions/(\d+)", self.session_revoke)
         r("DELETE", r"/api/me/tokens/(\d+)", self.token_delete)
         r("POST", "/api/users", self.user_create)
         r("DELETE", r"/api/users/(\d+)", self.user_delete)
@@ -281,7 +284,7 @@ class App:
                 "username": c.user["username"] if c.user else "", "role": c.user["role"] if c.user else "", "public_url": self.public_url}
 
     def _login_response(self, c: "Request", user: dict[str, Any]) -> dict[str, Any]:
-        token = self.db.new_session(user["id"])
+        token = self.db.new_session(user["id"], c.ip, c.headers.get("User-Agent", ""))
         flags = "; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800" + ("; Secure" if self.secure_cookies else "")
         c.set_cookie = f"{COOKIE}={token}{flags}"
         return {"ok": True, "username": user["username"]}
@@ -373,6 +376,23 @@ class App:
         if not self.db.delete_api_token(c.user["id"], int(tid)):
             raise ApiError(404, "token not found")
         self.db.audit(c.user["username"], "token_delete", tid)
+        return {"ok": True}
+
+    def sessions_list(self, c: "Request") -> dict[str, Any]:
+        self._session_only(c)
+        return {"items": self.db.list_sessions(c.user["id"], c.cookie_token)}
+
+    def sessions_revoke_others(self, c: "Request") -> dict[str, Any]:
+        self._session_only(c)
+        n = self.db.revoke_other_sessions(c.user["id"], c.cookie_token)
+        self.db.audit(c.user["username"], "sessions_revoke_others", str(n))
+        return {"revoked": n}
+
+    def session_revoke(self, c: "Request", sid: str) -> dict[str, Any]:
+        self._session_only(c)
+        if not self.db.revoke_session(c.user["id"], int(sid)):
+            raise ApiError(404, "session not found")
+        self.db.audit(c.user["username"], "session_revoke", sid)
         return {"ok": True}
 
     def logout(self, c: "Request") -> dict[str, Any]:

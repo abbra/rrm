@@ -192,3 +192,7 @@ A failed delivery (network error, timeout, 5xx, 429/408) is retried after 5 s, 3
 ### OpenAPI
 
 `GET /api/openapi.json` (no login) returns an OpenAPI 3.0 description generated from the server's route table: every path and method, path parameters, whether a session cookie or API token is required, and the least role (`x-required-role`). Request and response bodies are not schematised; they are described in this document.
+
+### Sessions
+
+Settings → Security lists your signed-in sessions (start time, address, browser, expiry). You can sign out any one of them or all others; you cannot touch other users' sessions. These endpoints (`/api/me/sessions`) are session-only like the rest of `/api/me`, and ending sessions is audited.

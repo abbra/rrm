@@ -957,7 +957,7 @@ async function viewUsers() {
 }
 
 async function securityPanel() {
-  const [tf, tk] = await Promise.all([api('GET', '/api/me/totp'), api('GET', '/api/me/tokens')]);
+  const [tf, tk, ss] = await Promise.all([api('GET', '/api/me/totp'), api('GET', '/api/me/tokens'), api('GET', '/api/me/sessions')]);
   const parts = [h('h2', null, 'Security')];
   if (tf.enabled) {
     const pw = inp('password', '', { autocomplete: 'current-password' });
@@ -988,6 +988,17 @@ async function securityPanel() {
         await api('DELETE', `/api/me/tokens/${t.id}`);
         await route();
       }, 'danger')])));
+  parts.push(h('h3', null, 'Signed-in sessions'),
+    table(['Started', 'Address', 'Browser', 'Expires', ''], ss.items.map((s) => [when(s.created_at), s.ip, h('span', { title: s.agent }, s.agent.slice(0, 60)), when(s.expires_at),
+      s.current ? badge('this one', 'ok') : btn('Sign out', async () => {
+        await api('DELETE', `/api/me/sessions/${s.id}`);
+        await route();
+      }, 'danger')])),
+    ss.items.length > 1 && btn('Sign out all other sessions', async () => {
+      const r = await api('POST', '/api/me/sessions/revoke-others');
+      toast(`${r.revoked} session(s) ended`, 'ok');
+      await route();
+    }, 'danger'));
   const name = inp('text', '', { placeholder: 'token name' });
   parts.push(h('div', { class: 'fields' }, field('New token', name)), btn('Create token', async () => {
     const r = await api('POST', '/api/me/tokens', { name: name.value });
