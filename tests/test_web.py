@@ -1224,3 +1224,31 @@ def test_bitbucket_webhook_and_gitea_alias(web: Harness) -> None:
     issue = {"issue": {"id": 8, "title": "x", "state": "resolved", "reporter": {"nickname": "b"}, "content": {"raw": ""}}}
     assert send("issue:updated", issue, "u2")[0] == 200
     assert [j["kind"] for j in web.db.q("SELECT kind FROM jobs ORDER BY id")][-1] == "ingest_issue"
+
+
+def test_metrics_job_and_llm_durations(web: Harness) -> None:
+    from rrm.web.metrics import TimedLLM
+
+    web.app.metrics_token = "s3cret"
+    p = make_project(web)
+    web.hook(p, "pull_request", pr_payload(), "d1")
+    web.drain()
+    _, m, _ = scrape(web)
+    assert m['rrm_job_duration_seconds_count{project="demo",kind="review_pr",outcome="done"}'] == 1
+    assert m['rrm_job_duration_seconds_sum{project="demo",kind="review_pr",outcome="done"}'] >= 0
+
+    class Boom:
+        model_name = "m"
+
+        def chat(self, *a: Any, **k: Any) -> str:
+            if k.get("fail"):
+                raise RuntimeError("down")
+            return "ok"
+
+    llm = TimedLLM(Boom(), web.worker.timings, "demo")
+    assert llm.chat([]) == "ok" and llm.model_name == "m"
+    with pytest.raises(RuntimeError):
+        llm.chat([], fail=True)
+    _, m, _ = scrape(web)
+    assert m['rrm_llm_call_duration_seconds_count{project="demo",outcome="ok"}'] >= 1
+    assert m['rrm_llm_call_duration_seconds_count{project="demo",outcome="error"}'] == 1
