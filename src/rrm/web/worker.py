@@ -20,7 +20,7 @@ from ..models import ForumItem, ReviewFinding, Submission
 from ..reviewer import ReviewEngine
 from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
-from . import backup
+from . import backup, repoctx
 from .db import MAX_ATTEMPTS, WebDB, now_iso
 from .metrics import TimedLLM, Timings
 from .notify import Notifier
@@ -483,10 +483,11 @@ class Worker:
             failing = [c["name"] for c in ci if c["state"] == "failure"]
             if failing:
                 guidelines = (guidelines + "\n\n" if guidelines else "") + "These CI checks fail on this PR: " + ", ".join(failing) + ". Take that into account."
+        context = repoctx.build(project_adapter(project), job["ref"], files, policy["repo_context_bytes"]) if policy["repo_context"] and not mail_in else ""
         with StoreBundle(cfg) as bundle:
             record = ReviewEngine(bundle, self._llm(project)).review(
                 submission, mode=policy["review_mode"], window_days=policy["window_days"],
-                guidelines=guidelines, chunk=policy["chunk_large_diffs"])
+                guidelines=guidelines, chunk=policy["chunk_large_diffs"], context=context)
             suggested = (suggest_reviewers(bundle, submission, exclude=policy["ignore_authors"], limit=policy["suggest_reviewers"])
                          if policy["suggest_reviewers"] else [])
             issues = linked_issues(submission) if policy["pr_memory"] or policy["check_linked_issues"] else []

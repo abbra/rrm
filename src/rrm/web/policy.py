@@ -49,6 +49,8 @@ DEFAULT_POLICY: dict[str, Any] = {
     "daily_llm_calls": None,  # None: unlimited; else LLM calls per UTC day, then jobs wait for midnight
     "daily_llm_tokens": None,
     "sla_hours": 0,
+    "repo_context": False,  # also show the model the changed files as they are at the PR head (and likely test files)
+    "repo_context_bytes": 24000,
     "llm_price_in": 0.0,
     "llm_price_out": 0.0,
     "daily_llm_cost": None,
@@ -76,7 +78,7 @@ DEFAULT_POLICY: dict[str, Any] = {
 }
 
 _BOOLS = ("review_prs", "review_on_update", "triage_issues", "skip_draft_prs", "triage_labels", "labels_from_history",
-          "comment_on_non_duplicates", "dry_run", "pr_memory", "assign_reviewers", "check_linked_issues", "require_linked_issue", "ci_context", "patch_hygiene", "require_signoff", "incremental_review", "inline_comments", "chunk_large_diffs", "review_commands", "ask_missing_info")
+          "comment_on_non_duplicates", "dry_run", "pr_memory", "assign_reviewers", "check_linked_issues", "require_linked_issue", "ci_context", "patch_hygiene", "require_signoff", "incremental_review", "inline_comments", "chunk_large_diffs", "review_commands", "ask_missing_info", "repo_context")
 _ENUMS = {
     "review_mode": ("context", "tools", "hybrid"),
     "duplicate_action": ("comment", "comment_label", "comment_close"),
@@ -109,7 +111,7 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     for key, allowed in _ENUMS.items():
         if out[key] not in allowed:
             raise ValueError(f"policy.{key} must be one of {', '.join(allowed)}")
-    for key, lo, hi in (("window_days", 1, 3650), ("suggest_reviewers", 0, 10), ("max_diff_bytes", 1_000, 10_000_000), ("stale_days", 0, 3650), ("stale_close_days", 0, 3650), ("sync_hours", 0, 8760), ("poll_minutes", 0, 1440), ("sla_hours", 0, 8760)):
+    for key, lo, hi in (("window_days", 1, 3650), ("suggest_reviewers", 0, 10), ("max_diff_bytes", 1_000, 10_000_000), ("stale_days", 0, 3650), ("stale_close_days", 0, 3650), ("sync_hours", 0, 8760), ("poll_minutes", 0, 1440), ("sla_hours", 0, 8760), ("repo_context_bytes", 1000, 200000)):
         if isinstance(out[key], bool) or not isinstance(out[key], int) or not lo <= out[key] <= hi:
             raise ValueError(f"policy.{key} must be an integer between {lo} and {hi}")
     rd = out["retention_days"]

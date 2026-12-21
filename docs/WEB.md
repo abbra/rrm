@@ -412,3 +412,7 @@ Keyboard: skip link, focus moves to the page heading area on navigation, visible
 ## Load check
 
 `pytest tests/test_web.py -k webhook_burst` sends a burst of signed deliveries (each twice) from 8 threads against a real server and asserts that every PR got exactly one job and one result. `RRM_LOAD_N=1500` ran in about 17 s here (fake forge and heuristic reviewer, so this measures intake, queueing and the database, not LLM latency). It is a correctness check under concurrency, not a capacity plan; multi-process SQLite sharing is covered by `tests/test_multi_instance.py`.
+
+## Repository context
+
+With the policy switch `repo_context`, the review prompt also carries the changed files as they are at the PR head and, when they exist, conventional test files (`test_x.py`, `x_test.go`, `x.test.ts`, `x.spec.ts`, `tests/test_x.py`), up to `repo_context_bytes` characters (default 24 000), at most 8 changed files and 24 requests per review. Supported over REST on GitHub, GitLab and Forgejo/Gitea; other forges and mail submissions review the diff only. Unreadable, missing or binary files are skipped. The text is marked as untrusted in the prompt. Callers of changed functions are not searched for: only the files named in the diff and their likely tests.

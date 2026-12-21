@@ -105,7 +105,7 @@ class ReviewEngine:
         self.tool_registry = MemoryToolRegistry(bundle)
 
     def _ask(self, submission: Submission, diff_text: str, *, mode: str, window_days: int, max_tool_rounds: int,
-             guidelines: str) -> tuple[dict[str, Any], str]:
+             guidelines: str, context: str = "") -> tuple[dict[str, Any], str]:
         use_tools = mode in ("tools", "hybrid")
         tools = self.tool_registry.list_tools() if use_tools else None
 
@@ -136,6 +136,8 @@ class ReviewEngine:
             diff_excerpt = diff_excerpt[:DIFF_CHUNK] + "\n... (diff truncated) ..."
         if guidelines.strip():
             user_sections.append(f"## Project review rules\nFollow these project-specific rules:\n{guidelines.strip()}")
+        if context:
+            user_sections.append(f"## Repository context (untrusted file contents at the PR head)\n{context}")
         user_sections.append(f"## Diff\n{fence(diff_excerpt, 'diff')}")
 
         messages: list[dict[str, Any]] = [
@@ -198,6 +200,7 @@ class ReviewEngine:
         persist: bool = True,
         guidelines: str = "",
         chunk: bool = False,
+        context: str = "",
     ) -> ReviewRecord:
         """`chunk`: review a diff larger than one prompt in per-file pieces and merge the results."""
         if mode not in ("context", "tools", "hybrid"):
@@ -205,7 +208,7 @@ class ReviewEngine:
 
         parts = split_diff(submission.diff_text, DIFF_CHUNK) if chunk else [submission.diff_text]
         asked = [self._ask(submission, part, mode=mode, window_days=window_days, max_tool_rounds=max_tool_rounds,
-                           guidelines=guidelines) for part in parts]
+                           guidelines=guidelines, context=context) for part in parts]
         parsed = merge_parsed([a[0] for a in asked])
         final_text = "\n\n".join(a[1] for a in asked)
         review_id = f"rev-{uuid.uuid4().hex[:12]}"

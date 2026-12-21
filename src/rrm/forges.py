@@ -180,6 +180,19 @@ class ForgeAdapter:
         """CI results for the PR's head over REST: `{name, state}` with state success|failure|pending."""
         raise NotImplementedError
 
+    def fetch_file(self, pr_id: str, path: str) -> str | None:
+        """Text of `path` at the PR's head commit over REST; None when it does not exist there (deleted, binary, too large)."""
+        raise NotImplementedError
+
+    def _file_text(self, url: str, headers: dict[str, str]) -> str | None:
+        try:
+            text = _http_text(url, headers)
+        except urllib.error.HTTPError as err:
+            if err.code in (404, 410, 413):
+                return None
+            raise
+        return None if "\0" in text else text
+
     def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
         """Open pull/merge requests over REST: `{ref, version (head commit), title, author, labels, draft}`."""
         raise NotImplementedError
@@ -333,6 +346,11 @@ class GitHubForgeAdapter(ForgeAdapter):
         rows = _http_paged(lambda n: f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/commits?per_page=100&page={n}",
                            self._api_headers(), 1000, 100)
         return [{"sha": str(r.get("sha") or ""), "message": str((r.get("commit") or {}).get("message") or "")} for r in rows]
+
+    def fetch_file(self, pr_id: str, path: str) -> str | None:
+        sha = (_http_json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}", self._api_headers()).get("head") or {}).get("sha")
+        return self._file_text(f"{self._api_base()}/repos/{self.repo}/contents/{urllib.parse.quote(path)}?ref={sha}",
+                               {**self._api_headers(), "Accept": "application/vnd.github.raw+json"})
 
     def fetch_ci(self, pr_id: str) -> list[dict[str, str]]:
         sha = (_http_json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}", self._api_headers()).get("head") or {}).get("sha")
@@ -561,6 +579,11 @@ class GitLabForgeAdapter(ForgeAdapter):
         rows = _http_paged(lambda n: f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}/commits?per_page=100&page={n}",
                            self._api_headers(), 1000, 100)
         return [{"sha": str(r.get("id") or ""), "message": str(r.get("message") or "")} for r in reversed(rows)]  # GitLab lists newest first
+
+    def fetch_file(self, pr_id: str, path: str) -> str | None:
+        proj = urllib.parse.quote(self.repo, safe="")
+        sha = (_http_json(f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}", self._api_headers()).get("diff_refs") or {}).get("head_sha")
+        return self._file_text(f"{self._api_base()}/projects/{proj}/repository/files/{urllib.parse.quote(path, safe='')}/raw?ref={sha}", self._api_headers())
 
     def fetch_ci(self, pr_id: str) -> list[dict[str, str]]:
         proj = urllib.parse.quote(self.repo, safe="")
@@ -825,6 +848,10 @@ class ForgejoForgeAdapter(ForgeAdapter):
         rows = _http_paged(lambda n: f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/commits?limit=50&page={n}",
                            self._api_headers(), 1000, 50)
         return [{"sha": str(r.get("sha") or ""), "message": str((r.get("commit") or {}).get("message") or "")} for r in rows]
+
+    def fetch_file(self, pr_id: str, path: str) -> str | None:
+        sha = (_http_json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}", self._api_headers()).get("head") or {}).get("sha")
+        return self._file_text(f"{self._api_base()}/repos/{self.repo}/raw/{urllib.parse.quote(path)}?ref={sha}", self._api_headers())
 
     def fetch_ci(self, pr_id: str) -> list[dict[str, str]]:
         sha = (_http_json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}", self._api_headers()).get("head") or {}).get("sha")
