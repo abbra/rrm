@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import hashlib
 import hmac
 import json
@@ -35,6 +36,8 @@ CREATE TABLE IF NOT EXISTS api_tokens (
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     created_at TEXT NOT NULL, expires_at TEXT NOT NULL, ip TEXT NOT NULL DEFAULT '', agent TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS recovery_codes (
+    code_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS projects (
     id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, forge TEXT NOT NULL,
     repo TEXT NOT NULL, host TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,
@@ -344,10 +347,35 @@ class WebDB:
                (self._seal(secret), step, user_id))
         return True
 
+    RECOVERY_CODES = 10
+
+    @staticmethod
+    def _recovery_hash(code: str) -> str:
+        return _token_hash(code.strip().lower().replace("-", "").replace(" ", ""))  # high entropy, so a plain hash is enough
+
+    def new_recovery_codes(self, user_id: int) -> list[str]:
+        """Replace the user's single-use recovery codes; the plain codes are returned once and never stored."""
+        codes = [f"{secrets.token_hex(3)}-{secrets.token_hex(3)}" for _ in range(self.RECOVERY_CODES)]
+        with self._lock:
+            self.conn.execute("DELETE FROM recovery_codes WHERE user_id = ?", (user_id,))
+            self.conn.executemany("INSERT INTO recovery_codes(code_hash, user_id) VALUES (?,?)",
+                                  [(self._recovery_hash(c), user_id) for c in codes])
+            self.conn.commit()
+        return codes
+
+    def recovery_left(self, user_id: int) -> int:
+        return self.one("SELECT COUNT(*) n FROM recovery_codes WHERE user_id = ?", (user_id,))["n"]
+
+    def use_recovery_code(self, user_id: int, code: str) -> bool:
+        return self.x("DELETE FROM recovery_codes WHERE user_id = ? AND code_hash = ?",
+                      (user_id, self._recovery_hash(code))).rowcount > 0
+
     def totp_check(self, user: dict[str, Any], code: str) -> bool:
         """Verify a login code and burn its time step so it cannot be replayed."""
         from . import totp  # noqa: PLC0415
 
+        if not re.fullmatch(r"\s*\d{3}\s?\d{3}\s*", code):  # not shaped like an authenticator code: try a recovery code
+            return self.use_recovery_code(user["id"], code)
         with self._lock:
             last = self.one("SELECT totp_last FROM users WHERE id = ?", (user["id"],))["totp_last"]
             step = totp.verify(self.totp_secret(user), code, last)
@@ -357,6 +385,7 @@ class WebDB:
             return True
 
     def totp_disable(self, user_id: int) -> None:
+        self.x("DELETE FROM recovery_codes WHERE user_id = ?", (user_id,))
         self.x("UPDATE users SET totp_secret = '', totp_pending = '', totp_last = 0 WHERE id = ?", (user_id,))
 
     # ---- API tokens ----------------------------------------------------------------

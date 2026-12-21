@@ -961,7 +961,11 @@ async function securityPanel() {
   const parts = [h('h2', null, 'Security')];
   if (tf.enabled) {
     const pw = inp('password', '', { autocomplete: 'current-password' });
-    parts.push(h('p', null, 'Two-factor authentication is ', badge('on', 'ok')), field('Password', pw),
+    parts.push(h('p', null, 'Two-factor authentication is ', badge('on', 'ok'), ` · ${tf.recovery_left} recovery codes left`), field('Password', pw),
+      btn('New recovery codes', async () => {
+        const r = await api('POST', '/api/me/totp/recovery-codes', { password: pw.value });
+        showCodes(r.recovery_codes);
+      }),
       btn('Disable two-factor', async () => {
         await api('POST', '/api/me/totp/disable', { password: pw.value });
         toast('Two-factor disabled', 'ok');
@@ -974,13 +978,15 @@ async function securityPanel() {
       holder.replaceChildren(h('p', null, 'Add this key to your authenticator app, then enter the code it shows:'),
         h('code', null, t.secret), h('p', { class: 'muted' }, t.uri), field('Code', code),
         btn('Enable', async () => {
-          await api('POST', '/api/me/totp/enable', { code: code.value });
+          const r = await api('POST', '/api/me/totp/enable', { code: code.value });
           toast('Two-factor enabled', 'ok');
-          await route();
+          showCodes(r.recovery_codes);
         }, 'primary'));
     }));
   }
   const holder = h('div');
+  const showCodes = (codes) => holder.replaceChildren(h('p', null, 'Keep these recovery codes somewhere safe. Each works once if you lose your authenticator; they are not shown again:'),
+    h('pre', { class: 'joblog' }, codes.join('\n')));
   parts.push(holder, h('h3', null, 'API tokens'),
     h('p', { class: 'muted' }, 'Send as "Authorization: Bearer <token>". A token has your role.'),
     table(['Name', 'Created', 'Last used', ''], tk.items.map((t) => [t.name, when(t.created_at), t.last_used_at ? when(t.last_used_at) : 'never',

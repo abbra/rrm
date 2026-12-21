@@ -196,3 +196,7 @@ A failed delivery (network error, timeout, 5xx, 429/408) is retried after 5 s, 3
 ### Sessions
 
 Settings → Security lists your signed-in sessions (start time, address, browser, expiry). You can sign out any one of them or all others; you cannot touch other users' sessions. These endpoints (`/api/me/sessions`) are session-only like the rest of `/api/me`, and ending sessions is audited.
+
+### Recovery codes
+
+Enabling two-factor shows ten single-use recovery codes once (`xxxxxx-xxxxxx`). At login a recovery code goes in the same "code" field as an authenticator code and is consumed; failures count towards the same lockout. "New recovery codes" (password required) replaces the whole set; disabling two-factor deletes it. Only hashes are stored.

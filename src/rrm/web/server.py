@@ -241,6 +241,7 @@ class App:
         r("POST", "/api/me/totp/setup", self.totp_setup)
         r("POST", "/api/me/totp/enable", self.totp_enable)
         r("POST", "/api/me/totp/disable", self.totp_disable)
+        r("POST", "/api/me/totp/recovery-codes", self.totp_recovery)
         r("GET", "/api/me/tokens", self.tokens_list)
         r("POST", "/api/me/tokens", self.token_create)
         r("GET", "/api/me/sessions", self.sessions_list)
@@ -333,7 +334,7 @@ class App:
 
     def totp_status(self, c: "Request") -> dict[str, Any]:
         self._session_only(c)
-        return {"enabled": bool(c.user["totp_secret"])}
+        return {"enabled": bool(c.user["totp_secret"]), "recovery_left": self.db.recovery_left(c.user["id"])}
 
     def totp_setup(self, c: "Request") -> dict[str, Any]:
         self._session_only(c)
@@ -348,7 +349,16 @@ class App:
         if not self.db.totp_finish(c.user["id"], str(c.json().get("code", ""))):
             raise ApiError(400, "code does not match; check the authenticator and the clock")
         self.db.audit(c.user["username"], "totp_enable")
-        return {"ok": True}
+        return {"ok": True, "recovery_codes": self.db.new_recovery_codes(c.user["id"])}  # shown once
+
+    def totp_recovery(self, c: "Request") -> dict[str, Any]:
+        self._session_only(c)
+        if not c.user["totp_secret"]:
+            raise ApiError(409, "two-factor authentication is not enabled")
+        if not self.db.check_login(c.user["username"], str(c.json().get("password", ""))):
+            raise ApiError(403, "password is wrong")
+        self.db.audit(c.user["username"], "recovery_codes_regenerated")
+        return {"recovery_codes": self.db.new_recovery_codes(c.user["id"])}
 
     def totp_disable(self, c: "Request") -> dict[str, Any]:
         self._session_only(c)
