@@ -44,7 +44,8 @@ def _resolve_forge_adapter(args: argparse.Namespace, cfg: RRMConfig, *, role: st
     repo = getattr(args, "forge_repo", "") or (ep.repo if ep else "")
     host = getattr(args, "forge_host", "") or (ep.host if ep else "")
     remote = getattr(args, "forge_remote", "") or (ep.remote if ep else "")
-    no_cli = bool(getattr(args, "no_cli", False)) or (not ep.use_cli if ep and not getattr(args, "forge", None) else False)
+    # An explicit --forge flag must not override a configured --no-cli preference.
+    no_cli = bool(getattr(args, "no_cli", False)) or (ep is not None and not ep.use_cli)
     cwd_arg = getattr(args, "repo", "")
     cwd = cwd_arg if cwd_arg and cwd_arg != "." else None
     token = getattr(args, "forge_token", "") or getattr(args, "github_token", "") or ""
