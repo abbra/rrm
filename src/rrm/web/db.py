@@ -87,6 +87,10 @@ CREATE TABLE IF NOT EXISTS llm_usage (
     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, day TEXT NOT NULL,
     calls INTEGER NOT NULL DEFAULT 0, tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (project_id, day));
+CREATE TABLE IF NOT EXISTS project_members (
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, role TEXT NOT NULL,
+    PRIMARY KEY (project_id, user_id));
 CREATE TABLE IF NOT EXISTS instances (id TEXT PRIMARY KEY, beat REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS leases (name TEXT PRIMARY KEY, owner TEXT NOT NULL, until REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (
@@ -698,6 +702,27 @@ class WebDB:
         else:
             self.x("UPDATE outbox SET status='published', published_at=?, result_json=?, error='' WHERE id=?",
                    (now_iso(), json.dumps(result), item_id))
+
+    # ---- per-project roles -------------------------------------------------------------
+    def members(self, project_id: int) -> list[dict[str, Any]]:
+        return self.q("SELECT u.username, m.role FROM project_members m JOIN users u ON u.id = m.user_id "
+                      "WHERE m.project_id = ? ORDER BY u.username", (project_id,))
+
+    def member_roles(self, user_id: int) -> dict[int, str]:
+        return {r["project_id"]: r["role"] for r in self.q("SELECT project_id, role FROM project_members WHERE user_id=?", (user_id,))}
+
+    def set_member(self, project_id: int, username: str, role: str) -> None:
+        if role not in ROLES:
+            raise ValueError(f"role must be one of {', '.join(ROLES)}")
+        u = self.one("SELECT id FROM users WHERE username = ?", (username.strip(),))
+        if not u:
+            raise LookupError("no such user")
+        self.x("INSERT INTO project_members(project_id, user_id, role) VALUES (?,?,?) "
+               "ON CONFLICT(project_id, user_id) DO UPDATE SET role=excluded.role", (project_id, u["id"], role))
+
+    def remove_member(self, project_id: int, username: str) -> bool:
+        return bool(self.x("DELETE FROM project_members WHERE project_id=? AND user_id=(SELECT id FROM users WHERE username=?)",
+                           (project_id, username)).rowcount)
 
     # ---- LLM usage ---------------------------------------------------------------------
     def usage_add(self, project_id: int, tokens_in: int, tokens_out: int) -> None:

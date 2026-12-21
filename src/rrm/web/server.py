@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from ..storage.sync import StoreBundle
 from . import openapi
@@ -200,9 +200,9 @@ class App:
         r("POST", "/api/login", self.login, auth=False)
         r("POST", "/api/logout", self.logout)
         r("GET", "/api/dashboard", self.dashboard)
-        r("GET", "/api/projects", lambda c: {"items": [self.project_public(p, reveal=_is_admin(c)) for p in self.db.list_projects()]})
+        r("GET", "/api/projects", lambda c: {"items": [self.project_public(p, reveal=self._can(c, p["id"], "admin")) for p in self.db.list_projects()]})
         r("POST", "/api/projects", self.project_create)
-        r("GET", r"/api/projects/(\d+)", lambda c, pid: self.project_public(self._project(pid), reveal=_is_admin(c)))
+        r("GET", r"/api/projects/(\d+)", lambda c, pid: self.project_public(self._project(pid), reveal=self._can(c, int(pid), "admin")))
         r("PUT", r"/api/projects/(\d+)", self.project_update)
         r("DELETE", r"/api/projects/(\d+)", self.project_delete)
         r("POST", r"/api/projects/(\d+)/test", self.project_test)
@@ -216,6 +216,9 @@ class App:
         r("GET", r"/api/projects/(\d+)/memory", self.project_memory)
         r("GET", r"/api/projects/(\d+)/threshold", self.project_threshold)
         r("GET", r"/api/projects/(\d+)/usage", self.project_usage)
+        r("GET", r"/api/projects/(\d+)/members", lambda c, pid: {"items": self.db.members(self._project(pid)["id"]), "roles": list(ROLES)})
+        r("PUT", r"/api/projects/(\d+)/members", self.member_set)
+        r("DELETE", r"/api/projects/(\d+)/members/([^/]+)", self.member_remove)
         r("GET", "/api/outbox", self.outbox_list)
         r("POST", "/api/outbox/bulk", self.outbox_bulk)
         r("GET", r"/api/outbox/(\d+)", lambda c, i: self._outbox_public(self._outbox(i), True))
@@ -288,7 +291,8 @@ class App:
     # ---- auth -----------------------------------------------------------------------
     def session(self, c: "Request") -> dict[str, Any]:
         return {"authenticated": bool(c.user), "setup_required": bool(self.setup_token),
-                "username": c.user["username"] if c.user else "", "role": c.user["role"] if c.user else "", "public_url": self.public_url}
+                "username": c.user["username"] if c.user else "", "role": c.user["role"] if c.user else "", "public_url": self.public_url,
+                "memberships": self.db.member_roles(c.user["id"]) if c.user else {}}
 
     def _login_response(self, c: "Request", user: dict[str, Any]) -> dict[str, Any]:
         token = self.db.new_session(user["id"], c.ip, c.headers.get("User-Agent", ""))
@@ -695,6 +699,47 @@ class App:
         self.db.audit(c.user["username"], "enqueue", f"{p['slug']} {kind} #{ref}")
         return {"job_id": self.db.enqueue_job(p["id"], kind, ref)}
 
+    def _can(self, c: "Request", project_id: int, role: str) -> bool:
+        """The user's global role or their role on this project, whichever is higher, reaches `role`."""
+        have = max(ROLES.index(c.user["role"]), ROLES.index(self.db.member_roles(c.user["id"]).get(project_id, "viewer")))
+        return have >= ROLES.index(role)
+
+    def path_project(self, path: str) -> int | None:
+        """Project a request path belongs to, for scoped roles."""
+        m = re.match(r"/api/projects/(\d+)(?:/|$)", path)
+        if m:
+            return int(m.group(1))
+        m = re.match(r"/api/(outbox|jobs)/(\d+)(?:/|$)", path)
+        row = self.db.one(f"SELECT project_id FROM {m.group(1)} WHERE id = ?", (int(m.group(2)),)) if m else None
+        return row["project_id"] if row else None
+
+    def member_set(self, c: "Request", pid: str) -> dict[str, Any]:
+        p, b = self._project(pid), c.json()
+        try:
+            self.db.set_member(p["id"], str(b.get("username", "")), str(b.get("role", "")))
+        except LookupError:
+            raise ApiError(404, "no such user") from None
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        self.db.audit(c.user["username"], "member_set", f"{p['slug']} {b['username']} {b['role']}")
+        return {"items": self.db.members(p["id"])}
+
+    def member_remove(self, c: "Request", pid: str, username: str) -> dict[str, Any]:
+        p = self._project(pid)
+        if not self.db.remove_member(p["id"], unquote(username)):
+            raise ApiError(404, "not a member")
+        self.db.audit(c.user["username"], "member_remove", f"{p['slug']} {username}")
+        return {"items": self.db.members(p["id"])}
+
+    def scoped_ok(self, c: "Request", need: str) -> bool:
+        """A project role can lift the global one, except for deleting a project and creating one."""
+        if c.method == "DELETE" and re.fullmatch(r"/api/projects/\d+", c.path):
+            return False
+        if c.path == "/api/outbox/bulk":  # each item is checked in the handler
+            return any(ROLES.index(r) >= ROLES.index(need) for r in self.db.member_roles(c.user["id"]).values())
+        pid = self.path_project(c.path)
+        return pid is not None and self._can(c, pid, need)
+
     def project_usage(self, c: "Request", pid: str) -> dict[str, Any]:
         p = self._project(pid)
         return {"today": self.db.usage_today(p["id"]), "limits": {k: p["policy"][k] for k in ("daily_llm_calls", "daily_llm_tokens")},
@@ -838,6 +883,9 @@ class App:
         done = 0
         for i in ids[:200]:
             try:
+                row = self.db.one("SELECT project_id FROM outbox WHERE id=?", (i,))
+                if row and not self._can(c, row["project_id"], "approver"):
+                    continue
                 if action == "label":  # add labels to pending/failed items, keeping what is already there
                     item = self._outbox(str(i))
                     if item["status"] not in ("pending", "failed"):
@@ -1079,6 +1127,7 @@ def required_role(method: str, path: str) -> str:
 class Request:
     def __init__(self, handler: "Handler") -> None:
         self.h = handler
+        self.method = handler.command
         parsed = urlparse(handler.path)
         self.path = parsed.path
         self.query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
@@ -1164,7 +1213,7 @@ class Handler(BaseHTTPRequestHandler):
                     req.user = self.app.db.session_user(req.cookie_token) if req.path == "/api/session" else None
                 if req.user:
                     need = required_role(self.command, req.path)
-                    if ROLES.index(req.user["role"]) < ROLES.index(need):
+                    if ROLES.index(req.user["role"]) < ROLES.index(need) and not self.app.scoped_ok(req, need):
                         raise ApiError(403, f"requires the {need} role")
                 if self.command != "GET" and req.path.startswith("/api/") and req.headers.get("X-Requested-With") != "rrm" and not req.via_token:
                     raise ApiError(403, "missing X-Requested-With header")  # CSRF guard; SameSite=Strict is the first layer

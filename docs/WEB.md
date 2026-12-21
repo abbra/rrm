@@ -251,3 +251,7 @@ Several server processes may share one data directory (for example behind a load
 ## LLM usage budget
 
 Every LLM call is counted per project and UTC day (calls, and input/output tokens when the provider reports them: OpenAI-style, Anthropic and Ollama). `daily_llm_calls` and `daily_llm_tokens` cap a day; the check runs before each call, so one call can overshoot a token cap. A job that hits the cap is requeued for just after midnight UTC without using up a retry attempt, and its note says why. The project page shows today's usage and 30 days of history (`GET /api/projects/<id>/usage`); `/metrics` has `rrm_llm_calls_today` and `rrm_llm_tokens_today`. Heuristic (no-LLM) projects count calls only.
+
+## Project roles
+
+Besides the global role, a user can hold a role on one project (project page, "Project roles"; `GET/PUT /api/projects/<id>/members`, `DELETE /api/projects/<id>/members/<user>`). The higher of the two applies on that project: a global viewer who is `approver` there can approve and drop its queue items and use bulk actions on them; `admin` there can edit its policy, credentials, members, sync and redeliver, and sees its webhook secret. Reading stays global, and creating or deleting projects, users, channels and the audit log stay global-admin. API tokens carry the same scoped rights as their owner.

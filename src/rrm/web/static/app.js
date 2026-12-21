@@ -813,7 +813,7 @@ async function viewProject(id) {
 
   const root = h('div', null, h('p', null, h('a', { href: '#/projects' }, '← Projects')),
     h('h1', null, isNew ? 'New project' : (p.name || p.slug)), form);
-  if (!isNew) root.append(projectActions(p), usagePanel(p.id), thresholdPanel(p.id), memoryPanel(p.id));
+  if (!isNew) root.append(projectActions(p), membersPanel(p.id), usagePanel(p.id), thresholdPanel(p.id), memoryPanel(p.id));
   return root;
 }
 
@@ -875,6 +875,27 @@ async function confirmReplay(path, what, body = {}) {
   if (!d.would_replay) { toast('Nothing to redeliver.', 'ok'); return false; }
   const more = d.more || d.next_after ? ' (first batch; the rest follows in further batches)' : '';
   return confirm(`${what}\n\nThis would replay ${d.would_replay} deliver${d.would_replay === 1 ? 'y' : 'ies'}${more}.`);
+}
+
+function membersPanel(id) {
+  const out = h('div');
+  const paint = async () => {
+    const m = await api('GET', `/api/projects/${id}/members`);
+    const user = inp('text', '', { placeholder: 'username', 'aria-label': 'Username' });
+    const role = sel(m.roles, 'approver', { 'aria-label': 'Project role' });
+    out.replaceChildren(
+      h('p', { class: 'muted' }, 'A project role lifts a user on this project only (it never lowers their global role).'),
+      table(['User', 'Role', ''], m.items.map((x) => [x.username, x.role, btn('Remove', async () => {
+        await api('DELETE', `/api/projects/${id}/members/${encodeURIComponent(x.username)}`);
+        await paint();
+      }, 'danger small')]), 'No project-specific roles.'),
+      h('div', { class: 'row' }, user, role, btn('Set role', async () => {
+        await api('PUT', `/api/projects/${id}/members`, { username: user.value.trim(), role: role.value });
+        await paint();
+      }, 'small')));
+  };
+  paint().catch(() => out.replaceChildren(h('p', { class: 'error' }, 'Could not load members.')));
+  return h('section', { class: 'panel' }, h('h2', null, 'Project roles'), out);
 }
 
 function usagePanel(id) {
