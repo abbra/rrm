@@ -239,3 +239,7 @@ A comment whose first line is `/rrm review` on a pull/merge request queues a fre
 
 - `label_vocabulary`: when set, labels suggested by the model must come from this list (matched case-insensitively; others are dropped, and the prompt names the list).
 - `ask_missing_info`: bug-like issues (bug/crash/error wording or a `bug` label) are checked for a version, steps to reproduce and error output, with plain pattern checks that need no LLM. If something is missing, the triage comment asks for it and `needs_info_label` is added. Complete reports and non-bugs are left alone.
+
+## Duplicate threshold tuning
+
+The project page sweeps thresholds 0.30–0.95 against what admins did with earlier triage results: approved duplicates (including hand-corrected ones) are positives, dropped duplicate flags are false positives, approved non-duplicates are negatives; auto-published items are ignored. With at least 10 such results containing both kinds, the best-F1 threshold (highest on ties) is suggested and can be applied in one click. `GET /api/projects/<id>/threshold`.

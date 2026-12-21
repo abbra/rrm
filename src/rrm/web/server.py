@@ -33,6 +33,7 @@ from .metrics import CONTENT_TYPE, WebhookCounters, render as render_metrics
 from .webhooks import WebhookError, delivery_meta, replay_headers
 from .notify import EVENTS, KINDS, validate_target
 from .triage import TriageResult, triage_comment
+from .tuning import tune
 from .worker import Worker, project_adapter, project_config
 
 log = logging.getLogger("rrm.web")
@@ -213,6 +214,7 @@ class App:
         r("POST", r"/api/projects/(\d+)/redeliver-failed", self.redeliver_failed)
         r("POST", r"/api/projects/(\d+)/redeliver-ignored", self.redeliver_ignored)
         r("GET", r"/api/projects/(\d+)/memory", self.project_memory)
+        r("GET", r"/api/projects/(\d+)/threshold", self.project_threshold)
         r("GET", "/api/outbox", self.outbox_list)
         r("POST", "/api/outbox/bulk", self.outbox_bulk)
         r("GET", r"/api/outbox/(\d+)", lambda c, i: self._outbox_public(self._outbox(i), True))
@@ -691,6 +693,12 @@ class App:
             raise ApiError(400, "kind must be review_pr|triage_issue and ref a number")
         self.db.audit(c.user["username"], "enqueue", f"{p['slug']} {kind} #{ref}")
         return {"job_id": self.db.enqueue_job(p["id"], kind, ref)}
+
+    def project_threshold(self, c: "Request", pid: str) -> dict[str, Any]:
+        p = self._project(pid)
+        rows = self.db.q("SELECT * FROM outbox WHERE project_id=? AND kind='issue_triage' AND status NOT IN ('pending') "
+                         "ORDER BY id DESC LIMIT 2000", (p["id"],))
+        return tune([self.db.outbox_row(r) for r in rows], p["policy"]["duplicate_threshold"])
 
     def project_memory(self, c: "Request", pid: str) -> dict[str, Any]:
         p = self._project(pid)

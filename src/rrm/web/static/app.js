@@ -811,7 +811,7 @@ async function viewProject(id) {
 
   const root = h('div', null, h('p', null, h('a', { href: '#/projects' }, '← Projects')),
     h('h1', null, isNew ? 'New project' : (p.name || p.slug)), form);
-  if (!isNew) root.append(projectActions(p), memoryPanel(p.id));
+  if (!isNew) root.append(projectActions(p), thresholdPanel(p.id), memoryPanel(p.id));
   return root;
 }
 
@@ -873,6 +873,27 @@ async function confirmReplay(path, what, body = {}) {
   if (!d.would_replay) { toast('Nothing to redeliver.', 'ok'); return false; }
   const more = d.more || d.next_after ? ' (first batch; the rest follows in further batches)' : '';
   return confirm(`${what}\n\nThis would replay ${d.would_replay} deliver${d.would_replay === 1 ? 'y' : 'ies'}${more}.`);
+}
+
+function thresholdPanel(id) {
+  const out = h('div');
+  const paint = async () => {
+    const t = await api('GET', `/api/projects/${id}/threshold`);
+    out.replaceChildren(
+      h('p', { class: 'muted' }, `${t.samples} reviewed triage results (${t.duplicates} duplicates). Current threshold: ${t.current}.`),
+      t.note && h('p', null, t.note),
+      t.suggested != null && h('div', { class: 'row' },
+        h('span', { class: 'grow' }, `Suggested threshold: ${t.suggested}`),
+        t.suggested !== t.current && btn('Apply', async () => {
+          await api('PUT', `/api/projects/${id}`, { policy: { duplicate_threshold: t.suggested } });
+          toast('Threshold updated; reload the policy form to see it', 'ok');
+          await paint();
+        }, 'primary small')),
+      table(['Threshold', 'Precision', 'Recall', 'F1'], t.samples ? t.sweep.map((x) => [x.threshold, x.precision, x.recall, x.f1]) : [], 'No data yet.'));
+  };
+  paint().catch(() => out.replaceChildren(h('p', { class: 'error' }, 'Could not load tuning data.')));
+  return h('section', { class: 'panel' },
+    h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Duplicate threshold tuning'), btn('Refresh', paint, 'small')), out);
 }
 
 function memoryPanel(id) {
