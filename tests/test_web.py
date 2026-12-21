@@ -3143,3 +3143,19 @@ def test_sarif_upload_is_signed_and_reaches_the_prompt_only_for_changed_files(we
     web.hook(p, "pull_request", pr_payload(9), "sa1")
     web.drain()
     assert "src/auth/session.py:12 [error] E1: unused variable" in seen[-1] and "elsewhere" not in seen[-1]
+
+
+def test_suggested_changes_rule_is_added_to_the_prompt_only_when_enabled(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm.reviewer import ReviewEngine
+
+    seen: list[str] = []
+    real = ReviewEngine.review
+    monkeypatch.setattr(ReviewEngine, "review", lambda self, *a, **kw: (seen.append(kw.get("guidelines", "")), real(self, *a, **kw))[1])
+    p = make_project(web, suggested_changes=True)
+    web.hook(p, "pull_request", pr_payload(11), "sg1")
+    web.drain()
+    assert "```suggestion" in seen[-1]
+    assert web.req("PUT", f"/api/projects/{p['id']}", {"policy": {"suggested_changes": False}})[0] == 200
+    web.hook(p, "pull_request", pr_payload(12), "sg2")
+    web.drain()
+    assert "```suggestion" not in seen[-1]

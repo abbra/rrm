@@ -75,3 +75,19 @@ def test_without_comments_or_a_token_the_plain_review_is_posted(mock: MockForge)
     mock.responses[("POST", "/api/v3/repos/acme/demo/pulls/7/reviews")] = {"id": 5}
     adapter("github", mock, "acme/demo").post_review_inline("7", "body", "comment", [])
     assert "comments" not in mock.sent()[-1][2]
+
+
+def test_suggestion_fence_starts_its_own_line_on_a_line_comment_and_is_plain_code_in_the_body() -> None:
+    from rrm.forges import format_review_markdown
+    from rrm.models import ReviewFinding, ReviewRecord
+
+    sugg = "use a constant ```suggestion\n    return 1\n```"
+    body = inline_comments([finding("a.py", 11, suggestion=sugg)], DIFF)[0]["body"]
+    assert "\n```suggestion\n    return 1\n```" in body  # a forge applies the fence only when it starts a line
+
+    f = ReviewFinding(finding_id="f", submission_id="s", review_id="r", severity="high", category="style", pattern_key="k",
+                      file_path="a.py", line=11, message="m", suggestion=sugg)
+    rec = ReviewRecord(review_id="r", submission_id="s", created_at="t", mode="hybrid", model="m", verdict="comment", summary="s",
+                       findings=[f])
+    md = format_review_markdown(rec)
+    assert "```" not in md and "`return 1`" in md  # the body cannot apply a suggestion, so it shows plain code
