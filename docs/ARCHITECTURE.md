@@ -63,13 +63,13 @@ Each knowledge domain lives in its own SQLite file under a data directory (defau
 Every database includes a `meta` table (`schema_version`, `db_type`, `project_id`, `origin_id`, `updated_at`) and every record tracks `origin_id` and `updated_at`.
 
 Two sharing modes are supported:
-1. **Merge/Sync (`rrm db merge <source.db>`)**: Uses SQLite `ATTACH DATABASE` and idempotent upserts on natural keys to merge another deployment's database of the same `db_type` into the local store. For `contributors.db`, recurring note occurrence counts and evidence references are union-merged rather than blindly overwritten.
-2. **Read-Only External Stores**: Queries can fan out across local + additional read-only DB paths configured per source type.
+1. **Merge/Sync (`rrm db merge <source.db>`)**: Merges another deployment's database of the same `db_type` into the local store using idempotent upserts on natural keys (row-by-row, not `ATTACH DATABASE`). For `contributors.db`, recurring note occurrence counts and evidence references are union-merged, and contributor totals/expertise are carried over rather than reset.
+2. **Read-Only External Stores**: `config.shared_dbs` maps each source type to extra read-only DB paths; `StoreBundle.fanout_search`/`fanout_by_id` query the local store plus those paths and merge the results (used by the context builder).
 
 ## 4. Topic Classification & Trend Engine
 
 Topics represent subsystems, components, or cross-cutting themes (e.g., `auth`, `storage`, `api`, `docs`, `ci`).
-- Rules can be explicitly defined in `.rrm/topics.json` (path globs, keyword/tag regexes).
+- Rules can be explicitly defined in the deployment `config.json` under `topic_rules` (path prefixes, keywords).
 - When no rule matches, topics are automatically inferred from top-level directory prefixes (e.g., `src/<pkg>/...` or `<topdir>/...`), `[tag]` prefixes in commit/email subjects, and issue/forum labels.
 
 `TrendAnalyzer` computes:
@@ -107,14 +107,15 @@ The system supplies memory to LLMs in two complementary ways:
      - Relevant historical evidence (FTS5 matches from git commits, mailing list threads, forum/issue discussions, and past reviews)
 2. **Advertised Tool Set (`rrm tools` & `rrm mcp-serve`)**:
    - Exposes read-only query tools with JSON schemas compatible with OpenAI function calling, Anthropic tool use, and MCP (Model Context Protocol over stdio):
-     - `get_contributor_notes(author)`
-     - `get_topic_trends(topic, window_days)`
-     - `get_project_trends(window_days)`
-     - `search_git_history(query, path_prefix, limit)`
-     - `search_mailing_lists(query, list_name, limit)`
-     - `search_forums(query, source_kind, limit)`
-     - `search_past_reviews(query, author, limit)`
-     - `get_file_history(file_path, limit)`
+   - `get_contributor_notes(author)`
+   - `get_topic_trends(topic, window_days)`
+   - `get_project_trends(window_days)`
+   - `search_git_history(query, path_prefix, limit)`
+   - `search_mailing_lists(query, list_name, limit)`
+   - `search_forums(query, source_kind, limit)`
+   - `get_issue_by_id(issue_id, source_kind)`
+   - `search_past_reviews(query, author, limit)`
+   - `get_file_history(file_path, limit)`
 
 ## 7. Built-in LLM Review Runner
 
