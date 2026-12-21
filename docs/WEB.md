@@ -243,3 +243,7 @@ A comment whose first line is `/rrm review` on a pull/merge request queues a fre
 ## Duplicate threshold tuning
 
 The project page sweeps thresholds 0.30–0.95 against what admins did with earlier triage results: approved duplicates (including hand-corrected ones) are positives, dropped duplicate flags are false positives, approved non-duplicates are negatives; auto-published items are ignored. With at least 10 such results containing both kinds, the best-F1 threshold (highest on ties) is suggested and can be applied in one click. `GET /api/projects/<id>/threshold`.
+
+## Running several instances
+
+Several server processes may share one data directory (for example behind a load balancer). Claims are atomic across processes; each instance heartbeats every 10 s, and work claimed by an instance silent for 30 s is returned to the queue (a clean shutdown releases its claims at once). Retention, backups, issue syncs and stale nudges run on one instance per interval (a lease). Per-process state is not shared: the `/metrics` webhook counters, the in-memory live-update stream (other instances' writes show up on the next poll) and the rate-limit counters. Keep the data directory on a local filesystem: SQLite WAL does not work over NFS.

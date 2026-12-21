@@ -10,6 +10,7 @@ import os
 import secrets
 import sqlite3
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -82,6 +83,8 @@ CREATE TABLE IF NOT EXISTS channels (
     events_json TEXT NOT NULL, project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
     enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, secret TEXT NOT NULL DEFAULT '',
     last_at TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS instances (id TEXT PRIMARY KEY, beat REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS leases (name TEXT PRIMARY KEY, owner TEXT NOT NULL, until REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY, at TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '');
 """
@@ -118,6 +121,7 @@ class WebDB:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fresh = not self.path.exists()
+        self.instance = secrets.token_hex(6)
         self._lock = threading.RLock()
         self._changed, self._version = threading.Condition(), 0
         self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
@@ -142,6 +146,9 @@ class WebDB:
         if "ip" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(sessions)")}:
             self.conn.execute("ALTER TABLE sessions ADD COLUMN ip TEXT NOT NULL DEFAULT ''")
             self.conn.execute("ALTER TABLE sessions ADD COLUMN agent TEXT NOT NULL DEFAULT ''")
+        for table in ("jobs", "outbox"):  # pre-multi-instance DBs: no owner, treated as orphaned after a restart
+            if "owner" not in {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN owner TEXT NOT NULL DEFAULT ''")
         if "priority" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(jobs)")}:
             self.conn.execute("ALTER TABLE jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
         if "payload" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(deliveries)")}:  # pre-redeliver DBs
@@ -592,14 +599,16 @@ class WebDB:
             ).lastrowid  # type: ignore[return-value]
 
     def claim_job(self) -> dict[str, Any] | None:
-        with self._lock:
+        # The status guard in the UPDATE makes the claim atomic across processes sharing the file, not just threads.
+        while True:
             row = self.one("SELECT * FROM jobs WHERE status='queued' AND run_after <= ? ORDER BY priority DESC, id LIMIT 1", (now_iso(),))
             if not row:
                 return None
-            self.x("UPDATE jobs SET status='running', attempts=attempts+1, started_at=? WHERE id=?", (now_iso(), row["id"]))
-            row["payload"] = json.loads(row.pop("payload_json"))
-            row["attempts"] += 1
-            return row
+            if self.x("UPDATE jobs SET status='running', attempts=attempts+1, started_at=?, owner=? WHERE id=? AND status='queued'",
+                      (now_iso(), self.instance, row["id"])).rowcount:
+                row["payload"] = json.loads(row.pop("payload_json"))
+                row["attempts"] += 1
+                return row
 
     def finish_job(self, job_id: int, error: str = "", *, retry_in: int | None = None) -> None:
         if error and retry_in is not None:
@@ -622,8 +631,6 @@ class WebDB:
     def job_logs(self, job_id: int) -> list[dict[str, Any]]:
         return self.q("SELECT ts, level, msg FROM job_logs WHERE job_id=? ORDER BY id", (job_id,))
 
-    def reset_running_jobs(self) -> None:
-        self.x("UPDATE jobs SET status='queued' WHERE status='running'")
 
     # ---- outbox ------------------------------------------------------------------
     @staticmethod
@@ -667,12 +674,13 @@ class WebDB:
         return self.get_outbox(item_id)  # type: ignore[return-value]
 
     def claim_approved(self) -> dict[str, Any] | None:
-        with self._lock:
+        while True:
             row = self.one("SELECT id FROM outbox WHERE status='approved' ORDER BY id LIMIT 1")
             if not row:
                 return None
-            self.x("UPDATE outbox SET status='publishing' WHERE id=?", (row["id"],))
-            return self.get_outbox(row["id"])
+            if self.x("UPDATE outbox SET status='publishing', owner=? WHERE id=? AND status='approved'",
+                      (self.instance, row["id"])).rowcount:
+                return self.get_outbox(row["id"])
 
     def finish_outbox(self, item_id: int, *, result: Any, error: str = "") -> None:
         if error:
@@ -682,5 +690,30 @@ class WebDB:
             self.x("UPDATE outbox SET status='published', published_at=?, result_json=?, error='' WHERE id=?",
                    (now_iso(), json.dumps(result), item_id))
 
-    def reset_publishing(self) -> None:
-        self.x("UPDATE outbox SET status='approved' WHERE status='publishing'")
+    # ---- several instances on one data directory ---------------------------------------
+    INSTANCE_TTL = 30.0  # an instance that has not beaten for this long is considered dead
+
+    def heartbeat(self) -> None:
+        now = time.time()
+        self.x("INSERT INTO instances(id, beat) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET beat=excluded.beat", (self.instance, now))
+        self.x("DELETE FROM instances WHERE beat < ?", (now - 86400,))
+
+    def leave(self) -> None:
+        """Clean shutdown: give the instance's claims back at once instead of after the TTL."""
+        self.x("DELETE FROM instances WHERE id=?", (self.instance,))
+        self.reap_orphans()
+
+    def reap_orphans(self) -> int:
+        """Return jobs and publications claimed by dead (or unknown) instances to the queue."""
+        alive = "SELECT id FROM instances WHERE beat >= ?"
+        cutoff = time.time() - self.INSTANCE_TTL
+        a = self.x(f"UPDATE jobs SET status='queued' WHERE status='running' AND owner NOT IN ({alive})", (cutoff,)).rowcount
+        b = self.x(f"UPDATE outbox SET status='approved' WHERE status='publishing' AND owner NOT IN ({alive})", (cutoff,)).rowcount
+        return a + b
+
+    def lease(self, name: str, ttl: float) -> bool:
+        """Scheduled work that must not run on two instances at once: free, expired, or already ours."""
+        now = time.time()
+        self.x("INSERT OR IGNORE INTO leases(name, owner, until) VALUES (?, '', 0)", (name,))
+        return bool(self.x("UPDATE leases SET owner=?, until=? WHERE name=? AND (until < ? OR owner=?)",
+                           (self.instance, now + ttl, name, now, self.instance)).rowcount)

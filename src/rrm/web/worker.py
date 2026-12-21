@@ -99,6 +99,8 @@ class _JobLogHandler(logging.Handler):
 
 
 class Worker:
+    BEAT = 10.0  # heartbeat and orphan check interval (seconds); the db treats 30s of silence as dead
+
     def __init__(self, db: WebDB, root: Path, *, poll_interval: float = 2.0, retention_days: int = 0,
                  audit_retention_days: int = 0, cleanup_interval: float = 3600.0,
                  backup_dir: str = "", backup_hours: float = 24.0, backup_keep: int = 7) -> None:
@@ -107,6 +109,7 @@ class Worker:
         self.cleanup_interval, self._next_cleanup = cleanup_interval, 0.0
         self.backup_dir, self.backup_hours, self.backup_keep = backup_dir, backup_hours, backup_keep
         self._cleanup_lock = threading.Lock()
+        self._next_beat = 0.0
         self.notifier = Notifier(db)
         self.timings = Timings()
         self._job_log = _JobLogHandler(db)
@@ -119,8 +122,8 @@ class Worker:
 
     # ---- lifecycle ------------------------------------------------------------------
     def start(self, threads: int = 1) -> None:
-        self.db.reset_running_jobs()
-        self.db.reset_publishing()
+        self.db.heartbeat()
+        self.db.reap_orphans()
         for i in range(threads):
             t = threading.Thread(target=self._loop, name=f"rrm-worker-{i}", daemon=True)
             t.start()
@@ -130,6 +133,7 @@ class Worker:
         self._stop.set()
         for t in self._threads:
             t.join(timeout=5)
+        self.db.leave()
 
     def cleanup(self) -> dict[str, int]:
         """Apply the retention policy once; audits only when something was deleted."""
@@ -209,6 +213,8 @@ class Worker:
         try:
             if time.monotonic() >= self._next_cleanup:
                 self._next_cleanup = time.monotonic() + self.cleanup_interval
+                if not self.db.lease("maintenance", self.cleanup_interval * 0.9):
+                    return  # another instance sharing this data directory does it this round
                 self.cleanup()
                 self.nudge_stale()
                 self.schedule_syncs()
@@ -219,6 +225,10 @@ class Worker:
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
+                if time.monotonic() >= self._next_beat:
+                    self._next_beat = time.monotonic() + self.BEAT
+                    self.db.heartbeat()
+                    self.db.reap_orphans()
                 self._maybe_cleanup()
                 if self.run_once():
                     continue
