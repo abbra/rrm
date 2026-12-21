@@ -564,7 +564,7 @@ const DEFAULT_POLICY = {
   ignore_authors: [], ignore_labels: [],
   publish: { pr_review: 'manual', issue_triage: 'manual' },
   allowed_verdicts: [...VERDICTS], auto_publish_verdicts: ['approve'],
-  duplicate_threshold: 0.85, auto_publish_min_confidence: 0.8, auto_close_min_confidence: 0.97, skip_paths: [], manual_paths: [], suggest_reviewers: 0, pr_memory: true, inline_comments: true, review_commands: true, review_guidelines: '', ignore_patterns: [], min_severity: 'info', chunk_large_diffs: true, auto_publish_max_findings: null,
+  duplicate_threshold: 0.85, auto_publish_min_confidence: 0.8, auto_close_min_confidence: 0.97, skip_paths: [], manual_paths: [], suggest_reviewers: 0, pr_memory: true, inline_comments: true, review_commands: true, review_guidelines: '', ignore_patterns: [], min_severity: 'info', chunk_large_diffs: true, auto_publish_max_findings: null, daily_llm_calls: null, daily_llm_tokens: null,
   duplicate_action: 'comment', duplicate_label: 'duplicate',
   triage_labels: true, label_vocabulary: [], ask_missing_info: false, needs_info_label: 'needs-info', labels_from_history: false, comment_on_non_duplicates: false, dry_run: false,
   sync_hours: 0, stale_days: 0, stale_message: 'This issue has had no activity for {days} days. Is it still relevant?', stale_label: 'stale',
@@ -595,6 +595,8 @@ const POLICY_SECTIONS = [
     ['skip_paths', 'list', 'Skip PRs touching only these paths', 'Comma-separated globs, e.g. docs/*, *.md. The PR is not reviewed when every changed file matches.'],
     ['manual_paths', 'list', 'Always require approval for paths', 'Comma-separated globs, e.g. security/*. A PR touching any of them is never auto-published.'],
     ['auto_close_min_confidence', 'float', 'Auto-close min confidence (0–1)', 'Duplicates that would also be closed need at least this confidence to publish automatically.'],
+    ['daily_llm_calls', 'optint', 'Daily LLM calls', 'Calls per UTC day; then reviews and triage wait until midnight. Blank: unlimited.'],
+    ['daily_llm_tokens', 'optint', 'Daily LLM tokens', 'Input plus output tokens per UTC day (as reported by the provider; checked before each call). Blank: unlimited.'],
     ['auto_publish_max_findings', 'optint', 'Auto-publish max findings', 'PR reviews with more findings than this wait for approval. Empty: no limit.'],
     ['dry_run', 'bool', 'Dry run', 'Never post to the forge, even when approved or on auto.'],
   ]],
@@ -811,7 +813,7 @@ async function viewProject(id) {
 
   const root = h('div', null, h('p', null, h('a', { href: '#/projects' }, '← Projects')),
     h('h1', null, isNew ? 'New project' : (p.name || p.slug)), form);
-  if (!isNew) root.append(projectActions(p), thresholdPanel(p.id), memoryPanel(p.id));
+  if (!isNew) root.append(projectActions(p), usagePanel(p.id), thresholdPanel(p.id), memoryPanel(p.id));
   return root;
 }
 
@@ -873,6 +875,20 @@ async function confirmReplay(path, what, body = {}) {
   if (!d.would_replay) { toast('Nothing to redeliver.', 'ok'); return false; }
   const more = d.more || d.next_after ? ' (first batch; the rest follows in further batches)' : '';
   return confirm(`${what}\n\nThis would replay ${d.would_replay} deliver${d.would_replay === 1 ? 'y' : 'ies'}${more}.`);
+}
+
+function usagePanel(id) {
+  const out = h('div');
+  const paint = async () => {
+    const u = await api('GET', `/api/projects/${id}/usage`);
+    const lim = (v) => (v == null ? '∞' : v);
+    out.replaceChildren(
+      h('p', null, `Today: ${u.today.calls} / ${lim(u.limits.daily_llm_calls)} calls, ${u.today.tokens_in + u.today.tokens_out} / ${lim(u.limits.daily_llm_tokens)} tokens.`),
+      table(['Day (UTC)', 'Calls', 'Tokens in', 'Tokens out'], u.history.map((x) => [x.day, x.calls, x.tokens_in, x.tokens_out]), 'No LLM calls yet.'));
+  };
+  paint().catch(() => out.replaceChildren(h('p', { class: 'error' }, 'Could not load usage.')));
+  return h('section', { class: 'panel' },
+    h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'LLM usage'), btn('Refresh', paint, 'small')), out);
 }
 
 function thresholdPanel(id) {

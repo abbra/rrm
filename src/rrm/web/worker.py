@@ -25,6 +25,7 @@ from .notify import Notifier
 from .inline import inline_comments
 from .routing import linked_issues, memory_note, reviewers_note, similar_prs, suggest_reviewers
 from .policy import effective_verdict, filter_findings, matches_any, should_auto_publish
+from .budget import BudgetExceeded
 from .triage import issue_to_forum_item, triage_comment, triage_issue
 
 log = logging.getLogger("rrm.web.worker")
@@ -250,7 +251,7 @@ class Worker:
 
     # ---- jobs -----------------------------------------------------------------------
     def _llm(self, project: dict[str, Any]) -> TimedLLM:
-        return TimedLLM(project_llm(project), self.timings, project["slug"])
+        return TimedLLM(project_llm(project), self.timings, project["slug"], (self.db, project))
 
     def _run_job(self, job: dict[str, Any]) -> None:
         project = self.db.get_project(job["project_id"])
@@ -266,6 +267,10 @@ class Worker:
             self.db.finish_job(job["id"])
             if note:
                 self.db.x("UPDATE jobs SET error=? WHERE id=?", (note, job["id"]))
+        except BudgetExceeded as exc:  # not a failure: wait for the budget to reset and do not use up an attempt
+            outcome = "deferred"
+            self.db.finish_job(job["id"], str(exc), retry_in=exc.retry_in)
+            self.db.x("UPDATE jobs SET attempts = attempts - 1 WHERE id=?", (job["id"],))
         except (JobSkipped, ForgeUnsupported) as exc:
             outcome = "skipped"
             self.db.finish_job(job["id"])

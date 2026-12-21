@@ -247,3 +247,7 @@ The project page sweeps thresholds 0.30–0.95 against what admins did with earl
 ## Running several instances
 
 Several server processes may share one data directory (for example behind a load balancer). Claims are atomic across processes; each instance heartbeats every 10 s, and work claimed by an instance silent for 30 s is returned to the queue (a clean shutdown releases its claims at once). Retention, backups, issue syncs and stale nudges run on one instance per interval (a lease). Per-process state is not shared: the `/metrics` webhook counters, the in-memory live-update stream (writes by other instances are noticed when a stream wakes up, within its poll interval) and the rate-limit counters. Keep the data directory on a local filesystem: SQLite WAL does not work over NFS.
+
+## LLM usage budget
+
+Every LLM call is counted per project and UTC day (calls, and input/output tokens when the provider reports them: OpenAI-style, Anthropic and Ollama). `daily_llm_calls` and `daily_llm_tokens` cap a day; the check runs before each call, so one call can overshoot a token cap. A job that hits the cap is requeued for just after midnight UTC without using up a retry attempt, and its note says why. The project page shows today's usage and 30 days of history (`GET /api/projects/<id>/usage`); `/metrics` has `rrm_llm_calls_today` and `rrm_llm_tokens_today`. Heuristic (no-LLM) projects count calls only.

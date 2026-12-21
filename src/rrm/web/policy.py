@@ -36,6 +36,8 @@ DEFAULT_POLICY: dict[str, Any] = {
     "duplicate_threshold": 0.6,
     "auto_publish_min_confidence": 0.9,
     "auto_close_min_confidence": 0.97,  # closing a duplicate automatically needs more certainty than commenting
+    "daily_llm_calls": None,  # None: unlimited; else LLM calls per UTC day, then jobs wait for midnight
+    "daily_llm_tokens": None,
     "auto_publish_max_findings": None,  # None: no limit; else PR reviews with more findings wait for a human
     "duplicate_action": "comment",
     "duplicate_label": "duplicate",
@@ -92,6 +94,10 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     rd = out["retention_days"]
     if rd is not None and (isinstance(rd, bool) or not isinstance(rd, int) or not 0 <= rd <= 36500):
         raise ValueError("policy.retention_days must be null or an integer between 0 and 36500")
+    for key in ("daily_llm_calls", "daily_llm_tokens"):
+        v = out[key]
+        if v is not None and (isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 10**10):
+            raise ValueError(f"policy.{key} must be null or a non-negative integer")
     mf = out["auto_publish_max_findings"]
     if mf is not None and (isinstance(mf, bool) or not isinstance(mf, int) or not 0 <= mf <= 1000):
         raise ValueError("policy.auto_publish_max_findings must be null or an integer between 0 and 1000")

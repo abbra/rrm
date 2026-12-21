@@ -83,6 +83,10 @@ CREATE TABLE IF NOT EXISTS channels (
     events_json TEXT NOT NULL, project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
     enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, secret TEXT NOT NULL DEFAULT '',
     last_at TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS llm_usage (
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, day TEXT NOT NULL,
+    calls INTEGER NOT NULL DEFAULT 0, tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (project_id, day));
 CREATE TABLE IF NOT EXISTS instances (id TEXT PRIMARY KEY, beat REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS leases (name TEXT PRIMARY KEY, owner TEXT NOT NULL, until REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (
@@ -694,6 +698,17 @@ class WebDB:
         else:
             self.x("UPDATE outbox SET status='published', published_at=?, result_json=?, error='' WHERE id=?",
                    (now_iso(), json.dumps(result), item_id))
+
+    # ---- LLM usage ---------------------------------------------------------------------
+    def usage_add(self, project_id: int, tokens_in: int, tokens_out: int) -> None:
+        self.x("INSERT INTO llm_usage(project_id, day, calls, tokens_in, tokens_out) VALUES (?,?,1,?,?) "
+               "ON CONFLICT(project_id, day) DO UPDATE SET calls=calls+1, tokens_in=tokens_in+excluded.tokens_in, "
+               "tokens_out=tokens_out+excluded.tokens_out", (project_id, time.strftime("%Y-%m-%d", time.gmtime()), tokens_in, tokens_out))
+
+    def usage_today(self, project_id: int) -> dict[str, int]:
+        r = self.one("SELECT calls, tokens_in, tokens_out FROM llm_usage WHERE project_id=? AND day=?",
+                     (project_id, time.strftime("%Y-%m-%d", time.gmtime())))
+        return r or {"calls": 0, "tokens_in": 0, "tokens_out": 0}
 
     # ---- several instances on one data directory ---------------------------------------
     INSTANCE_TTL = 30.0  # an instance that has not beaten for this long is considered dead

@@ -10,6 +10,8 @@ from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
+from .budget import check, today as budget_today, tokens_used
+
 from .db import OUTBOX_STATUSES, WebDB
 
 JOB_STATUSES = ("queued", "running", "done", "failed", "cancelled")
@@ -59,17 +61,21 @@ class Timings:
 class TimedLLM:
     """Wraps an LLM client so every chat() call is counted and timed under `project`."""
 
-    def __init__(self, inner: Any, timings: Timings, project: str) -> None:
-        self._inner, self._timings, self._project = inner, timings, project
+    def __init__(self, inner: Any, timings: Timings, project: str, budget: tuple[Any, dict[str, Any]] | None = None) -> None:
+        self._inner, self._timings, self._project, self._budget = inner, timings, project, budget
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
     def chat(self, *args: Any, **kwargs: Any) -> Any:
+        if self._budget:
+            check(*self._budget)
         t0, outcome = time.monotonic(), "error"
         try:
             res = self._inner.chat(*args, **kwargs)
             outcome = "ok"
+            if self._budget:
+                    self._budget[0].usage_add(self._budget[1]["id"], *tokens_used(getattr(res, "raw", None)))
             return res
         finally:
             took = time.monotonic() - t0
@@ -122,4 +128,9 @@ def render(db: WebDB, counters: WebhookCounters, timings: Timings | None = None)
             for suffix in ("count", "sum"):
                 _family(out, f"{fam}_{suffix}", "counter", help_,
                         [(dict(zip(names, k)), v[0 if suffix == "count" else 1]) for k, v in sorted(table.items())])
+    use = db.q("SELECT project_id, calls, tokens_in, tokens_out FROM llm_usage WHERE day = ?", (budget_today(),))
+    _family(out, "rrm_llm_tokens_today", "gauge", "LLM tokens used today (UTC) by project and direction.",
+            [({"project": slugs.get(u["project_id"], ""), "direction": d}, u[f"tokens_{d}"]) for u in use for d in ("in", "out")])
+    _family(out, "rrm_llm_calls_today", "gauge", "LLM calls made today (UTC) by project.",
+            [({"project": slugs.get(u["project_id"], "")}, u["calls"]) for u in use])
     return "\n".join(out) + "\n"

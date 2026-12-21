@@ -215,6 +215,7 @@ class App:
         r("POST", r"/api/projects/(\d+)/redeliver-ignored", self.redeliver_ignored)
         r("GET", r"/api/projects/(\d+)/memory", self.project_memory)
         r("GET", r"/api/projects/(\d+)/threshold", self.project_threshold)
+        r("GET", r"/api/projects/(\d+)/usage", self.project_usage)
         r("GET", "/api/outbox", self.outbox_list)
         r("POST", "/api/outbox/bulk", self.outbox_bulk)
         r("GET", r"/api/outbox/(\d+)", lambda c, i: self._outbox_public(self._outbox(i), True))
@@ -693,6 +694,12 @@ class App:
             raise ApiError(400, "kind must be review_pr|triage_issue and ref a number")
         self.db.audit(c.user["username"], "enqueue", f"{p['slug']} {kind} #{ref}")
         return {"job_id": self.db.enqueue_job(p["id"], kind, ref)}
+
+    def project_usage(self, c: "Request", pid: str) -> dict[str, Any]:
+        p = self._project(pid)
+        return {"today": self.db.usage_today(p["id"]), "limits": {k: p["policy"][k] for k in ("daily_llm_calls", "daily_llm_tokens")},
+                "history": self.db.q("SELECT day, calls, tokens_in, tokens_out FROM llm_usage WHERE project_id=? ORDER BY day DESC LIMIT 30",
+                                     (p["id"],))}
 
     def project_threshold(self, c: "Request", pid: str) -> dict[str, Any]:
         p = self._project(pid)
