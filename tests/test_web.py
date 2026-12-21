@@ -2029,19 +2029,39 @@ def test_register_webhook_needs_public_url_and_token_then_reports_the_forge_resu
 class FakeIdP:
     """Stands in for the issuer's HTTP endpoints; the id_token carries whatever `claims` says."""
 
+    N = 161708982178154697622425428083507621534793510112826859546686236328749724089351055348336399247317518261327702899296231557490530290346310707494034880891575001223456025614978993331973914989067252356635142857411044874826313642354774275638314699530238534066108151185682089097931424828383773122127908224646488548061  # a throw-away 1024-bit test key
+    D = 76767167455433555891006605711797749686291647262313948673520334843829614048062774219104354080634490869988365238001500773862785577509718460282808386320684203530730616256824159896412409549559775029365971960017922445292576862585392392211927923364176198872736009219752990996652147900267851849414193023661149917665
+    jwks_calls = 0
+
     def __init__(self) -> None:
         self.claims: dict[str, Any] = {}
         self.token_requests: list[dict[str, str]] = []
+        self.header: dict[str, Any] = {"alg": "RS256", "kid": "k1"}
+        self.tamper = False
+
+    def sign(self) -> str:
+        import base64
+        b = lambda o: base64.urlsafe_b64encode(json.dumps(o).encode()).decode().rstrip("=")  # noqa: E731
+        signing = f"{b(self.header)}.{b(self.claims)}".encode()
+        k = (self.N.bit_length() + 7) // 8
+        tail = bytes.fromhex("3031300d060960864801650304020105000420") + hashlib.sha256(signing).digest()
+        em = b"\x00\x01" + b"\xff" * (k - len(tail) - 3) + b"\x00" + tail
+        sig = pow(int.from_bytes(em, "big"), self.D, self.N).to_bytes(k, "big")
+        if self.tamper:
+            sig = bytes([sig[0] ^ 1]) + sig[1:]
+        return f"{signing.decode()}.{base64.urlsafe_b64encode(sig).decode().rstrip('=')}"
 
     def __call__(self, url: str, data: dict[str, str] | None = None) -> dict[str, Any]:
         if url.endswith("/.well-known/openid-configuration"):
             return {"issuer": "https://idp.example", "authorization_endpoint": "https://idp.example/auth",
-                    "token_endpoint": "https://idp.example/token"}
+                    "token_endpoint": "https://idp.example/token", "jwks_uri": "https://idp.example/jwks"}
+        if url == "https://idp.example/jwks":
+            import base64
+            self.jwks_calls += 1
+            return {"keys": [{"kty": "RSA", "kid": "k1", "n": base64.urlsafe_b64encode(self.N.to_bytes(128, "big")).decode().rstrip("="), "e": "AQAB"}]}
         assert url == "https://idp.example/token" and data
         self.token_requests.append(data)
-        import base64
-        payload = base64.urlsafe_b64encode(json.dumps(self.claims).encode()).decode().rstrip("=")
-        return {"id_token": f"e30.{payload}.sig"}
+        return {"id_token": self.sign()}
 
 
 def _sso_flow(web: Harness, idp: FakeIdP, **claims: Any) -> tuple[int, str, str]:
@@ -2093,6 +2113,16 @@ def test_oidc_sign_in_provisions_a_user_and_rejects_bad_tokens(web: Harness) -> 
                 {"email": "eve@evil.example", "sub": "u2"}, {"email": "x@corp.example", "email_verified": False, "sub": "u3"}):
         status, _, session = _sso_flow(web, idp, **bad)
         assert status in (400, 403) and not session, bad
+    # a forged signature, an unsigned token and an unsupported algorithm are refused
+    idp.tamper = True
+    status, _, session = _sso_flow(web, idp, sub="u9")
+    assert status == 403 and not session
+    idp.tamper = False
+    for alg in ("none", "HS256"):
+        idp.header = {"alg": alg, "kid": "k1"}
+        status, _, session = _sso_flow(web, idp, sub="u9")
+        assert status == 403 and not session, alg
+    idp.header = {"alg": "RS256", "kid": "k1"}
     # a local account is never taken over by a matching e-mail address
     web.db.create_user("local@corp.example", "correct horse", "admin")
     status, _, session = _sso_flow(web, idp, email="local@corp.example", sub="u4")
@@ -2232,3 +2262,21 @@ def test_i18n_module_is_served(web: Harness) -> None:
 
     with urlopen(web.base + "/i18n.js") as r:
         assert r.status == 200 and r.headers["Content-Type"].startswith("text/javascript") and b"CATALOGS" in r.read()
+
+
+def test_oidc_group_claim_maps_to_a_role_at_every_sign_in(web: Harness) -> None:
+    from rrm.web.oidc import OIDC
+    idp = FakeIdP()
+    web.app.public_url = "https://rrm.example"
+    web.app.oidc = OIDC("https://idp.example", "rrm", "shh", "viewer", fetch=idp, role_claim="groups",
+                        role_map={"devs": "approver", "ops": "admin"})
+    _, _, session = _sso_flow(web, idp, groups=["devs", "ops", "other"])
+    web.cookie = session
+    assert web.req("GET", "/api/session")[1]["role"] == "admin"  # highest mapped role wins
+    _, _, session = _sso_flow(web, idp, groups=["devs"])  # demoted at the issuer, demoted here
+    web.cookie = session
+    assert web.req("GET", "/api/session")[1]["role"] == "approver"
+    _, _, session = _sso_flow(web, idp, groups=[])
+    web.cookie = session
+    assert web.req("GET", "/api/session")[1]["role"] == "viewer"
+    assert idp.jwks_calls == 1  # keys are cached between sign-ins
