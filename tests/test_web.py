@@ -47,6 +47,7 @@ class FakeAdapter:
     diff_text = BAD_DIFF
     commits: list[dict[str, str]] = []
     ci: list[dict[str, str]] = []
+    description = ""
 
     def fetch_ci(self, pr_id: str) -> list[dict[str, str]]:
         return self.ci
@@ -56,7 +57,7 @@ class FakeAdapter:
 
     def fetch_submission(self, pr_id: str, classifier: TopicClassifier):
         return parse_diff_submission(self.diff_text, classifier, title="auth: loader", author_name="alice",
-                                     author_email="alice@example.com", submission_id=f"github-pr-{pr_id}")
+                                     author_email="alice@example.com", description=self.description, submission_id=f"github-pr-{pr_id}")
 
     def post_review_body(self, pr_id, body, verdict="comment"):
         self.calls.append(("review", (pr_id, verdict, body)))
@@ -2399,3 +2400,27 @@ def test_ci_context_lists_failing_checks_in_the_review_and_prompt(web: Harness) 
     d = json.loads(web.db.q("SELECT detail_json FROM outbox ORDER BY id DESC LIMIT 1")[0]["detail_json"])
     assert "**CI** failing: unit; pending: e2e" in d["notes"] and len(d["ci"]) == 3
     assert "These CI checks fail on this PR: unit" in seen[0]
+
+
+def test_linked_issue_check_flags_closed_unrelated_and_missing_links(web: Harness) -> None:
+    from rrm.models import ForumItem
+    from rrm.storage.sync import StoreBundle
+    from rrm.web.worker import project_config
+    p = make_project(web, check_linked_issues=True, require_linked_issue=True)
+    with StoreBundle(project_config(web.worker.root, web.db.get_project(p["id"]))) as b:
+        b.forums.upsert_many([
+            ForumItem("github_issue", "5", "auth: loader crashes", "bob", "closed", "2026-01-01", "2026-01-01", body="loader auth"),
+            ForumItem("github_issue", "6", "printer firmware banana", "bob", "open", "2026-01-01", "2026-01-01", body="zzz"),
+            ForumItem("github_issue", "8", "auth: loader crashes", "bob", "open", "2026-01-01", "2026-01-01", body="loader auth")])
+
+    def last() -> dict[str, Any]:
+        return json.loads(web.db.q("SELECT detail_json FROM outbox ORDER BY id DESC LIMIT 1")[0]["detail_json"])
+
+    web.adapter.description = "fixes #5, closes #6, fixes #8, fixes #99"
+    web.hook(p, "pull_request", pr_payload(7), "d1")
+    web.drain()
+    assert last()["linked_problems"] == ["#5 is already closed", '#6 ("printer firmware banana") looks unrelated to this PR\'s title and description']
+    web.adapter.description = ""
+    web.hook(p, "pull_request", pr_payload(7, "synchronize"), "d2")
+    web.drain()
+    assert last()["linked_problems"] == ['the PR does not link an issue ("fixes #N")'] and "**Linked issues**" in last()["notes"]
