@@ -25,6 +25,7 @@ from .db import OUTBOX_STATUSES, ROLES, WebDB, now_iso
 from .intake import handle_webhook, replay_webhook
 from .metrics import CONTENT_TYPE, WebhookCounters, render as render_metrics
 from .webhooks import WebhookError, delivery_meta, replay_headers
+from .triage import TriageResult, triage_comment
 from .worker import Worker, project_adapter, project_config
 
 log = logging.getLogger("rrm.web")
@@ -165,6 +166,7 @@ class App:
         r("GET", r"/api/outbox/(\d+)", lambda c, i: self._outbox_public(self._outbox(i), True))
         r("PUT", r"/api/outbox/(\d+)", self.outbox_edit)
         r("POST", r"/api/outbox/(\d+)/(approve|drop|requeue)", self.outbox_decide)
+        r("POST", r"/api/outbox/(\d+)/duplicate", self.outbox_duplicate)
         r("GET", "/api/jobs", self.jobs_list)
         r("POST", r"/api/jobs/(\d+)/retry", self.job_retry)
         r("GET", "/api/events", self.events_list)
@@ -501,6 +503,34 @@ class App:
                   (body, json.dumps(labels), int(close), int(changed), item["id"]))
         self.db.audit(c.user["username"], "outbox_edit", oid)
         return self._outbox_public(self._outbox(oid))
+
+    def outbox_duplicate(self, c: "Request", oid: str) -> dict[str, Any]:
+        """Correct a triage result: `duplicate_of` = one of the shown candidates, or "" for "not a duplicate"."""
+        item, b = self._outbox(oid), c.json()
+        if item["kind"] != "issue_triage" or item["status"] not in ("pending", "failed"):
+            raise ApiError(409, "only pending or failed issue triage items can be corrected")
+        dup = str(b.get("duplicate_of", "")).strip().lstrip("#")
+        detail, policy = dict(item["detail"] or {}), self._project(str(item["project_id"]))["policy"]
+        cands = detail.get("candidates") or []
+        if dup and dup not in {x["external_id"] for x in cands}:
+            raise ApiError(400, "duplicate_of must be one of the candidates")
+        res = TriageResult(duplicate_of=dup, confidence=1.0, is_duplicate=bool(dup), candidates=cands,
+                           summary=detail.get("summary", ""),
+                           reasoning="Confirmed by a maintainer." if dup else "")
+        labels = [x for x in item["labels"] if x != policy["duplicate_label"]]
+        close = False
+        if dup:
+            body = triage_comment(res, next((x["title"] for x in cands if x["external_id"] == dup), ""))
+            if policy["duplicate_action"] in ("comment_label", "comment_close"):
+                labels.insert(0, policy["duplicate_label"])
+            close = policy["duplicate_action"] == "comment_close"
+        else:
+            body = triage_comment(res, "") if policy["comment_on_non_duplicates"] else ""
+        detail["manual"] = True
+        self.db.x("UPDATE outbox SET duplicate_of=?, verdict=?, body=?, labels_json=?, close=?, detail_json=?, edited=1 WHERE id=?",
+                  (dup, "duplicate" if dup else "ok", body, json.dumps(labels), int(close), json.dumps(detail), item["id"]))
+        self.db.audit(c.user["username"], "outbox_duplicate", f"{oid} -> {dup or 'not a duplicate'}")
+        return self._outbox_public(self._outbox(oid), True)
 
     def _decide(self, c: "Request", oid: int, action: str) -> dict[str, Any]:
         status = {"approve": "approved", "requeue": "approved", "drop": "dropped"}[action]

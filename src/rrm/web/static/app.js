@@ -368,10 +368,10 @@ function findingsTable(findings) {
   ]), 'No findings.');
 }
 
-function candidatesTable(cands) {
-  return table(['ID', 'Title', 'Similarity', 'Status', 'URL'], cands.map((c) => [
+function candidatesTable(cands, mark) {
+  return table(['ID', 'Title', 'Similarity', 'Status', 'URL', ...(mark ? [''] : [])], cands.map((c) => [
     c.external_id, c.title, typeof c.similarity === 'number' ? c.similarity.toFixed(2) : '', c.status,
-    safeUrl(c.url) ? link(c.url, c.url) : c.url,
+    safeUrl(c.url) ? link(c.url, c.url) : c.url, ...(mark ? [mark(c)] : []),
   ]), 'No candidate duplicates.');
 }
 
@@ -404,7 +404,15 @@ async function outboxDetail(id, reload) {
     : [h('h3', null, 'Triage'),
       d.summary && h('p', { class: 'summary' }, d.summary),
       d.reasoning && h('details', null, h('summary', null, 'Reasoning'), h('p', { class: 'summary' }, d.reasoning)),
-      h('h3', null, 'Candidate duplicates'), candidatesTable(d.candidates || []),
+      h('h3', null, 'Candidate duplicates'),
+      candidatesTable(d.candidates || [], editable && ((c) => btn(full.duplicate_of === c.external_id ? 'Chosen' : 'Mark as duplicate', async () => {
+        await api('POST', `/api/outbox/${id}/duplicate`, { duplicate_of: c.external_id });
+        await reload();
+      }))),
+      editable && full.duplicate_of && btn('Not a duplicate', async () => {
+        await api('POST', `/api/outbox/${id}/duplicate`, { duplicate_of: '' });
+        await reload();
+      }),
       (d.suggested_labels || []).length > 0 && h('p', null, 'Suggested labels: ', chips(d.suggested_labels))];
 
   return h('div', null,

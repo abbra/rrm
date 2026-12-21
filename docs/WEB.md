@@ -95,3 +95,7 @@ webhook -> verify -> policy filter -> job queue -> worker (review / triage)
 ## Review feedback stats
 
 The dashboard shows, per project and verdict, how many generated results were kept, edited before publishing, dropped, auto-published or are still pending (`GET /api/stats/feedback`). Edits are only counted for items edited after this feature was added.
+
+## Correcting duplicate decisions
+
+On a pending issue-triage item, "Mark as duplicate" picks another candidate as the original and "Not a duplicate" clears the decision; body, duplicate label and close flag are regenerated from the project policy (`POST /api/outbox/<id>/duplicate`). Corrections count as edits in the feedback stats.
