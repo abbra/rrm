@@ -3159,3 +3159,45 @@ def test_suggested_changes_rule_is_added_to_the_prompt_only_when_enabled(web: Ha
     web.hook(p, "pull_request", pr_payload(12), "sg2")
     web.drain()
     assert "```suggestion" not in seen[-1]
+
+
+def test_second_model_keeps_only_agreed_findings_takes_the_milder_verdict_and_holds_disagreements(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm.web import worker as wk
+    from rrm.web.consensus import confirm
+    from types import SimpleNamespace as NS
+
+    f = lambda path, cat: NS(file_path=path, category=cat)  # noqa: E731
+    kept, dropped, verdict = confirm(NS(findings=[f("a", "security"), f("b", "style")], verdict="request_changes"),
+                                     NS(findings=[f("a", "security"), f("a", "style")], verdict="comment"))
+    assert [x.file_path for x in kept] == ["a"] and [x.file_path for x in dropped] == ["b"] and verdict == "comment"
+
+    models: list[str] = []
+    real = wk.project_llm
+    monkeypatch.setattr(wk, "project_llm", lambda project, model="": (models.append(model), real(project, model))[1])
+    p = make_project(web, second_model="other-model")
+    web.hook(p, "pull_request", pr_payload(21), "cons1")
+    web.drain()
+    assert models.count("other-model") == 1  # one extra review with the second model
+    item = web.db.q("SELECT * FROM outbox WHERE project_id = ?", (p["id"],))[0]
+    assert item["status"] in ("pending", "published")  # the heuristic reviews the same diff twice, so they agree
+    assert json.loads(item["detail_json"])["unconfirmed"] == []
+
+
+def test_a_second_model_that_disagrees_removes_findings_and_holds_the_item(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    import dataclasses
+    from rrm.reviewer import ReviewEngine
+
+    real = ReviewEngine.review
+
+    def review(self, *a, **kw):
+        rec = real(self, *a, **kw)
+        return dataclasses.replace(rec, findings=[], verdict="approve") if kw.get("persist") is False else rec
+
+    monkeypatch.setattr(ReviewEngine, "review", review)
+    p = make_project(web, second_model="other-model")
+    web.hook(p, "pull_request", pr_payload(22), "cons2")
+    web.drain()
+    item = web.db.q("SELECT * FROM outbox WHERE project_id = ?", (p["id"],))[0]
+    d = json.loads(item["detail_json"])
+    assert d["findings"] == [] and d["unconfirmed"] and item["verdict"] != "request_changes"  # approve is downgraded to comment unless allowed
+    assert item["status"] == "pending"  # a disagreement is never auto-published
