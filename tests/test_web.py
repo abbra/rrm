@@ -3331,3 +3331,29 @@ def test_new_results_are_assigned_round_robin_and_escalate_when_stale(web: Harne
     assert web.worker.escalate() == 0  # once per item
     web.req("POST", f"/api/outbox/{first['id']}/drop")
     assert web.req("POST", f"/api/outbox/{first['id']}/assign", {"assignee": "ann"})[0] == 409
+
+
+def test_quorum_needs_distinct_approvers_and_resets_on_edit(web: Harness) -> None:
+    web.db.create_user("bob", "correct horse", "approver")
+    p = make_project(web, approvals_required=2)
+    web.hook(p, "pull_request", pr_payload(), "q1")
+    web.drain()
+    item = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
+    url = f"/api/outbox/{item['id']}"
+    assert web.req("POST", url + "/approve")[1]["status"] == "pending"
+    assert web.req("POST", url + "/approve")[0] == 409  # the same person cannot vote twice
+    assert web.req("GET", url)[1]["detail"]["approvals"] == ["admin"]
+    web.req("PUT", url, {"body": "edited text"})
+    assert "approvals" not in web.req("GET", url)[1]["detail"]  # votes were for the old text
+    web.req("POST", url + "/approve")
+    assert web.req("POST", "/api/login", {"username": "bob", "password": "correct horse"})[0] == 200  # the cookie is now bob's
+    s, out = web.req("POST", url + "/approve")
+    assert s == 200 and out["status"] == "approved" and out["decided_by"] == "bob"
+
+
+def test_closing_needs_the_closing_quorum(web: Harness) -> None:
+    p = make_project(web, close_approvals_required=2)
+    closing = web.db.add_outbox(p["id"], None, "issue_triage", "9", title="dup", body="x", close=True)
+    plain = web.db.add_outbox(p["id"], None, "issue_triage", "10", title="plain", body="x", close=False)
+    assert web.req("POST", f"/api/outbox/{closing}/approve")[1]["status"] == "pending"  # closing needs two
+    assert web.req("POST", f"/api/outbox/{plain}/approve")[1]["status"] == "approved"  # ordinary items need one
