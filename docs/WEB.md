@@ -145,3 +145,7 @@ Every bulk redeliver endpoint (`redeliver-all|range|selected|failed|ignored`) ac
 ### Container image
 
 `podman build --format docker -f deploy/Containerfile -t rrm-web .` then e.g. `podman run -d -p 8080:8080 -v rrmdata:/data -e RRM_ADMIN_PASSWORD=… rrm-web rrm --data-dir /data web serve --host 0.0.0.0 --port 8080 --admin-user admin` (the default CMD omits `--admin-user`; create the first admin in the browser instead if you prefer). The image runs as a non-root user, reports `healthy` through `/healthz`, and stops cleanly on SIGTERM. `/data` holds the databases and `secret.key`; back both up together (`web backup`).
+
+### Checked against real forges
+
+Read-only, unauthenticated issue listing through the REST adapters was run against GitHub (`cli/cli`), GitLab.com (`gitlab-org/gitlab-runner`), Codeberg/Forgejo (`forgejo/forgejo`) and Bitbucket Cloud. This found that GitHub's REST API returns `comments` as a count (fixed). Bitbucket Cloud answers its issue-tracker API with `CHANGE-3071 - Functionality has been deprecated` (HTTP 410): pull-request review is unaffected, but issue triage/sync on Bitbucket projects will fail until Atlassian's replacement is supported. Posting, webhooks, 2FA, SMTP and LLM calls were not exercised against live services.

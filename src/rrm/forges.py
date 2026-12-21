@@ -322,7 +322,8 @@ class GitHubForgeAdapter(ForgeAdapter):
                     created_at=str(c.get("createdAt") or c.get("created_at") or ""),
                     body=str(c.get("body") or ""),
                 )
-                for idx, c in enumerate(it.get("comments") or [])
+                # gh CLI gives a list; the REST API gives only a count (comments are not fetched in either case)
+                for idx, c in enumerate(it["comments"] if isinstance(it.get("comments"), list) else [])
                 if isinstance(c, dict)
             ]
             title = str(it.get("title") or "")
