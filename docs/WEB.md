@@ -444,3 +444,7 @@ Setting the policy `second_model` (another model name on the project's provider 
 ## Release-notes draft
 
 `GET /api/projects/<id>/release-notes?days=14` (also a panel on the project page) lists the pull requests whose reviews were published in the period as a Markdown draft, one bullet each (latest review per PR), grouped under the item's first label (see `pr_label_rules`) and "Other changes". No model is involved, so nothing is invented. "Reviewed" stands in for "merged": the forge's merge state is not tracked, so a PR reviewed but never merged appears too. Edit the draft before use.
+
+## Issue-to-PR links
+
+With `link_prs_to_issues`, a triaged issue gets a "Related pull requests" note (up to three) naming PRs this project has reviewed that say they close it ("fixes #N" in the title or description; listed first and marked) or whose wording is at least `duplicate_threshold` close to it. It is part of the issue comment, so it is also posted when nothing else would be said; the matches are in the item's detail as `related_prs`. Only PRs already in the review memory are searched. The other direction (a PR naming the issues it closes) is the existing "Closes" note.

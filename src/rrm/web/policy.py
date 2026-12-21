@@ -50,6 +50,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "daily_llm_calls": None,  # None: unlimited; else LLM calls per UTC day, then jobs wait for midnight
     "daily_llm_tokens": None,
     "sla_hours": 0,
+    "link_prs_to_issues": False,  # a triaged issue gets a note naming reviewed PRs that say they fix it or resemble it
     "pr_label_rules": [],  # "label:glob|glob": a PR touching a matching file gets the label when its review is published
     "second_model": "",  # model name (same provider and key) that reviews again; only findings both agree on are kept
     "suggested_changes": False,  # ask for one-click ```suggestion fixes on line comments (GitHub, GitLab; Forgejo shows them as code)
@@ -82,7 +83,7 @@ DEFAULT_POLICY: dict[str, Any] = {
 }
 
 _BOOLS = ("review_prs", "review_on_update", "triage_issues", "skip_draft_prs", "triage_labels", "labels_from_history",
-          "comment_on_non_duplicates", "dry_run", "pr_memory", "assign_reviewers", "check_linked_issues", "require_linked_issue", "ci_context", "patch_hygiene", "require_signoff", "incremental_review", "inline_comments", "chunk_large_diffs", "review_commands", "ask_missing_info", "repo_context", "suggested_changes")
+          "comment_on_non_duplicates", "dry_run", "pr_memory", "assign_reviewers", "check_linked_issues", "require_linked_issue", "ci_context", "patch_hygiene", "require_signoff", "incremental_review", "inline_comments", "chunk_large_diffs", "review_commands", "ask_missing_info", "repo_context", "suggested_changes", "link_prs_to_issues")
 _ENUMS = {
     "review_mode": ("context", "tools", "hybrid"),
     "duplicate_action": ("comment", "comment_label", "comment_close"),

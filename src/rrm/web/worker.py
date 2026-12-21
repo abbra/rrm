@@ -26,7 +26,7 @@ from .db import MAX_ATTEMPTS, WebDB, now_iso
 from .metrics import TimedLLM, Timings
 from .notify import Notifier
 from .inline import inline_comments
-from .routing import check_linked_issues, linked_issues, memory_note, reviewers_note, similar_prs, suggest_reviewers
+from .routing import check_linked_issues, issue_prs_note, linked_issues, prs_for_issue, memory_note, reviewers_note, similar_prs, suggest_reviewers
 from .. import injection
 from .policy import dismissed_patterns, effective_verdict, filter_findings, matches_any, path_guidelines, pr_labels, should_auto_publish
 from .budget import BudgetExceeded
@@ -606,6 +606,8 @@ class Worker:
                                check_missing=policy["ask_missing_info"], extra=self._other_projects_issues(project, item))
             bundle.forums.upsert_many([item])  # remember it only after matching so it cannot match itself
             history = self._history_labels(bundle, item) if policy["labels_from_history"] else []
+            related_prs = prs_for_issue(bundle, item, threshold=policy["duplicate_threshold"]) if policy["link_prs_to_issues"] else []
+        pr_note = issue_prs_note(related_prs)
         dup_title = next((c["title"] for c in res.candidates if c["external_id"] == res.duplicate_of), "")
         labels: list[str] = list(res.suggested_labels) if policy["triage_labels"] else []
         labels += [x for x in history if x not in labels]
@@ -615,16 +617,16 @@ class Worker:
         tripwires = injection.scan(item.title, item.body)
         close = False
         if res.is_duplicate:
-            body = triage_comment(res, dup_title)
+            body = triage_comment(res, dup_title) + pr_note
             if policy["duplicate_action"] in ("comment_label", "comment_close"):
                 labels.insert(0, policy["duplicate_label"])
             close = policy["duplicate_action"] == "comment_close"
         elif policy["comment_on_non_duplicates"] or res.missing_info:
-            body = triage_comment(res, "")
+            body = triage_comment(res, "") + pr_note
             if res.missing_info and policy["needs_info_label"]:
                 labels.append(policy["needs_info_label"])
-        elif labels:
-            body = ""
+        elif labels or pr_note:
+            body = pr_note.strip()
         else:
             raise JobSkipped("no duplicate found and no labels to apply")
         self._queue(
@@ -632,7 +634,7 @@ class Worker:
             confidence=res.confidence, body=body, title=item.title, url=item.url, labels=labels, close=close,
             duplicate_of=res.duplicate_of if res.is_duplicate else "",
             detail={"summary": res.summary, "reasoning": res.reasoning, "candidates": res.candidates,
-                    "suggested_labels": res.suggested_labels, "missing_info": res.missing_info, "injection": tripwires},
+                    "suggested_labels": res.suggested_labels, "missing_info": res.missing_info, "injection": tripwires, "related_prs": related_prs},
             auto=should_auto_publish(policy, "issue_triage", confidence=res.confidence, is_duplicate=res.is_duplicate) and not tripwires,
         )
         return ""

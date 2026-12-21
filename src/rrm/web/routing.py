@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 from types import SimpleNamespace as NS
 
 from ..models import Submission
@@ -55,6 +56,26 @@ def similar_prs(bundle: StoreBundle, sub: Submission, *, threshold: float, limit
     scored = [(similarity(me, NS(title=r["title"], body=r["description"])), r) for r in rows]  # type: ignore[arg-type]
     scored = sorted((x for x in scored if x[0] >= threshold), key=lambda x: -x[0])[:limit]
     return [{"id": r["submission_id"], "title": r["title"], "url": r["url"], "score": s} for s, r in scored]
+
+
+def prs_for_issue(bundle: StoreBundle, issue: Any, *, threshold: float, limit: int = 3) -> list[dict[str, object]]:
+    """PRs reviewed in this project that say they close the issue ("fixes #N"; listed first) or resemble it in wording."""
+    me = NS(title=issue.title, body=issue.body)
+    out = []
+    for r in bundle.reviews.conn.execute("SELECT submission_id, title, description, url FROM submissions").fetchall():
+        explicit = str(issue.external_id) in re.findall(_LINK, f"{r['title']}\n{r['description']}")
+        score = 1.0 if explicit else similarity(me, NS(title=r["title"], body=r["description"]))  # type: ignore[arg-type]
+        if score >= threshold:
+            number = re.search(r"(\d+)$", r["submission_id"])
+            out.append({"ref": number.group(1) if number else "", "title": r["title"], "url": r["url"], "explicit": explicit, "score": round(score, 3)})
+    return sorted(out, key=lambda x: -x["score"])[:limit]  # type: ignore[operator]
+
+
+def issue_prs_note(prs: list[dict[str, object]]) -> str:
+    if not prs:
+        return ""
+    return "\n\n**Related pull requests**: " + ", ".join(
+        (f"[#{p['ref']} {p['title']}]({p['url']})" if p["url"] else f"#{p['ref']} {p['title']}") + (" (says it fixes this)" if p["explicit"] else "") for p in prs)
 
 
 def check_linked_issues(bundle: StoreBundle, sub: Submission, issues: list[str], *, required: bool) -> list[str]:
