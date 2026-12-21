@@ -1295,3 +1295,45 @@ def test_job_detail_has_log_lines_and_failure_traceback(web: Harness) -> None:
     web.db.x("UPDATE jobs SET finished_at='2000-01-01T00:00:00+00:00' WHERE id=?", (jid,))
     web.db.purge(30, 0)
     assert web.db.job_logs(jid) == []
+
+
+def test_search_filters_queue_jobs_and_audit_and_treats_wildcards_literally(web: Harness) -> None:
+    p = make_project(web)
+    web.hook(p, "pull_request", pr_payload(7), "d1")
+    web.hook(p, "pull_request", pr_payload(8), "d2")
+    web.drain()
+    assert len(web.req("GET", "/api/jobs?q=7")[1]["items"]) == 1
+    assert web.req("GET", "/api/jobs?q=review_PR")[1]["total"] == 2  # case-insensitive
+    assert web.req("GET", "/api/outbox?status=all&q=nothing-like-this")[1]["total"] == 0
+    assert web.req("GET", "/api/outbox?status=all&q=auth")[1]["total"] >= 1  # title "auth: loader"
+    assert web.req("GET", "/api/jobs?q=%25")[1]["total"] == 0  # '%' is a literal, not a wildcard
+    web.db.audit("zed", "weird", "100%_sure")
+    assert [a["actor"] for a in web.req("GET", "/api/audit?q=100%25_sure")[1]["items"]] == ["zed"]
+    assert web.req("GET", "/api/audit?q=100%25x")[1]["total"] == 0
+
+
+def test_audit_export_csv_json_and_formula_guard(web: Harness) -> None:
+    web.db.audit("mallory", "=HYPERLINK(\"http://evil\")", "x, \"quoted\"")
+
+    def get(path: str, cookie: str | None = None):
+        r = urllib.request.Request(web.base + path, headers={"Cookie": cookie or web.cookie})
+        try:
+            resp = urllib.request.urlopen(r)
+        except urllib.error.HTTPError as e:
+            resp = e
+        return resp.status, resp.headers, resp.read().decode()
+
+    s, hdr, body = get("/api/audit/export?format=csv&q=mallory")
+    assert s == 200 and hdr["Content-Disposition"] == 'attachment; filename="audit.csv"'
+    import csv as _csv, io as _io
+    rows = list(_csv.reader(_io.StringIO(body)))
+    assert rows[0] == ["id", "at", "actor", "action", "detail"]
+    assert rows[1][2:] == ["mallory", "'=HYPERLINK(\"http://evil\")", 'x, "quoted"']  # formula neutralised, quoting intact
+    s, _, body = get("/api/audit/export?format=json&since=2999-01-01")
+    assert s == 200 and json.loads(body) == []
+    assert get("/api/audit/export?format=xml")[0] == 400
+    # exporting is itself audited, and only admins may do it
+    assert any(a["action"] == "audit_export" for a in web.req("GET", "/api/audit")[1]["items"])
+    web2 = web
+    _login_as(web2, "view", "viewer")
+    assert get("/api/audit/export", web2.cookie)[0] == 403
