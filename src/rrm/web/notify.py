@@ -14,6 +14,7 @@ import urllib.request
 import uuid
 from typing import Any
 
+from .. import urlguard
 from . import mail
 
 log = logging.getLogger("rrm.web.notify")
@@ -26,8 +27,11 @@ RETRY_DELAYS = (5.0, 30.0, 300.0)
 
 def validate_target(kind: str, target: str) -> str:
     target = target.strip()
-    if kind in ("slack", "webhook") and not target.startswith(("https://", "http://")):
-        raise ValueError("a Slack channel needs an incoming-webhook URL (https://...)" if kind == "slack" else "a webhook channel needs a URL (https://...)")
+    if kind in ("slack", "webhook"):
+        try:
+            urlguard.check(target, resolve=False)
+        except ValueError as exc:
+            raise ValueError(f"a {'Slack channel needs an incoming-webhook URL' if kind == 'slack' else 'webhook channel needs a URL'} (https://...): {exc}") from None
     if kind == "email" and not all("@" in a and " " not in a for a in target.split(",")):
         raise ValueError("an email channel needs one or more comma-separated addresses")
     return target
@@ -35,7 +39,7 @@ def validate_target(kind: str, target: str) -> str:
 
 def _post(url: str, body: bytes, headers: dict[str, str]) -> None:
     req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json", **headers}, method="POST")
-    with urllib.request.urlopen(req, timeout=TIMEOUT):  # noqa: S310 (admin-configured URL)
+    with urlguard.urlopen(req, timeout=TIMEOUT):
         pass
 
 
@@ -54,7 +58,7 @@ def _send_slack(ch: dict[str, Any], subject: str, text: str, data: dict[str, Any
     url = ch["target"]
     req = urllib.request.Request(url, data=json.dumps({"text": f"*{subject}*\n{text}"}).encode(),
                                  headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=TIMEOUT):  # noqa: S310 (admin-configured URL)
+    with urlguard.urlopen(req, timeout=TIMEOUT):
         pass
 
 

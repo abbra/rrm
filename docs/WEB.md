@@ -402,3 +402,9 @@ In a PR review's detail the "Diff" section shows each finding as a note directly
 ## Accessibility
 
 Keyboard: skip link, focus moves to the page heading area on navigation, visible focus rings, queue shortcuts (j/k/x/Enter/a/d); the diff is a focusable scrollable region; findings' Dismiss/Restore buttons and row checkboxes carry descriptive names; errors are announced as alerts, other toasts politely; `prefers-reduced-motion` disables animation; light/dark themes follow the system. This was a manual review of the markup, not an audit with assistive technology or an automated checker.
+
+## Outbound request and prompt-injection safeguards
+
+**URLs.** Forge, webhook/Slack, OIDC and GitHub App requests all go through `rrm.urlguard`: only `http(s)`, never link-local or unspecified addresses (cloud metadata at 169.254.169.254), and every redirect is re-checked. `--block-private-urls` additionally refuses loopback and private networks; leave it off if your forge or IdP lives on one. Limits: the hostname is resolved once by the guard and again by the HTTP client, so DNS rebinding is not covered (use an egress firewall for a hard guarantee), and LDAP/SMTP/backup-command targets are not HTTP and are not guarded.
+
+**Prompts.** The review and triage prompts tell the model that diffs, descriptions and issues are untrusted data, and the diff is wrapped in a code fence longer than any backtick run inside it. A set of tripwires (`ignore previous instructions`, role overrides, verdict steering, chat-template markers; added diff lines, titles, descriptions, issue text) marks the result "held": it is never auto-published and the queue shows a warning. These are heuristics; a determined attacker can phrase around them, which is why the model's output only ever becomes a queued, human-approvable result.

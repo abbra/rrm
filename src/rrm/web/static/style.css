@@ -128,6 +128,7 @@ pre.diff .del { color: var(--bad); background: var(--bad-bg); }
 pre.diff .hunk { color: var(--info); }
 pre.diff .meta { font-weight: 600; }
 pre.diff .note { display: block; font-style: italic; background: var(--surface, transparent); border-left: 3px solid var(--info); }
+p.injection { padding: .5rem .8rem; border-left: 4px solid var(--warn); background: var(--warn-bg); }
 pre.diff .note.critical, pre.diff .note.high { border-color: var(--bad); }
 article.card.focus { outline: 2px solid var(--accent); }
 .msg.dismissed { text-decoration: line-through; opacity: .6; }

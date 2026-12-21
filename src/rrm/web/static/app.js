@@ -658,6 +658,7 @@ async function outboxDetail(id, reload) {
         await api('POST', `/api/outbox/${id}/drop`);
         await reload();
       }, 'danger')),
+    (d.injection || []).length ? h('p', { class: 'injection', role: 'note' }, `Held for review: the submitted text looks like it tries to steer the model (${d.injection.join(', ')}). Check the review before publishing.`) : null,
     full.error && h('div', null, h('h3', null, 'Error'), h('pre', { class: 'error' }, full.error)),
     full.result && h('div', null, h('h3', null, 'Result'), h('pre', null, JSON.stringify(full.result, null, 2))),
     full.decided_by && h('p', { class: 'muted' }, `Decided by ${full.decided_by} `, when(full.decided_at),

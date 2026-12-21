@@ -15,6 +15,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from . import urlguard
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -77,7 +79,7 @@ def _retry_delay(err: urllib.error.HTTPError, method: str, attempt: int) -> floa
 def _urlopen_retry(req: urllib.request.Request) -> bytes:
     for attempt in range(MAX_ATTEMPTS):
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urlguard.urlopen(req, timeout=30) as resp:
                 return resp.read()
         except urllib.error.HTTPError as err:
             delay = _retry_delay(err, req.get_method(), attempt) if attempt < MAX_ATTEMPTS - 1 else None

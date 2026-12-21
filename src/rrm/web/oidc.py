@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from typing import Any, Callable
 from urllib.parse import urlparse
 
+from .. import urlguard
+
 STATE_TTL = 600
 ROLES = ("viewer", "approver", "admin")
 # DER prefix of a SHA-256 DigestInfo (RFC 8017 section 9.2)
@@ -51,7 +53,7 @@ def _fetch(url: str, data: dict[str, str] | None = None) -> dict[str, Any]:
     req = urllib.request.Request(url, data=urllib.parse.urlencode(data).encode() if data else None,
                                  headers={"Accept": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urlguard.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read())
     except Exception as exc:
         raise OIDCError(f"{type(exc).__name__}: {exc}") from None

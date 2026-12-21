@@ -26,6 +26,7 @@ from .metrics import TimedLLM, Timings
 from .notify import Notifier
 from .inline import inline_comments
 from .routing import check_linked_issues, linked_issues, memory_note, reviewers_note, similar_prs, suggest_reviewers
+from .. import injection
 from .policy import dismissed_patterns, effective_verdict, filter_findings, matches_any, should_auto_publish
 from .budget import BudgetExceeded
 from .github_app import installation_token
@@ -514,6 +515,7 @@ class Worker:
         record = dataclasses.replace(record, verdict=verdict, findings=kept, summary=summary)
         problems = ((hygiene.check_diff(full_diff) if mail_in else hygiene.run(project_adapter(project), job["ref"], full_diff, policy))
                     if policy["patch_hygiene"] else [])
+        tripwires = injection.scan(submission.title, submission.description, injection.added_lines(submission.diff_text))
         notes = (memory_note(issues, related) + reviewers_note(suggested) + hygiene.note(problems) + hygiene.ci_note(ci) + hygiene.linked_note(link_problems)
                  + (f"\n\n_Left out because admins keep dismissing them: {', '.join(sorted(muted))}._" if muted else ""))
         self._queue(
@@ -522,8 +524,8 @@ class Worker:
             detail={"review_id": record.review_id, "summary": record.summary, "file_hashes": file_hashes, "carried_over": len(carried),
                     "findings": [dataclasses.asdict(f) for f in record.findings], "inline": inline_comments(record.findings, submission.diff_text) if policy["inline_comments"] else [],
                     "model": record.model, "mode": record.mode, "notes": notes, "dismissed": [],
-                    "mail": {k: mail_in[k] for k in ("from", "subject", "message_id")} if mail_in else None, "hygiene": problems, "ci": ci, "suppressed_patterns": muted, "paths": files, "linked_problems": link_problems, "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related},
-            auto=should_auto_publish(policy, "pr_review", verdict=verdict, findings=len(record.findings), paths=files),
+                    "mail": {k: mail_in[k] for k in ("from", "subject", "message_id")} if mail_in else None, "hygiene": problems, "ci": ci, "suppressed_patterns": muted, "paths": files, "linked_problems": link_problems, "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related, "injection": tripwires},
+            auto=should_auto_publish(policy, "pr_review", verdict=verdict, findings=len(record.findings), paths=files) and not tripwires,
         )
         return ""
 
@@ -589,6 +591,7 @@ class Worker:
         prio = priority_label(policy["priority_rules"], item)
         if prio and prio not in labels:
             labels.append(prio)
+        tripwires = injection.scan(item.title, item.body)
         close = False
         if res.is_duplicate:
             body = triage_comment(res, dup_title)
@@ -608,8 +611,8 @@ class Worker:
             confidence=res.confidence, body=body, title=item.title, url=item.url, labels=labels, close=close,
             duplicate_of=res.duplicate_of if res.is_duplicate else "",
             detail={"summary": res.summary, "reasoning": res.reasoning, "candidates": res.candidates,
-                    "suggested_labels": res.suggested_labels, "missing_info": res.missing_info},
-            auto=should_auto_publish(policy, "issue_triage", confidence=res.confidence, is_duplicate=res.is_duplicate),
+                    "suggested_labels": res.suggested_labels, "missing_info": res.missing_info, "injection": tripwires},
+            auto=should_auto_publish(policy, "issue_triage", confidence=res.confidence, is_duplicate=res.is_duplicate) and not tripwires,
         )
         return ""
 

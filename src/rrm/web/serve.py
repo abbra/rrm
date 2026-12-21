@@ -10,6 +10,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .. import urlguard
 from . import trace
 from .db import WebDB
 from .ldapauth import LDAP
@@ -47,10 +48,11 @@ def serve(data_dir: str | Path, *, host: str, port: int, public_url: str = "", w
           oidc_default_role: str = "viewer", oidc_allowed_domain: str = "", oidc_role_claim: str = "",
           oidc_role_map: str = "", ldap_url: str = "", ldap_user_dn: str = "", ldap_starttls: bool = False,
           ldap_default_role: str = "viewer", ldap_role_map: str = "", ldap_ca_file: str = "",
-          scim_token: str = "", scim_default_role: str = "viewer") -> int:
+          scim_token: str = "", scim_default_role: str = "viewer", block_private_urls: bool = False) -> int:
     if bool(tls_cert) != bool(tls_key):
         raise SystemExit("--tls-cert and --tls-key must be given together")
     configure_logging(log_format)
+    urlguard.configure(block_private=block_private_urls)
     ldap = None
     if ldap_url:
         try:
