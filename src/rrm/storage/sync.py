@@ -327,12 +327,39 @@ def merge_database(bundle: StoreBundle, source_db_path: str | Path) -> dict[str,
                         (c["contributor_id"],),
                     ).fetchall()
                 ]
-                bundle.contributors.ensure_contributor(
+                cid = bundle.contributors.ensure_contributor(
                     contributor_id=c["contributor_id"],
                     email=c["primary_email"],
                     name=c["display_name"],
                     extra_aliases=aliases,
                 )
+                # Carry over the source's stats: notes merge below, but totals and
+                # expertise live on the contributor row and must survive the merge.
+                local_row = bundle.contributors.conn.execute(
+                    "SELECT expertise_topics_json, total_submissions, total_findings "
+                    "FROM contributors WHERE contributor_id = ?",
+                    (cid,),
+                ).fetchone()
+                local_topics = set(json.loads(local_row["expertise_topics_json"])) if local_row else set()
+                merged_topics = sorted(local_topics | set(json.loads(c["expertise_topics_json"])))
+                bundle.contributors.conn.execute(
+                    """
+                    UPDATE contributors SET
+                        expertise_topics_json = ?,
+                        total_submissions = MAX(total_submissions, ?),
+                        total_findings = MAX(total_findings, ?),
+                        updated_at = ?
+                    WHERE contributor_id = ?
+                    """,
+                    (
+                        json.dumps(merged_topics),
+                        int(c["total_submissions"]),
+                        int(c["total_findings"]),
+                        utc_now_iso(),
+                        cid,
+                    ),
+                )
+                bundle.contributors.conn.commit()
             for n in src.execute("SELECT * FROM contributor_notes").fetchall():
                 bundle.contributors.upsert_note(
                     ContributorNote(
