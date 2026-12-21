@@ -3253,3 +3253,23 @@ def test_issue_triage_names_reviewed_prs_that_claim_to_fix_it(web: Harness) -> N
     web.hook(p, "issues", issue_payload(6, "Another zebra", "Different words entirely.", "2026-12-02T10:00:00+00:00"), "lp3")
     web.drain()
     assert not [i for i in web.req("GET", "/api/outbox?status=pending")[1]["items"] if i["target_ref"] == "6"]  # off: no note, nothing to say
+
+
+def test_editing_a_finding_rewrites_the_body_and_line_comment_without_dismissing_it(web: Harness) -> None:
+    p = make_project(web)
+    web.hook(p, "pull_request", pr_payload(), "d1")
+    web.drain()
+    item = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
+    full = web.req("GET", f"/api/outbox/{item['id']}")[1]
+    target = next(f for f in full["detail"]["findings"] if f["pattern_key"] == "unsafe-eval-exec")
+    url = f"/api/outbox/{item['id']}/findings"
+    assert web.req("POST", url, {"finding_id": target["finding_id"], "message": ""})[0] == 400
+    s, out = web.req("POST", url, {"finding_id": target["finding_id"], "message": "Use ast.literal_eval instead."})
+    assert s == 200 and "Use ast.literal_eval instead." in out["body"] and target["message"] not in out["body"]
+    assert out["detail"]["dismissed"] == []
+    inline = [i for i in out["detail"]["inline"] if i["finding_id"] == target["finding_id"]]
+    assert not inline or "Use ast.literal_eval instead." in inline[0]["body"]
+    web.req("POST", f"/api/outbox/{item['id']}/approve")
+    web.drain()
+    sent = [c for c in web.adapter.inline if c["finding_id"] == target["finding_id"]]  # type: ignore[attr-defined]
+    assert not sent or "ast.literal_eval" in sent[0]["body"]
