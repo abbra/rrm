@@ -59,6 +59,14 @@ class FakeAdapter:
         return parse_diff_submission(self.diff_text, classifier, title="auth: loader", author_name="alice",
                                      author_email="alice@example.com", description=self.description, submission_id=f"github-pr-{pr_id}")
 
+    reviewers_error: str | None = None
+
+    def request_reviewers(self, pr_id, handles):
+        if self.reviewers_error:
+            raise RuntimeError(self.reviewers_error)
+        self.calls.append(("reviewers", (pr_id, handles)))
+        return {"ok": 1}
+
     def post_review_body(self, pr_id, body, verdict="comment"):
         self.calls.append(("review", (pr_id, verdict, body)))
         return {"id": 1}
@@ -2484,3 +2492,24 @@ def test_duplicate_of_an_issue_in_another_project(web: Harness) -> None:
     assert item["duplicate_of"] == "other#1" and "duplicate of other#1" in item["body"]
     assert web.req("POST", "/api/projects", {"slug": "x", "name": "X", "forge": "github", "repo": "a/b",
                                               "policy": {"cross_project_duplicates": "a, b"}})[0] == 200
+
+
+def test_published_review_requests_the_suggested_reviewers(web: Harness) -> None:
+    p = make_project(web, assign_reviewers=True)
+
+    def publish(n: int) -> dict[str, Any]:
+        web.hook(p, "pull_request", pr_payload(n), f"d{n}")
+        web.drain()
+        row = web.db.q("SELECT id, detail_json FROM outbox ORDER BY id DESC LIMIT 1")[0]
+        detail = json.loads(row["detail_json"])
+        detail["suggested_reviewers"] = [{"handle": "carol", "topics": ["auth"], "submissions": 2}, {"handle": "bob", "topics": ["auth"], "submissions": 1}]
+        web.db.x("UPDATE outbox SET detail_json=? WHERE id=?", (json.dumps(detail), row["id"]))
+        assert web.req("POST", f"/api/outbox/{row['id']}/approve")[0] == 200
+        web.drain()
+        return web.req("GET", f"/api/outbox/{row['id']}")[1]
+
+    item = publish(1)
+    assert item["status"] == "published" and ("reviewers", ("1", ["carol", "bob"])) in web.adapter.calls
+    web.adapter.reviewers_error = "422 not a collaborator"
+    item = publish(2)  # a refused request does not fail the publish
+    assert item["status"] == "published" and "not a collaborator" in item["result"]["reviewers_error"]

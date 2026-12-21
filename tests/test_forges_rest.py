@@ -434,3 +434,16 @@ def test_every_forge_reports_ci_state(mock: MockForge) -> None:
     for forge in ("github", "forgejo", "bitbucket"):
         assert [(c["name"], c["state"]) for c in adapter(forge, mock, "o/r").fetch_ci("3")] == want, forge
     assert adapter("gitlab", mock, "o/r").fetch_ci("3") == [{"name": "pipeline", "state": "failure"}]
+
+
+def test_reviewers_are_requested_on_github_gitlab_and_forgejo(mock: MockForge) -> None:
+    mock.responses.update({
+        ("POST", "/api/v3/repos/o/r/pulls/3/requested_reviewers"): {}, ("POST", "/api/v1/repos/o/r/pulls/3/requested_reviewers"): {},
+        ("GET", "/api/v4/users"): [{"id": 77}], ("PUT", "/api/v4/projects/o%2Fr/merge_requests/3"): {}})
+    for forge in ("github", "forgejo", "gitlab"):
+        assert adapter(forge, mock, "o/r").request_reviewers("3", ["bob"])["reviewers"] == ["bob"]
+    assert {"reviewers": ["bob"]} in [s[2] for s in mock.sent()]
+    assert {"reviewer_ids": [77]} in [s[2] for s in mock.sent()]
+    from rrm.forges import ForgeUnsupported
+    with pytest.raises(ForgeUnsupported):
+        adapter("bitbucket", mock, "o/r").request_reviewers("3", ["bob"])
