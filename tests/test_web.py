@@ -3456,3 +3456,37 @@ def test_helm_chart_only_references_values_it_defines() -> None:
         assert m.group(1) in top, m.group(0)
         if m.group(2) and m.group(1) in sub_keys:
             assert m.group(2) in sub_keys[m.group(1)], m.group(0)
+
+
+def _slack_call(web: Harness, key: str, who: str, action: str, oid: int, *, ts: int | None = None, sig: str | None = None):
+    import hashlib, hmac, time, urllib.parse
+    body = urllib.parse.urlencode({"payload": json.dumps({"user": {"username": who}, "actions": [{"action_id": action, "value": str(oid)}]})}).encode()
+    ts = int(time.time()) if ts is None else ts
+    sig = sig or "v0=" + hmac.new(key.encode(), f"v0:{ts}:".encode() + body, hashlib.sha256).hexdigest()
+    return web.req("POST", "/integrations/slack", raw=body, headers={"X-Slack-Request-Timestamp": str(ts), "X-Slack-Signature": sig,
+                                                                       "Content-Type": "application/x-www-form-urlencoded"})
+
+
+def test_slack_buttons_decide_queue_items_for_verified_approvers_only(web: Harness, monkeypatch) -> None:
+    key = "slack-signing-secret"
+    assert _slack_call(web, key, "admin", "drop", 1)[0] == 404  # not configured
+    monkeypatch.setenv("RRM_SLACK_SIGNING_SECRET", key)
+    p = make_project(web)
+    web.hook(p, "pull_request", pr_payload(1), "s1")
+    web.drain()
+    oid = web.req("GET", "/api/outbox")[1]["items"][0]["id"]
+    assert _slack_call(web, key, "admin", "drop", oid, sig="v0=bad")[0] == 401
+    assert _slack_call(web, key, "admin", "drop", oid, ts=1)[0] == 401  # replayed
+    web.db.create_user("viewer1", "correct horse", "viewer")
+    s, out = _slack_call(web, key, "viewer1", "drop", oid)
+    assert s == 200 and "no approver" in out["text"]
+    assert web.req("GET", f"/api/outbox/{oid}")[1]["status"] == "pending"
+    s, out = _slack_call(web, key, "admin", "drop", oid)
+    assert s == 200 and "dropped by admin" in out["text"]
+    assert web.req("GET", f"/api/outbox/{oid}")[1]["status"] == "dropped"
+    # buttons are attached to the Slack message only when the callback can be verified
+    sent = []
+    monkeypatch.setattr("rrm.web.notify.urlguard.urlopen", lambda req, timeout=None: sent.append(json.loads(req.data)) or __import__("contextlib").nullcontext())
+    from rrm.web.notify import _send_slack
+    _send_slack({"target": "https://hooks.slack.test/x"}, "s", "t", {"outbox_id": oid})
+    assert [e["action_id"] for e in sent[0]["blocks"][1]["elements"]] == ["approve", "drop"]
