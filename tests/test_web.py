@@ -1730,3 +1730,45 @@ def test_ignoring_every_finding_turns_the_verdict_into_approve(web: Harness) -> 
     web.drain()
     item = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
     assert item["verdict"] == "approve" and web.req("GET", f"/api/outbox/{item['id']}")[1]["detail"]["findings"] == []
+
+
+def test_dismissed_findings_leave_the_body_and_line_comments(web: Harness) -> None:
+    p = make_project(web)
+    web.hook(p, "pull_request", pr_payload(), "d1")
+    web.drain()
+    item = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
+    full = web.req("GET", f"/api/outbox/{item['id']}")[1]
+    target = next(f for f in full["detail"]["findings"] if f["pattern_key"] == "unsafe-eval-exec")
+    assert "unsafe-eval-exec" in full["body"]
+    s, out = web.req("POST", f"/api/outbox/{item['id']}/findings", {"finding_id": target["finding_id"]})
+    assert s == 200 and out["body_regenerated"] and "unsafe-eval-exec" not in out["body"] and "bare-except" in out["body"]
+    assert out["body"].endswith(full["body"].splitlines()[-1])  # footer intact
+    assert web.req("POST", f"/api/outbox/{item['id']}/findings", {"finding_id": "nope"})[0] == 404
+    web.req("POST", f"/api/outbox/{item['id']}/approve")
+    web.drain()
+    assert target["finding_id"] not in [c["finding_id"] for c in web.adapter.inline]  # type: ignore[attr-defined]
+    assert web.adapter.inline  # type: ignore[attr-defined]  # the others are still sent
+    assert web.req("POST", f"/api/outbox/{item['id']}/findings", {"finding_id": target["finding_id"]})[0] == 409  # published
+
+
+def test_dismissing_after_a_manual_edit_keeps_the_edited_text(web: Harness) -> None:
+    p = make_project(web)
+    web.hook(p, "pull_request", pr_payload(), "d1")
+    web.drain()
+    item = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
+    web.req("PUT", f"/api/outbox/{item['id']}", {"body": "my own words"})
+    fid = web.req("GET", f"/api/outbox/{item['id']}")[1]["detail"]["findings"][0]["finding_id"]
+    out = web.req("POST", f"/api/outbox/{item['id']}/findings", {"finding_id": fid})[1]
+    assert out["body"] == "my own words" and out["body_regenerated"] is False
+
+
+def test_restoring_a_finding_puts_it_back(web: Harness) -> None:
+    p = make_project(web)
+    web.hook(p, "pull_request", pr_payload(), "d1")
+    web.drain()
+    item = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
+    full = web.req("GET", f"/api/outbox/{item['id']}")[1]
+    fid = full["detail"]["findings"][0]["finding_id"]
+    web.req("POST", f"/api/outbox/{item['id']}/findings", {"finding_id": fid})
+    back = web.req("POST", f"/api/outbox/{item['id']}/findings", {"finding_id": fid, "dismissed": False})[1]
+    assert back["body"] == full["body"] and back["detail"]["dismissed"] == []
