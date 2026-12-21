@@ -71,6 +71,9 @@ class FakeAdapter:
         return {}
 
 
+_REAL_PROJECT_ADAPTER = worker_mod.project_adapter  # the Harness replaces it with a fake
+
+
 class Harness:
     def __init__(self, tmp: Path) -> None:
         self.db = WebDB(tmp / "web.db")
@@ -2109,3 +2112,58 @@ def test_oidc_state_is_single_use_and_bound_to_the_browser(web: Harness) -> None
     assert web.req("GET", "/api/oidc/callback?code=x&state=s3")[0] == 400  # no matching cookie
     web.app.oidc = None
     assert web.req("GET", "/api/oidc/login")[0] == 404
+
+
+def test_github_app_credentials_mint_cached_installation_tokens(web: Harness, monkeypatch) -> None:
+    from rrm.web import github_app
+
+    p = make_project(web)
+    pem = "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"
+    bad = [{"github_app": {"app_id": "x", "installation_id": "1", "private_key": pem}},
+           {"github_app": {"app_id": "1", "installation_id": "1", "private_key": "nope"}}]
+    for body in bad:
+        assert web.req("PUT", f"/api/projects/{p['id']}", body)[0] == 400
+    s, out = web.req("PUT", f"/api/projects/{p['id']}", {"github_app": {"app_id": "12", "installation_id": "34", "private_key": pem}})
+    assert s == 200 and out["github_app"] == {"app_id": "12", "installation_id": "34"} and "abc" not in json.dumps(out)
+    assert web.req("PUT", f"/api/projects/{p['id']}", {"name": "Renamed"})[1]["github_app"]["app_id"] == "12"  # key kept
+    assert web.db.get_project(p["id"])["llm"]["github_app"]["private_key"] == pem
+    assert web.req("GET", f"/api/projects/{p['id']}/export")[1]["llm"].keys() == {"provider", "model", "base_url"}
+
+    signed, requested = [], []
+    monkeypatch.setattr(github_app, "make_jwt", lambda app_id, key, now=None: signed.append((app_id, key)) or "jwt.value.sig")
+
+    def fake_open(req):
+        requested.append((req.full_url, req.headers["Authorization"]))
+        return json.dumps({"token": "ghs_inst", "expires_at": "2099-01-01T00:00:00Z"}).encode()
+
+    monkeypatch.setattr(github_app, "_urlopen_retry", fake_open)
+    github_app._cache.clear()
+    proj = web.db.get_project(p["id"])
+    assert github_app.installation_token(proj) == "ghs_inst" and github_app.installation_token(proj) == "ghs_inst"
+    assert len(requested) == 1 and requested[0][0].endswith("/app/installations/34/access_tokens")  # second call was cached
+    assert requested[0][1] == "Bearer jwt.value.sig" and signed == [("12", pem)]
+    # the adapter then authenticates with the installation token
+    assert _REAL_PROJECT_ADAPTER(proj).token == "ghs_inst"
+    # an empty github_app removes it
+    assert web.req("PUT", f"/api/projects/{p['id']}", {"github_app": {}})[1]["github_app"] is None
+
+
+def test_github_app_jwt_is_a_valid_rs256_token(tmp_path: Path) -> None:
+    import base64
+    import shutil
+    import subprocess
+
+    if not shutil.which("openssl"):
+        pytest.skip("openssl not installed")
+    from rrm.web.github_app import make_jwt
+
+    key = subprocess.run(["openssl", "genrsa", "2048"], capture_output=True, check=True, text=True).stdout
+    pub = tmp_path / "pub.pem"
+    pub.write_text(subprocess.run(["openssl", "rsa", "-pubout"], input=key, capture_output=True, check=True, text=True).stdout)
+    head, body, sig = make_jwt("99", key, now=1_000_000).split(".")
+    pad = lambda s: base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))  # noqa: E731
+    assert json.loads(pad(body)) == {"iat": 999_940, "exp": 1_000_540, "iss": "99"}
+    (tmp_path / "sig").write_bytes(pad(sig))
+    ok = subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(pub), "-signature", str(tmp_path / "sig")],
+                        input=f"{head}.{body}".encode(), capture_output=True)
+    assert ok.returncode == 0
