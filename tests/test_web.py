@@ -831,3 +831,43 @@ def test_redeliver_range_pages_and_validates(web: Harness, monkeypatch: pytest.M
     assert web.req("POST", url, body)[0] == 409
     web.cookie = ""
     assert web.req("POST", url, body)[0] == 401
+
+
+@pytest.mark.parametrize("peer,xff,expect", [
+    ("10.0.0.5", "203.0.113.9", "203.0.113.9"),
+    ("10.0.0.5", "198.51.100.1, 203.0.113.9", "203.0.113.9"),  # client-supplied hop to the left is ignored
+    ("10.0.0.5", "203.0.113.9, 10.0.0.7", "203.0.113.9"),  # chained trusted proxies are skipped
+    ("10.0.0.5", "", "10.0.0.5"),
+    ("10.0.0.5", "not-an-ip", "not-an-ip"),
+    ("192.0.2.1", "203.0.113.9", "192.0.2.1"),  # untrusted peer: header is spoofable, ignored
+])
+def test_client_ip_trusts_forwarded_for_only_from_trusted_proxies(tmp_path: Path, peer: str, xff: str, expect: str) -> None:
+    db = WebDB(tmp_path / "web.db")
+    assert App(db, tmp_path, trusted_proxies=("10.0.0.0/8",)).client_ip(peer, xff) == expect
+    assert App(db, tmp_path).client_ip(peer, xff) == peer  # default: no proxies trusted
+    db.close()
+
+
+def test_native_tls_serves_https(tmp_path: Path) -> None:
+    import shutil
+    import ssl
+    import subprocess
+
+    if not shutil.which("openssl"):
+        pytest.skip("openssl not available")
+    cert, key = tmp_path / "c.pem", tmp_path / "k.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(cert),
+                    "-days", "1", "-subj", "/CN=localhost"], check=True, capture_output=True)
+    db = WebDB(tmp_path / "web.db")
+    srv = make_server(App(db, tmp_path), "127.0.0.1", 0, tls=(str(cert), str(key)))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        ctx = ssl.create_default_context(cafile=str(cert))
+        ctx.check_hostname = False
+        url = f"https://127.0.0.1:{srv.server_address[1]}/healthz"
+        assert urllib.request.urlopen(url, context=ctx).status == 200
+        with pytest.raises(Exception):  # plain HTTP against the TLS port must not work
+            urllib.request.urlopen(url.replace("https", "http"), timeout=3)
+    finally:
+        srv.shutdown()
+        db.close()
