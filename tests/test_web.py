@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.server
 import json
 import threading
 import urllib.error
@@ -1110,3 +1111,59 @@ def test_stale_issues_get_one_nudge_per_idle_period(web: Harness) -> None:
     assert item["target_ref"] == "1" and "30 days" in item["body"] and item["labels"] == ["stale"]
     web.req("POST", f"/api/outbox/{item['id']}/drop")
     assert web.worker.nudge_stale() == 0  # dropping it does not bring it straight back
+
+
+class SlackSink(http.server.BaseHTTPRequestHandler):
+    bodies: list[dict[str, Any]] = []
+    status = 200
+
+    def do_POST(self) -> None:
+        SlackSink.bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        self.send_response(SlackSink.status)
+        self.end_headers()
+
+    def log_message(self, *a: Any) -> None:
+        pass
+
+
+def _sink() -> tuple[http.server.ThreadingHTTPServer, str]:
+    SlackSink.bodies, SlackSink.status = [], 200
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlackSink)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}/hook/SECRET"
+
+
+def test_slack_channel_is_notified_of_pending_items_and_hides_its_url(web: Harness) -> None:
+    srv, url = _sink()
+    try:
+        p = make_project(web)
+        s, ch = web.req("POST", "/api/channels", {"name": "ops", "kind": "slack", "target": url, "events": ["outbox_pending"]})
+        assert s == 200 and "SECRET" not in json.dumps(ch) and ch["target_hint"].endswith("/…")
+        assert "SECRET" not in json.dumps(web.req("GET", "/api/channels")[1])
+        web.hook(p, "pull_request", pr_payload(), "d1")
+        web.drain()
+        web.worker.notifier.flush()
+        assert len(SlackSink.bodies) == 1 and "waiting for approval" in SlackSink.bodies[0]["text"]
+        item = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
+        web.req("POST", f"/api/outbox/{item['id']}/approve")
+        web.drain()
+        web.worker.notifier.flush()
+        assert len(SlackSink.bodies) == 1  # "published" was not subscribed to
+        SlackSink.status = 500
+        s, r = web.req("POST", f"/api/channels/{ch['id']}/test")
+        assert r["ok"] is False and "500" in r["error"]
+        assert "500" in web.req("GET", "/api/channels")[1]["items"][0]["last_error"]
+    finally:
+        srv.shutdown()
+
+
+def test_channel_validation_and_permissions(web: Harness) -> None:
+    good = {"name": "n", "kind": "email", "target": "a@example.test", "events": ["job_failed"]}
+    assert web.req("POST", "/api/channels", {**good, "target": "nonsense"})[0] == 400
+    assert web.req("POST", "/api/channels", {**good, "kind": "pager"})[0] == 400
+    assert web.req("POST", "/api/channels", {**good, "events": ["nope"]})[0] == 400
+    assert web.req("POST", "/api/channels", {**good, "project_id": 99})[0] == 400
+    assert web.req("POST", "/api/channels", good)[0] == 200
+    assert web.req("POST", "/api/channels", good)[0] == 409  # unique name
+    _login_as(web, "v", "viewer")
+    assert web.req("GET", "/api/channels")[0] == 403
