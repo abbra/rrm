@@ -525,3 +525,22 @@ def test_pull_requests_are_labelled_on_github_gitlab_and_forgejo_but_not_bitbuck
     assert {"labels": ["a", "b"]} in [s[2] for s in mock.sent()] and {"add_labels": "a,b"} in [s[2] for s in mock.sent()]
     with pytest.raises(ForgeUnsupported):
         adapter("bitbucket", mock, "o/r").add_pr_labels("3", ["a"])
+
+
+def test_gerrit_and_azure_show_suggestions_as_plain_code_and_gerrit_falls_back_when_a_line_is_refused(mock: MockForge) -> None:
+    fence = {"path": "a.py", "line": 2, "body": "use this\n```suggestion\ny = 3\n```\n"}
+    mock.responses[("POST", "/a/changes/5/revisions/current/review")] = ")]}'\n{}"
+    g = create_forge_adapter("gerrit", repo="acme/demo", host=mock.url, token="alice:pw", use_cli=False)
+    g.post_review_inline("5", "summary", "comment", [fence])
+    msg = mock.sent()[-1][2]["comments"]["a.py"][0]["message"]
+    assert "```suggestion" not in msg and "Suggested replacement:\n```\ny = 3\n```" in msg
+    mock.requests.clear()
+    mock.failures.append((400, {}))  # the refused review: a line outside the change
+    res = g.post_review_inline("5", "summary", "comment", [fence])
+    assert res["inline_failed"] == 1 and "Line comments" in mock.sent()[-1][2]["message"]
+    base = "/acme/demo/_apis/git/repositories/repo"
+    mock.responses[("POST", f"{base}/pullRequests/9/threads")] = {"id": 4}
+    mock.requests.clear()
+    a = create_forge_adapter("azure", repo="demo/repo", host=mock.url + "/acme", token="pat", use_cli=False)
+    a.post_review_inline("9", "summary", "comment", [fence])
+    assert "```suggestion" not in mock.sent()[0][2]["comments"][0]["content"]
