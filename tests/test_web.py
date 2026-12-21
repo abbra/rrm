@@ -1056,3 +1056,20 @@ def test_feedback_stats_count_kept_edited_and_dropped(web: Harness) -> None:
     row = next(r for r in st["projects"] if r["project"] == p["slug"])
     assert (row["total"], row["approved"], row["edited"], row["dropped"], row["pending"]) == (4, 2, 1, 1, 1)
     assert st["verdicts"][0]["key"] == "comment" and st["verdicts"][0]["total"] == 4
+
+
+def test_maintainer_corrects_duplicate_decision(web: Harness) -> None:
+    p = make_project(web, duplicate_action="comment_close", duplicate_threshold=0.5)
+    for n, day in ((1, "01"), (2, "02")):
+        web.hook(p, "issues", issue_payload(n, "Crash parsing empty config file", "KeyError crash when config.toml is empty.", f"2026-12-{day}T10:00:00+00:00"), f"i{n}")
+        web.drain()
+    item = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
+    url = f"/api/outbox/{item['id']}/duplicate"
+    assert web.req("POST", url, {"duplicate_of": "99"})[0] == 400  # not a shown candidate
+    s, out = web.req("POST", url, {"duplicate_of": ""})
+    assert s == 200 and out["duplicate_of"] == "" and out["verdict"] == "ok"
+    assert out["close"] is False and "duplicate" not in out["labels"] and out["body"] == ""
+    s, out = web.req("POST", url, {"duplicate_of": "#1"})
+    assert out["duplicate_of"] == "1" and out["close"] is True and out["labels"][0] == "duplicate" and "#1" in out["body"]
+    web.req("POST", f"/api/outbox/{item['id']}/approve")
+    assert web.req("POST", url, {"duplicate_of": ""})[0] == 409  # decided items are frozen
