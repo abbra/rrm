@@ -323,11 +323,13 @@ class Worker:
         kept = filter_findings(policy, record.findings)
         verdict = effective_verdict(policy, "approve" if record.findings and not kept else record.verdict)  # all of them were ignorable
         record = dataclasses.replace(record, verdict=verdict, findings=kept)
+        notes = memory_note(issues, related) + reviewers_note(suggested)
         self._queue(
-            project, job, "pr_review", job["ref"], verdict=verdict, body=format_review_markdown(record) + memory_note(issues, related) + reviewers_note(suggested),
+            project, job, "pr_review", job["ref"], verdict=verdict, body=format_review_markdown(record) + notes,
             title=submission.title, url=submission.url,
             detail={"review_id": record.review_id, "summary": record.summary,
                     "findings": [dataclasses.asdict(f) for f in record.findings], "inline": inline_comments(record.findings, submission.diff_text) if policy["inline_comments"] else [],
+                    "model": record.model, "mode": record.mode, "notes": notes, "dismissed": [],
                     "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related},
             auto=should_auto_publish(policy, "pr_review", verdict=verdict, findings=len(record.findings), paths=files),
         )

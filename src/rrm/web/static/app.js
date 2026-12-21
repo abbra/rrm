@@ -444,12 +444,22 @@ function diffView(id) {
   return d;
 }
 
-function findingsTable(findings) {
-  return table(['Severity', 'Pattern', 'Location', 'Message'], findings.map((f) => [
+function findingsTable(findings, toggle, dismissed = []) {
+  const off = new Set(dismissed);
+  return table(['Severity', 'Pattern', 'Location', 'Message', ...(toggle ? [''] : [])], findings.map((f) => [
     badge(f.severity || '?', SEV_CLS[String(f.severity).toLowerCase()] || ''),
     f.pattern_key,
     f.file_path ? `${f.file_path}${f.line ? `:${f.line}` : ''}` : '',
-    h('div', { class: 'msg' }, f.message, f.suggestion && h('div', { class: 'sugg' }, `Suggestion: ${f.suggestion}`)),
+    h('div', { class: off.has(f.finding_id) ? 'msg dismissed' : 'msg' }, f.message, f.suggestion && h('div', { class: 'sugg' }, `Suggestion: ${f.suggestion}`)),
+    ...(toggle ? [(() => {
+      const b = btn(off.has(f.finding_id) ? 'Restore' : 'Dismiss', async () => {
+        const nowOff = await toggle(f, !off.has(f.finding_id));
+        nowOff ? off.add(f.finding_id) : off.delete(f.finding_id);
+        b.textContent = nowOff ? 'Restore' : 'Dismiss';
+        b.closest('tr').querySelector('.msg').classList.toggle('dismissed', nowOff);
+      }, 'small');
+      return b;
+    })()] : []),
   ]), 'No findings.');
 }
 
@@ -485,7 +495,12 @@ async function outboxDetail(id, reload) {
   };
 
   const detail = full.kind === 'pr_review'
-    ? [h('h3', null, 'Review'), d.summary && h('p', { class: 'summary' }, d.summary), findingsTable(d.findings || []), diffView(id)]
+    ? [h('h3', null, 'Review'), d.summary && h('p', { class: 'summary' }, d.summary), findingsTable(d.findings || [], editable && (async (f, off) => {
+        const r = await api('POST', `/api/outbox/${id}/findings`, { finding_id: f.finding_id, dismissed: off });
+        full.body = r.body;
+        if (r.body_regenerated) ta.value = r.body; else toast('Finding dismissed; the edited text was left as is', 'info');
+        return off;
+      }), d.dismissed || []), diffView(id)]
     : [h('h3', null, 'Triage'),
       d.summary && h('p', { class: 'summary' }, d.summary),
       d.reasoning && h('details', null, h('summary', null, 'Reasoning'), h('p', { class: 'summary' }, d.reasoning)),

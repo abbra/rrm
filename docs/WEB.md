@@ -226,3 +226,7 @@ With `inline_comments` on (default), findings that name a file and a line the di
 Per project: `review_guidelines` (up to 4000 characters, added to the reviewer prompt), `ignore_patterns` (finding pattern keys never reported), `min_severity` (drop findings below it). If every finding is dropped, the verdict becomes `approve` (still subject to `allowed_verdicts`). Dropped findings are filtered from the queued review and its line comments, but remain in the project's review memory.
 
 `chunk_large_diffs` (default on): a diff longer than one prompt (32,000 characters) is reviewed in pieces split at file boundaries (an oversized single file is cut at line breaks); findings are merged and the worst verdict wins. Previously the tail of a large diff was silently truncated. `max_diff_bytes` still caps the total.
+
+## Dismissing findings
+
+On a pending or failed PR review, each finding has Dismiss/Restore. A dismissed finding is removed from the line comments and, unless you edited the text yourself, from the review body (which is regenerated; summary, memory and reviewer notes are kept). If you edited the text it is left as is and the UI says so. The finding is also marked `dismissed` in the project's review memory. API: `POST /api/outbox/<id>/findings {"finding_id", "dismissed": true|false}`.

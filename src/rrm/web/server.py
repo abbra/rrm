@@ -23,7 +23,8 @@ from urllib.parse import parse_qs, urlparse
 
 from ..storage.sync import StoreBundle
 from . import openapi
-from ..forges import ForgeUnsupported
+from ..forges import ForgeUnsupported, format_review_markdown
+from ..models import ReviewFinding, ReviewRecord
 from ..topics import TopicClassifier
 from . import totp
 from .db import OUTBOX_STATUSES, ROLES, WebDB, now_iso
@@ -217,6 +218,7 @@ class App:
         r("GET", r"/api/outbox/(\d+)", lambda c, i: self._outbox_public(self._outbox(i), True))
         r("PUT", r"/api/outbox/(\d+)", self.outbox_edit)
         r("GET", r"/api/outbox/(\d+)/diff", self.outbox_diff)
+        r("POST", r"/api/outbox/(\d+)/findings", self.outbox_finding)
         r("POST", r"/api/outbox/(\d+)/(approve|drop|requeue)", self.outbox_decide)
         r("POST", r"/api/outbox/(\d+)/duplicate", self.outbox_duplicate)
         r("GET", "/api/jobs", self.jobs_list)
@@ -721,6 +723,34 @@ class App:
             raise ApiError(404, "the diff is no longer in the review memory")
         diff = row["diff_text"]
         return {"diff": diff[:self.DIFF_MAX], "truncated": len(diff) > self.DIFF_MAX}
+
+    def outbox_finding(self, c: "Request", oid: str) -> dict[str, Any]:
+        """Dismiss (or restore) one finding of a pending review: it leaves the line comments and, if the text was not edited, the body."""
+        item, b = self._outbox(oid), c.json()
+        detail = dict(item["detail"] or {})
+        fid, dismissed = str(b.get("finding_id", "")), bool(b.get("dismissed", True))
+        if item["kind"] != "pr_review" or item["status"] not in ("pending", "failed"):
+            raise ApiError(409, "only pending or failed PR reviews have dismissible findings")
+        if fid not in {f["finding_id"] for f in detail.get("findings", [])}:
+            raise ApiError(404, "no such finding in this review")
+        gone = [x for x in detail.get("dismissed", []) if x != fid] + ([fid] if dismissed else [])
+        detail["dismissed"] = gone
+        regenerated = not item["edited"]
+        body = item["body"]
+        if regenerated:
+            kept = [ReviewFinding(**f) for f in detail["findings"] if f["finding_id"] not in gone]
+            body = format_review_markdown(ReviewRecord(
+                review_id=detail["review_id"], submission_id="", created_at="", model=detail.get("model", ""), mode=detail.get("mode", ""),
+                summary=detail.get("summary", ""), verdict=item["verdict"], findings=kept)) + detail.get("notes", "")
+        self.db.x("UPDATE outbox SET body = ?, detail_json = ? WHERE id = ?", (body, json.dumps(detail), item["id"]))
+        project = self.db.get_project(item["project_id"])
+        if project:  # the memory learns which findings maintainers rejected
+            with StoreBundle(project_config(self.root, project)) as bundle:
+                bundle.reviews.set_finding_status(fid, "dismissed" if dismissed else "open")
+        self.db.audit(c.user["username"], "finding_dismiss" if dismissed else "finding_restore", f"{oid} {fid}")
+        out = self._outbox_public(self._outbox(oid), with_detail=True)
+        out["body_regenerated"] = regenerated
+        return out
 
     def outbox_edit(self, c: "Request", oid: str) -> dict[str, Any]:
         item, b = self._outbox(oid), c.json()

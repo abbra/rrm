@@ -253,6 +253,10 @@ class ReviewStore(SQLiteBaseStore):
         self.touch_updated()
         self.conn.commit()
 
+    def set_finding_status(self, finding_id: str, status: str) -> None:
+        self.conn.execute("UPDATE findings SET status = ? WHERE finding_id = ?", (status, finding_id))
+        self.conn.commit()
+
     def count_reviews(self) -> int:
         return int(self.conn.execute("SELECT COUNT(*) FROM reviews").fetchone()[0])
 
