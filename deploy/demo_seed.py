@@ -1,7 +1,8 @@
 """Fill an empty data dir with a demo project, a few queue items and webhook history (no forge or LLM needed).
 
-Usage: python deploy/demo_seed.py DATA_DIR [--history-only]   (then: rrm --data-dir DATA_DIR web serve ...)
+Usage: python deploy/demo_seed.py DATA_DIR [--history-only | --more]   (then: rrm --data-dir DATA_DIR web serve ...)
 --history-only adds just the already-decided items to a data dir that already has the demo project.
+--more adds jobs, events, deliveries, audit entries and more queue items (for looking at long lists).
 """
 import sys
 from pathlib import Path
@@ -13,6 +14,7 @@ root = Path(sys.argv[1])
 root.mkdir(parents=True, exist_ok=True)
 db = WebDB(root / "web.db", load_box(root))
 history_only = "--history-only" in sys.argv
+more_only = "--more" in sys.argv
 
 
 def history(pid: int) -> None:
@@ -33,6 +35,41 @@ def history(pid: int) -> None:
             db.x("UPDATE outbox SET edited = 1 WHERE id = ?", (oid,))
 
 
+def more(pid: int) -> None:
+    """Long lists: finished and failed jobs, events, deliveries of every outcome, audit lines and pending queue items."""
+    jobs = [("review_pr", "8", "done", ""), ("review_pr", "9", "done", ""), ("triage_issue", "44", "done", ""),
+            ("review_pr", "10", "failed", "LLM call failed: HTTP 503 from the provider after 3 attempts"),
+            ("triage_issue", "45", "failed", "forge returned 404 for issues/45 (deleted?)"),
+            ("review_pr", "11", "done", ""), ("triage_issue", "46", "queued", ""), ("review_pr", "12", "queued", "")]
+    for kind, ref, status, err in jobs:
+        jid = db.enqueue_job(pid, kind, ref, {"seeded": True})
+        db.x("UPDATE jobs SET status = ?, error = ?, attempts = ?, started_at = created_at, finished_at = CASE WHEN ? IN ('done','failed') THEN created_at ELSE '' END, run_after = ? WHERE id = ?",
+             (status, err, 3 if status == "failed" else 1 if status == "done" else 0, status, "9999-01-01T00:00:00+00:00" if status == "queued" else "2000-01-01T00:00:00+00:00", jid))
+        if status != "queued":
+            db.add_job_log(jid, "error" if err else "info", err or f"reviewed {ref}")
+    outcomes = [("pull_request", "queued", 200, ""), ("issues", "queued", 200, ""), ("issue_comment", "ignored", 200, "event not handled"),
+                ("push", "ignored", 200, "event not handled"), ("pull_request", "rejected", 401, "bad signature"),
+                ("pull_request", "duplicate", 200, "delivery already processed"), ("ping", "ignored", 200, ""),
+                ("pull_request", "rejected", 403, "project is disabled"), ("issues", "queued", 200, ""), ("pull_request", "failed", 500, "internal error")]
+    for n, (ev, out, http, why) in enumerate(outcomes, 10):
+        db.log_delivery(pid, f"demo-{n}", ev, out, http, why, f"203.0.113.{n}", 900 + n * 37)
+        if out in ("queued", "ignored"):
+            db.record_event(pid, f"demo-{n}", ev, "opened", str(n), "processed" if out == "queued" else "ignored", why)
+    for who, action, detail in [("demo", "login", "from 127.0.0.1"), ("demo", "project_update", "demo"), ("demo", "user_create", "testuser (approver)"),
+                                ("demo", "team_create", "Core"), ("demo", "channel_create", "slack-reviews (slack)"),
+                                ("demo", "outbox_approve", "#3 pr_review acme/widgets#7"), ("demo", "outbox_drop", "#5 issue_triage acme/widgets#43 (not useful)"),
+                                ("system", "cleanup", "removed 12 deliveries, 3 jobs"), ("demo", "token_create", "ci-script")]:
+        db.audit(who, action, detail)
+    for ref, title, verdict, conf in [("13", "Replace deprecated render() call", "approve", 0.86), ("14", "Add retry to webhook sender", "request_changes", 0.74),
+                                      ("47", "Typo in README", "new", 0.55), ("48", "Widget list is empty after upgrade", "duplicate", 0.93)]:
+        kind = "pr_review" if verdict in ("approve", "request_changes") else "issue_triage"
+        db.add_outbox(pid, None, kind, ref, title=title, url=f"https://github.com/acme/widgets/{'pull' if kind == 'pr_review' else 'issues'}/{ref}",
+                      verdict=verdict, confidence=conf, body=f"Seeded {verdict} result for #{ref}.", detail={"summary": title})
+
+
+if more_only:
+    more(db.get_project_by_slug("demo")["id"])
+    sys.exit("added jobs, deliveries, audit lines and queue items")
 if history_only:
     history(db.get_project_by_slug("demo")["id"])
     sys.exit(f"added {11} decided items")

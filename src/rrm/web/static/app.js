@@ -77,7 +77,11 @@ function table(head, rows, empty = 'Nothing to show.') {
   const stack = head.every((x) => typeof x === 'string');
   return h('div', { class: stack ? 'table-wrap stack' : 'table-wrap' }, h('table', null,
     h('thead', null, h('tr', null, head.map((x) => h('th', { scope: 'col' }, x)))),
-    h('tbody', null, rows.map((r) => h('tr', null, r.map((c, i) => h('td', stack ? { 'data-label': head[i] } : null, c)))))));
+    h('tbody', null, rows.map((r) => h('tr', null, r.map((c, i) => {
+      const td = h('td', stack ? { 'data-label': head[i] } : null, c);
+      if (stack && !td.textContent.trim() && !td.querySelector('button, a, input, select, img, svg')) td.dataset.empty = '';
+      return td;
+    }))))));
 }
 
 function pager(total, offset, go) {

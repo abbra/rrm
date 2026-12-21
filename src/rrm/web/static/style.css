@@ -310,9 +310,9 @@ h3 { font-size: .95rem; font-weight: 650; margin: 1.25rem 0 .6rem; }
   .stack table, .stack tbody, .stack tr, .stack td { display: block; width: 100%; }
   .stack thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .stack tr { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: .75rem; padding: .35rem 0; }
-  .stack td { display: grid; grid-template-columns: 6.5rem 1fr; gap: .75rem; border: 0; padding: .4rem .9rem; overflow-wrap: anywhere; }
+  .stack td { display: grid; grid-template-columns: 6.5rem 1fr; gap: .75rem; border: 0; padding: .25rem .9rem; overflow-wrap: anywhere; }
   .stack td::before { content: attr(data-label); font-size: .72rem; font-weight: 650; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); padding-top: .15rem; }
-  .stack td:empty { display: none; }
+  .stack td:empty, .stack td[data-empty] { display: none; }
   .stack td[data-label=""] { grid-template-columns: 1fr; }
   .stack td[data-label=""]::before { display: none; }
   .table-wrap.inner.stack tr { background: var(--bg); }
