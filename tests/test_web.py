@@ -2786,3 +2786,72 @@ def test_scim_provisions_deactivates_and_never_touches_other_accounts(web: Harne
     assert call("DELETE", f"/Users/{uid}")[0] == 204
     assert call("GET", f"/Users/{uid}")[0] == 404
     web.cookie = cookie
+
+
+# ---- passkeys ----
+def test_passkey_registration_and_login(web: Harness) -> None:
+    import hashlib
+    import secrets
+    import struct
+    from rrm.web import webauthn as W
+
+    web.app.public_url = "https://rrm.example.org"
+    rp, origin = "rrm.example.org", "https://rrm.example.org"
+
+    def enc(v: Any) -> bytes:  # minimal CBOR encoder
+        def head(major: int, n: int) -> bytes:
+            return bytes([major << 5 | n]) if n < 24 else bytes([major << 5 | 24, n]) if n < 256 else bytes([major << 5 | 25]) + n.to_bytes(2, "big")
+        if isinstance(v, int):
+            return head(0, v) if v >= 0 else head(1, -1 - v)
+        if isinstance(v, bytes):
+            return head(2, len(v)) + v
+        if isinstance(v, str):
+            return head(3, len(v.encode())) + v.encode()
+        return head(5, len(v)) + b"".join(enc(k) + enc(x) for k, x in v.items())
+
+    d = secrets.randbelow(W.N - 1) + 1
+    qx, qy = W._mul(d, W.G)  # type: ignore[misc]
+    cred = secrets.token_bytes(16)
+
+    def sign(msg: bytes) -> bytes:
+        z, k = int.from_bytes(hashlib.sha256(msg).digest(), "big"), secrets.randbelow(W.N - 1) + 1
+        r = W._mul(k, W.G)[0] % W.N  # type: ignore[index]
+        s = pow(k, -1, W.N) * (z + r * d) % W.N
+        ints = [x.to_bytes(33, "big").lstrip(b"\0") for x in (r, s)]
+        ints = [b"\0" + x if x[0] & 0x80 else x for x in ints]
+        body = b"".join(b"\x02" + bytes([len(x)]) + x for x in ints)
+        return b"\x30" + bytes([len(body)]) + body
+
+    def client(kind: str, challenge: str, o: str = origin) -> bytes:
+        return json.dumps({"type": kind, "challenge": challenge, "origin": o}).encode()
+
+    code, opts = web.req("POST", "/api/me/passkeys/begin")
+    assert code == 200 and opts["rp"]["id"] == rp
+    key = {1: 2, 3: -7, -1: 1, -2: qx.to_bytes(32, "big"), -3: qy.to_bytes(32, "big")}
+    auth = (hashlib.sha256(rp.encode()).digest() + b"\x45" + struct.pack(">I", 0) + bytes(16)
+            + struct.pack(">H", len(cred)) + cred + enc(key))
+    att = enc({"fmt": "none", "attStmt": {}, "authData": auth})
+    good = {"name": "laptop", "clientDataJSON": W.b64u(client("webauthn.create", opts["challenge"])), "attestationObject": W.b64u(att)}
+    assert web.req("POST", "/api/me/passkeys/finish", {**good, "clientDataJSON": W.b64u(client("webauthn.create", opts["challenge"], "https://evil.example"))})[0] == 400
+    assert web.req("POST", "/api/me/passkeys/finish", good)[0] == 400  # the failed attempt consumed the challenge
+    code, opts = web.req("POST", "/api/me/passkeys/begin")
+    good["clientDataJSON"] = W.b64u(client("webauthn.create", opts["challenge"]))
+    assert web.req("POST", "/api/me/passkeys/finish", good)[0] == 200
+    assert [p["name"] for p in web.req("GET", "/api/me/passkeys")[1]["items"]] == ["laptop"]
+
+    def login(count: int, *, tamper: bool = False, challenge: str | None = None) -> int:
+        web.cookie = ""
+        _, o = web.req("POST", "/api/passkey/login/begin")
+        cd = client("webauthn.get", challenge or o["challenge"])
+        ad = hashlib.sha256(rp.encode()).digest() + b"\x05" + struct.pack(">I", count)
+        sig = sign(ad + hashlib.sha256(cd).digest() + (b"x" if tamper else b""))
+        return web.req("POST", "/api/passkey/login/finish", {"id": W.b64u(cred), "clientDataJSON": W.b64u(cd),
+                                                              "authenticatorData": W.b64u(ad), "signature": W.b64u(sig)})[0]
+
+    assert login(1, tamper=True) == 401
+    assert login(1, challenge=W.b64u(b"never issued")) == 401
+    assert login(1) == 200 and web.req("GET", "/api/session")[1]["username"] == "admin"
+    assert login(1) == 401  # replayed counter
+    assert login(2) == 200
+    web.req("DELETE", "/api/me/passkeys/1")
+    assert login(3) == 401
