@@ -27,6 +27,7 @@ pre { background: var(--muted-bg); padding: .6rem; border-radius: var(--radius);
 .skip:focus { left: 8px; top: 8px; background: var(--surface); padding: .4rem .8rem; z-index: 20; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 main:focus { outline: none; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
 
 .topbar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1.25rem; padding: .6rem 1rem; background: var(--surface); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 10; }
 .brand { font-weight: 700; color: var(--text); text-decoration: none; }

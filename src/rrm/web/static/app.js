@@ -406,6 +406,7 @@ async function viewQueue(q) {
       await route();
     }), 'small'),
     saved.length && sel([['', 'Delete a saved filter…'], ...saved.map((f) => [f.id, f.name])], '', {
+      'aria-label': 'Delete a saved filter',
       onchange: guard(async (e) => { await api('DELETE', `/api/me/filters/${e.target.value}`); toast('Filter deleted', 'ok'); await route(); }),
     }));
   const root = h('div', null,
@@ -523,7 +524,7 @@ function diffView(id, findings = []) {
         : l.startsWith('+') ? 'add' : l.startsWith('-') ? 'del' : '');
       const rows = annotateDiff(r.diff, findings).flatMap(({ text, hits }) => [h('span', { class: cls(text) }, `${text}\n`),
         ...hits.map((f) => h('span', { class: `note ${String(f.severity).toLowerCase()}` }, `  ▶ ${f.severity}: ${f.message}\n`))]);
-      box.replaceChildren(h('pre', { class: 'diff' }, rows),
+      box.replaceChildren(h('pre', { class: 'diff', tabindex: '0', role: 'region', 'aria-label': 'Diff' }, rows),
         r.truncated && h('p', { class: 'muted' }, 'Diff truncated.'));
     } catch (e) {
       box.replaceChildren(h('p', { class: 'muted' }, e.message));
@@ -544,8 +545,10 @@ function findingsTable(findings, toggle, dismissed = []) {
         const nowOff = await toggle(f, !off.has(f.finding_id));
         nowOff ? off.add(f.finding_id) : off.delete(f.finding_id);
         b.textContent = nowOff ? 'Restore' : 'Dismiss';
+        b.setAttribute('aria-label', `${nowOff ? 'Restore' : 'Dismiss'} finding ${f.pattern_key}`);
         b.closest('tr').querySelector('.msg').classList.toggle('dismissed', nowOff);
       }, 'small');
+      b.setAttribute('aria-label', `${off.has(f.finding_id) ? 'Restore' : 'Dismiss'} finding ${f.pattern_key}`);
       return b;
     })()] : []),
   ]), 'No findings.');

@@ -398,3 +398,7 @@ Under Security, "Desktop notification…" asks the browser for permission and, o
 ## Findings inline on the diff
 
 In a PR review's detail the "Diff" section shows each finding as a note directly under the line it points at (new-file side; the same lines that inline forge comments can target). Findings without a file or line, or outside the diff, appear only in the findings table. Rendering is client-side from the stored findings and diff.
+
+## Accessibility
+
+Keyboard: skip link, focus moves to the page heading area on navigation, visible focus rings, queue shortcuts (j/k/x/Enter/a/d); the diff is a focusable scrollable region; findings' Dismiss/Restore buttons and row checkboxes carry descriptive names; errors are announced as alerts, other toasts politely; `prefers-reduced-motion` disables animation; light/dark themes follow the system. This was a manual review of the markup, not an audit with assistive technology or an automated checker.
