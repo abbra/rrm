@@ -1167,3 +1167,38 @@ def test_channel_validation_and_permissions(web: Harness) -> None:
     assert web.req("POST", "/api/channels", good)[0] == 409  # unique name
     _login_as(web, "v", "viewer")
     assert web.req("GET", "/api/channels")[0] == 403
+
+
+def test_outbound_webhook_is_signed_and_needs_a_secret(web: Harness) -> None:
+    seen: list[tuple[dict[str, str], bytes]] = []
+
+    class Hook(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            seen.append(({k.lower(): v for k, v in self.headers.items()}, self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *a: Any) -> None:
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hook)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}/in"
+    try:
+        p = make_project(web)
+        base = {"name": "hook", "kind": "webhook", "target": url, "events": ["outbox_pending"]}
+        assert web.req("POST", "/api/channels", base)[0] == 400  # unsigned webhooks are refused
+        s, ch = web.req("POST", "/api/channels", {**base, "secret": "s3cret-s3cret-s3cret"})
+        assert s == 200 and ch["has_secret"] and "s3cret" not in json.dumps(ch)
+        web.hook(p, "pull_request", pr_payload(), "d1")
+        web.drain()
+        web.worker.notifier.flush()
+        headers, body = seen[0]
+        expect = "sha256=" + hmac.new(b"s3cret-s3cret-s3cret", body, hashlib.sha256).hexdigest()
+        assert headers["x-rrm-signature"] == expect and headers["x-rrm-event"] == "outbox_pending"
+        data = json.loads(body)
+        assert data["project"] == p["slug"] and data["event"] == "outbox_pending" and data["outbox_id"]
+        # editing without a new secret keeps the old one
+        assert web.req("PUT", f"/api/channels/{ch['id']}", {"enabled": False})[1]["has_secret"] is True
+    finally:
+        srv.shutdown()
