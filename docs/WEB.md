@@ -234,3 +234,8 @@ On a pending or failed PR review, each finding has Dismiss/Restore. A dismissed 
 ## Re-review on request
 
 A comment whose first line is `/rrm review` on a pull/merge request queues a fresh review (GitHub, GitLab, Forgejo/Gitea, Bitbucket; subscribe the webhook to comment events). On GitHub only owners, members and collaborators are honoured; other forges trust the signed delivery. A review already queued or running for that PR absorbs the command. Disable per project with `review_commands`. The queue's item view also has a **Re-review** button.
+
+## Triage labels and missing information
+
+- `label_vocabulary`: when set, labels suggested by the model must come from this list (matched case-insensitively; others are dropped, and the prompt names the list).
+- `ask_missing_info`: bug-like issues (bug/crash/error wording or a `bug` label) are checked for a version, steps to reproduce and error output, with plain pattern checks that need no LLM. If something is missing, the triage comment asks for it and `needs_info_label` is added. Complete reports and non-bugs are left alone.

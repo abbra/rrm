@@ -39,8 +39,25 @@ class TriageResult:
     is_duplicate: bool = False
     candidates: list[dict[str, Any]] = field(default_factory=list)
     suggested_labels: list[str] = field(default_factory=list)
+    missing_info: list[str] = field(default_factory=list)
     summary: str = ""
     reasoning: str = ""
+
+
+_BUGGY = re.compile(r"\b(bug|error|crash\w*|fail\w*|exception|traceback|broken|regression|segfault)\b", re.I)
+_CHECKS = (
+    ("the version you are running", re.compile(r"\b(version|v?\d+\.\d+(\.\d+)?|commit|release)\b", re.I)),
+    ("steps to reproduce", re.compile(r"\b(steps?|reproduc\w*|how to|run|when i|after)\b", re.I)),
+    ("the error output or logs", re.compile(r"(```|traceback|error:|exception|\blog\b|stack ?trace)", re.I)),
+)
+
+
+def missing_info(item: ForumItem) -> list[str]:
+    """What a bug report lacks. Deterministic, so it works without an LLM; non-bug reports lack nothing."""
+    text = f"{item.title}\n{item.body}"
+    if not _BUGGY.search(text) and not any(l.lower() == "bug" for l in item.labels):
+        return []
+    return [what for what, rx in _CHECKS if not rx.search(item.body)]
 
 
 TRIAGE_PROMPT = """\
@@ -59,6 +76,8 @@ def triage_issue(
     *,
     threshold: float,
     use_topic_labels: bool,
+    vocabulary: list[str] | None = None,
+    check_missing: bool = False,
 ) -> TriageResult:
     """Rank earlier issues of the same source by similarity; let the LLM (if any) judge the top candidates."""
     found = bundle.fanout_search("forums", f"{item.title} {item.body[:SNIPPET]}", source_kind=item.source_kind, limit=10)
@@ -82,6 +101,9 @@ def triage_issue(
         suggested_labels=[f"topic:{t}" for t in item.topics] if use_topic_labels else [],
     )
     res.summary = f"New issue: {item.title}"
+    if check_missing:
+        res.missing_info = missing_info(item)
+    vocab = {v.lower(): v for v in vocabulary or []}
 
     if client.model_name.startswith("heuristic"):
         if top and top[0][0] >= threshold:
@@ -92,7 +114,10 @@ def triage_issue(
             f"- id: {c.external_id}\n  title: {c.title}\n  status: {c.status}\n  text: {c.body[:SNIPPET]!r}" for _, c in top
         )
         msg = f"NEW issue\ntitle: {item.title}\ntext: {item.body[:1500]!r}\n\nCANDIDATES:\n{listing}"
-        resp = client.chat([{"role": "system", "content": TRIAGE_PROMPT}, {"role": "user", "content": msg}])
+        system = TRIAGE_PROMPT
+        if vocab:
+            system += f"\nLabels MUST be chosen from exactly this list: {', '.join(vocab.values())}.\n"
+        resp = client.chat([{"role": "system", "content": system}, {"role": "user", "content": msg}])
         parsed = extract_review_json(resp.content)
         dup = str(parsed.get("duplicate_of") or "").strip().lstrip("#")
         if dup in seen:  # ignore ids the model made up
@@ -104,8 +129,11 @@ def triage_issue(
         res.summary = str(parsed.get("summary") or res.summary)
         res.reasoning = str(parsed.get("reasoning") or "")
         for lbl in parsed.get("labels") or []:
-            if isinstance(lbl, str) and lbl.strip() and lbl.strip() not in res.suggested_labels:
-                res.suggested_labels.append(lbl.strip())
+            if not isinstance(lbl, str) or not lbl.strip():
+                continue
+            lbl = vocab.get(lbl.strip().lower()) if vocab else lbl.strip()
+            if lbl and lbl not in res.suggested_labels:
+                res.suggested_labels.append(lbl)
         res.suggested_labels = res.suggested_labels[:6]
     res.is_duplicate = bool(res.duplicate_of) and res.confidence >= threshold
     return res
@@ -125,6 +153,8 @@ def triage_comment(res: TriageResult, dup_title: str) -> str:
         if res.candidates:
             lines += ["", "Possibly related:"] + [f"- #{c['external_id']} {c['title']}" for c in res.candidates[:3]]
         lines += ["", "_Automated triage._"]
+    if res.missing_info:
+        lines[-1:-1] = ["", "To help us look into this, could you add:"] + [f"- {m}" for m in res.missing_info]
     return "\n".join(lines)
 
 

@@ -365,7 +365,8 @@ class Worker:
             raise JobSkipped("issue already closed")
         with StoreBundle(cfg) as bundle:
             res = triage_issue(bundle, self._llm(project), item, threshold=policy["duplicate_threshold"],
-                               use_topic_labels=policy["triage_labels"])
+                               use_topic_labels=policy["triage_labels"], vocabulary=policy["label_vocabulary"],
+                               check_missing=policy["ask_missing_info"])
             bundle.forums.upsert_many([item])  # remember it only after matching so it cannot match itself
             history = self._history_labels(bundle, item) if policy["labels_from_history"] else []
         dup_title = next((c["title"] for c in res.candidates if c["external_id"] == res.duplicate_of), "")
@@ -377,8 +378,10 @@ class Worker:
             if policy["duplicate_action"] in ("comment_label", "comment_close"):
                 labels.insert(0, policy["duplicate_label"])
             close = policy["duplicate_action"] == "comment_close"
-        elif policy["comment_on_non_duplicates"]:
+        elif policy["comment_on_non_duplicates"] or res.missing_info:
             body = triage_comment(res, "")
+            if res.missing_info and policy["needs_info_label"]:
+                labels.append(policy["needs_info_label"])
         elif labels:
             body = ""
         else:
@@ -388,7 +391,7 @@ class Worker:
             confidence=res.confidence, body=body, title=item.title, url=item.url, labels=labels, close=close,
             duplicate_of=res.duplicate_of if res.is_duplicate else "",
             detail={"summary": res.summary, "reasoning": res.reasoning, "candidates": res.candidates,
-                    "suggested_labels": res.suggested_labels},
+                    "suggested_labels": res.suggested_labels, "missing_info": res.missing_info},
             auto=should_auto_publish(policy, "issue_triage", confidence=res.confidence, is_duplicate=res.is_duplicate),
         )
         return ""

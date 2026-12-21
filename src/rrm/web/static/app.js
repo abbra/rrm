@@ -566,7 +566,7 @@ const DEFAULT_POLICY = {
   allowed_verdicts: [...VERDICTS], auto_publish_verdicts: ['approve'],
   duplicate_threshold: 0.85, auto_publish_min_confidence: 0.8, auto_close_min_confidence: 0.97, skip_paths: [], manual_paths: [], suggest_reviewers: 0, pr_memory: true, inline_comments: true, review_commands: true, review_guidelines: '', ignore_patterns: [], min_severity: 'info', chunk_large_diffs: true, auto_publish_max_findings: null,
   duplicate_action: 'comment', duplicate_label: 'duplicate',
-  triage_labels: true, labels_from_history: false, comment_on_non_duplicates: false, dry_run: false,
+  triage_labels: true, label_vocabulary: [], ask_missing_info: false, needs_info_label: 'needs-info', labels_from_history: false, comment_on_non_duplicates: false, dry_run: false,
   sync_hours: 0, stale_days: 0, stale_message: 'This issue has had no activity for {days} days. Is it still relevant?', stale_label: 'stale',
   retention_days: null,
 };
@@ -603,6 +603,9 @@ const POLICY_SECTIONS = [
     ['duplicate_action', 'enum:comment,comment_label,comment_close', 'Duplicate action', 'comment: reply only; comment_label: also add the duplicate label; comment_close: also close the issue.'],
     ['duplicate_label', 'text', 'Duplicate label', 'Label added when the action includes labelling.'],
     ['triage_labels', 'bool', 'Apply suggested labels', 'Apply topic labels suggested by triage.'],
+    ['label_vocabulary', 'list', 'Label vocabulary', 'Comma-separated labels the model may suggest (e.g. bug, feature, docs). Empty: any.'],
+    ['ask_missing_info', 'bool', 'Ask for missing information', 'Bug reports lacking version, steps or logs get a comment asking for them.'],
+    ['needs_info_label', 'text', 'Needs-info label', 'Label added with that comment (empty for none).'],
     ['review_guidelines', 'text', 'Review guidelines', 'Project rules added to the reviewer prompt (house style, what to focus on). Up to 4000 characters.'],
     ['ignore_patterns', 'list', 'Ignored finding patterns', 'Comma-separated pattern keys (e.g. missing-tests) that are never reported.'],
     ['min_severity', 'enum:info,low,medium,high,critical', 'Minimum severity', 'Findings below this are dropped.'],

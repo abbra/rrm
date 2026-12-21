@@ -40,6 +40,9 @@ DEFAULT_POLICY: dict[str, Any] = {
     "duplicate_action": "comment",
     "duplicate_label": "duplicate",
     "triage_labels": False,
+    "label_vocabulary": [],  # non-empty: model-suggested labels must come from this list
+    "ask_missing_info": False,  # ask reporters for what a bug report lacks
+    "needs_info_label": "needs-info",
     "labels_from_history": False,
     "comment_on_non_duplicates": False,
     "dry_run": False,
@@ -51,7 +54,7 @@ DEFAULT_POLICY: dict[str, Any] = {
 }
 
 _BOOLS = ("review_prs", "review_on_update", "triage_issues", "skip_draft_prs", "triage_labels", "labels_from_history",
-          "comment_on_non_duplicates", "dry_run", "pr_memory", "inline_comments", "chunk_large_diffs", "review_commands")
+          "comment_on_non_duplicates", "dry_run", "pr_memory", "inline_comments", "chunk_large_diffs", "review_commands", "ask_missing_info")
 _ENUMS = {
     "review_mode": ("context", "tools", "hybrid"),
     "duplicate_action": ("comment", "comment_label", "comment_close"),
@@ -97,12 +100,16 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:
             raise ValueError(f"policy.{key} must be a number between 0 and 1")
         out[key] = float(v)
-    for key in ("ignore_authors", "ignore_labels", "skip_paths", "manual_paths", "ignore_patterns", "allowed_verdicts", "auto_publish_verdicts"):
+    for key in ("ignore_authors", "ignore_labels", "skip_paths", "manual_paths", "ignore_patterns", "allowed_verdicts", "auto_publish_verdicts", "label_vocabulary"):
         out[key] = _str_list(out[key], key)
     for key in ("allowed_verdicts", "auto_publish_verdicts"):
         bad = [v for v in out[key] if v not in VERDICTS]
         if bad:
             raise ValueError(f"policy.{key} contains unknown verdicts: {', '.join(bad)}")
+    out["label_vocabulary"] = list(dict.fromkeys(x.strip() for x in out["label_vocabulary"] if x.strip()))
+    if not isinstance(out["needs_info_label"], str):
+        raise ValueError("policy.needs_info_label must be a string (empty for none)")
+    out["needs_info_label"] = out["needs_info_label"].strip()
     out["ignore_patterns"] = [p.lower() for p in out["ignore_patterns"]]
     if not isinstance(out["review_guidelines"], str) or len(out["review_guidelines"]) > 4000:
         raise ValueError("policy.review_guidelines must be text of at most 4000 characters")
