@@ -1952,3 +1952,46 @@ def test_project_settings_export_has_no_credentials_and_imports_back(web: Harnes
     s, upd = web.req("POST", "/api/projects/import", {"settings": doc, "project_id": p["id"]})
     assert s == 200 and upd["policy"]["min_severity"] != "high" and upd["has_token"] == p["has_token"]
     assert web.req("POST", "/api/projects/import", {"settings": {"format": "nope"}})[0] == 400
+
+
+def test_erasing_a_person_removes_them_from_memory_and_stored_webhooks(web: Harness) -> None:
+    from rrm.storage.sync import StoreBundle
+    from rrm.web.worker import project_config
+
+    p = make_project(web)
+    web.hook(p, "pull_request", pr_payload(1), "d1")
+    web.hook(p, "issues", issue_payload(2, "Crash", "Steps", "2026-12-01T10:00:00+00:00"), "d2")
+    web.drain()
+    cfg = project_config(web.worker.root, web.db.get_project(p["id"]))
+    with StoreBundle(cfg) as b:
+        who = b.reviews.conn.execute("SELECT author_name FROM submissions").fetchone()[0]
+        b.contributors.ensure_contributor(name=who)
+        b.contributors.ensure_contributor(name="bystander")
+    assert web.req("POST", f"/api/projects/{p['id']}/erase", {"identifier": "x"})[0] == 400
+    s, out = web.req("POST", f"/api/projects/{p['id']}/erase", {"identifier": who.upper()})  # case-insensitive
+    assert s == 200 and out["memory"]["submissions"] == 1 and out["memory"]["contributors"] == 1 and out["web"]["deliveries"] >= 1
+    with StoreBundle(cfg) as b:
+        assert b.reviews.conn.execute("SELECT author_name, author_email FROM submissions").fetchone()[:] == ("erased", "")
+        assert [r[0] for r in b.contributors.conn.execute("SELECT display_name FROM contributors")] == ["bystander"]
+    payloads = b"".join(bytes(r["payload"] or b"") for r in web.db.q("SELECT payload FROM deliveries"))
+    assert who.encode().lower() not in payloads.lower()
+    audit = " ".join(a["detail"] for a in web.req("GET", "/api/audit")[1]["items"] if a["action"] == "contributor_erase")
+    assert who not in audit and "sha256:" in audit
+    # delete_content removes the rows instead
+    web.hook(p, "pull_request", pr_payload(3), "d3")
+    web.drain()
+    who2 = web.req("POST", f"/api/projects/{p['id']}/erase", {"identifier": who, "delete_content": True})[1]
+    assert who2["memory"]["submissions"] == 1  # only the new PR; the first was already anonymised
+
+
+def test_deleting_a_project_removes_queue_history_and_memory(web: Harness) -> None:
+    p = make_project(web)
+    web.hook(p, "pull_request", pr_payload(1), "d1")
+    web.drain()
+    folder = web.worker.root / "projects" / p["slug"]
+    assert folder.exists()
+    assert web.req("DELETE", f"/api/projects/{p['id']}")[0] == 200
+    assert not folder.exists()
+    for table in ("jobs", "outbox", "events", "deliveries"):
+        assert web.db.q(f"SELECT COUNT(*) n FROM {table}")[0]["n"] == 0
+    assert web.req("GET", f"/api/projects/{p['id']}")[0] == 404
