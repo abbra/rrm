@@ -3528,3 +3528,23 @@ def test_cli_client_lists_and_decides_queue_items_with_an_api_token(web: Harness
     assert client.run(ns("queue")) == "(empty)"
     with pytest.raises(ValueError, match="HTTP 401"):
         client.run(argparse.Namespace(**{**vars(ns("queue")), "token": "rrm_nope"}))
+
+
+def test_workflow_shows_stage_counts_and_what_needs_the_user(web: Harness) -> None:
+    web.db.create_user("eve", "pw-eve-eve-eve", "approver")
+    p = make_project(web, assign_to=["eve"], escalate_to=["eve"], escalate_after_hours=2, sla_hours=1, approvals_required=2)
+    for n in (1, 2):
+        web.hook(p, "pull_request", pr_payload(n), f"w{n}")
+    web.drain()
+    web.db.x("UPDATE outbox SET created_at='2020-01-01T00:00:00' WHERE id=(SELECT MIN(id) FROM outbox)")
+    web.worker.escalate()
+    d = web.req("GET", "/api/workflow")[1]
+    proj = next(x for x in d["projects"] if x["id"] == p["id"])
+    decide = next(s for s in proj["stages"] if s["key"] == "decide")
+    assert decide["count"] == 2 and decide["split"]["others"] == 2 and decide["split"]["overdue"] == 1 and decide["split"]["escalated"] == 1
+    assert "2 different approvers needed" in decide["rules"] and "SLA 1 h" in decide["rules"]
+    # the admin holds nothing and owns no unassigned work here: both items belong to eve
+    assert [n["why"] for n in d["needs"] if n["project_id"] == p["id"]] == []
+    web.db.x("UPDATE outbox SET assignee=''")  # unassigned work is any approver's to pick up
+    needs = [n for n in web.req("GET", "/api/workflow")[1]["needs"] if n["project_id"] == p["id"]]
+    assert len(needs) == 2 and needs[0]["why"][-1] == "overdue" and needs[1]["why"] == ["unassigned"]  # urgent first
