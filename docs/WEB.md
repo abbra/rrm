@@ -300,3 +300,7 @@ The UI picks its language from the browser (`en`, `de`) and the "Language" selec
 ## Polling mode
 
 For a server the forge cannot reach (no public webhook URL), set the policy `poll_minutes` (1–1440; project page → "Poll the forge every"). The worker then lists open pull requests (and issues, when triage is on) on that schedule and runs anything new through the same policy as a webhook: a new PR is reviewed, a PR whose head commit changed is re-reviewed (if `review_on_update`), a new issue is triaged. Polling is REST only and honours the forge rate-limit backoff. The first poll of a project only records what is already open, so switching it on never floods the queue; a PR a webhook already handled is baselined rather than reviewed twice. Polls appear in the events log as `poll` events with ids like `poll:pr:<ref>:<sha>`. Only the newest 100 open PRs and 100 open issues are considered. Failures are audited as `poll_failed`. Several instances sharing a data directory poll once (lease).
+
+## Container smoke test
+
+`deploy/smoke.sh` builds `deploy/Containerfile` with podman or docker, starts it, and checks `/healthz`, the admin login, project creation, a signed webhook and that `openssl` (needed for GitHub App signing) is in the image. It needs a container runtime and network for the base image, so it is not part of the pytest suite.
