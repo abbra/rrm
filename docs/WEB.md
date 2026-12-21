@@ -452,3 +452,7 @@ With `link_prs_to_issues`, a triaged issue gets a "Related pull requests" note (
 ## Approving on the diff
 
 Under a pending PR review, each finding note in the Diff view has **Drop** (same as Dismiss in the table) and **Edit** (rewrites the finding text). An edit updates the review body (unless you edited it by hand) and the line comment that will be posted; the dismissal state is unchanged and the edit is audited as `finding_edit`. `POST /api/outbox/<id>/findings` takes `{"finding_id", "message"}` for an edit. The findings table is not refreshed after a Drop/Edit made on the diff; reopen the item to see it.
+
+## Comment threads
+
+With `track_replies` (off by default), a comment by the pull request's own author on GitHub or Forgejo that says it is fixed ("fixed", "done", "addressed", "resolved") or will not be ("won't fix", "by design", "intentional", "not a bug", "false positive") marks the findings of the project's last published review of that PR as `fixed` or `wontfix` in the review memory (dismissed findings are left alone). "Not fixed yet" and similar are ignored, as is anything else; other people's comments never count. This is a keyword match over the whole comment and applies to the review as a whole, not to one finding; replies to individual inline comments are not followed. The change is audited as `reply_fixed` / `reply_wontfix`.

@@ -20,7 +20,7 @@ from ..models import ForumItem, ReviewFinding, Submission
 from ..reviewer import ReviewEngine
 from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
-from . import backup, consensus, repoctx, sarif
+from . import backup, consensus, repoctx, replies, sarif
 
 from .db import MAX_ATTEMPTS, WebDB, now_iso
 from .metrics import TimedLLM, Timings
@@ -387,7 +387,7 @@ class Worker:
         trace.current.set((job["payload"] or {}).get("trace") or trace.new())  # the webhook's request id when there is one
         log.info("started %s %s (attempt %s)", job["kind"], job["ref"], job["attempts"])
         handler = {"review_pr": self._review_pr, "triage_issue": self._triage_issue,
-                   "ingest_issue": self._ingest_issue, "sync_issues": self._sync_issues}.get(job["kind"])
+                   "ingest_issue": self._ingest_issue, "comment_reply": self._comment_reply, "sync_issues": self._sync_issues}.get(job["kind"])
         try:
             if not project or not handler:
                 raise JobSkipped("project deleted or unknown job kind")
@@ -637,6 +637,21 @@ class Worker:
                     "suggested_labels": res.suggested_labels, "missing_info": res.missing_info, "injection": tripwires, "related_prs": related_prs},
             auto=should_auto_publish(policy, "issue_triage", confidence=res.confidence, is_duplicate=res.is_duplicate) and not tripwires,
         )
+        return ""
+
+    def _comment_reply(self, project: dict[str, Any], job: dict[str, Any]) -> str:
+        """The PR author said "fixed" or "won't fix": mark the findings of the last published review in the memory."""
+        outcome = replies.classify((job["payload"] or {}).get("text", ""))
+        last = self.db.one("SELECT detail_json FROM outbox WHERE project_id=? AND kind='pr_review' AND target_ref=? AND status='published' ORDER BY id DESC LIMIT 1",
+                           (project["id"], job["ref"]))
+        if not outcome or not last:
+            raise JobSkipped("no published review of this PR to attach the reply to")
+        detail = json.loads(last["detail_json"] or "{}")
+        ids = [f["finding_id"] for f in detail.get("findings", []) if f["finding_id"] not in detail.get("dismissed", [])]
+        with StoreBundle(project_config(self.root, project)) as bundle:
+            for fid in ids:
+                bundle.reviews.set_finding_status(fid, outcome)
+        self.db.audit("webhook", f"reply_{outcome}", f"{project['slug']} #{job['ref']} {len(ids)} findings")
         return ""
 
     def _sync_issues(self, project: dict[str, Any], job: dict[str, Any]) -> str:

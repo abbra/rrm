@@ -7,7 +7,7 @@ from typing import Any, Mapping
 
 import hashlib
 
-from . import mail, trace
+from . import mail, replies, trace
 from .db import WebDB
 from .webhooks import WebhookError, WebhookEvent, parse_event, verify_signature
 
@@ -47,6 +47,10 @@ def _decide(project: dict[str, Any], ev: WebhookEvent) -> tuple[str, str, str]:
             return "ignored", "PR review is disabled", ""
         reason = _skip_reason(project, ev)
         return ("ignored", reason, "") if reason else ("queued", "", "review_pr")
+    if ev.kind == "reply":
+        if not policy["track_replies"]:
+            return "ignored", "track_replies is off", ""
+        return ("queued", "", "comment_reply") if replies.classify(ev.extra["text"]) else ("ignored", "the comment says neither fixed nor won't fix", "")
     if ev.kind == "issue":
         if ev.action == "opened" and policy["triage_issues"] and not _skip_reason(project, ev):
             return "queued", "", "triage_issue"

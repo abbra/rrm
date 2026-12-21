@@ -140,11 +140,15 @@ def _parse_github_like(forge: str, h: dict[str, str], data: dict[str, Any], body
         )
     if event == "issue_comment" and action == "created" and (data.get("issue") or {}).get("pull_request"):
         c = data.get("comment") or {}
+        ref, who = str((data.get("issue") or {}).get("number") or ""), str((c.get("user") or {}).get("login") or "")
+        if forge in ("github", "forgejo") and who and who == str((data.get("issue") or {}).get("user", {}).get("login") or "") \
+                and not str(c.get("body") or "").lstrip().startswith(COMMAND):
+            return WebhookEvent("reply", "created", delivery, ref=ref, author=who.lower(), raw_event=event,
+                                extra={"text": str(c.get("body") or "")[:2000]})  # the PR's own author needs no association check
         # GitHub tells us whether the commenter belongs to the repo; Forgejo does not, so it is trusted as signed
         if forge == "github" and c.get("author_association") not in ("OWNER", "MEMBER", "COLLABORATOR"):
             return WebhookEvent("other", "other", delivery, raw_event=event)
-        return _command(delivery, str((data.get("issue") or {}).get("number") or ""), c.get("body"),
-                        str((c.get("user") or {}).get("login") or ""), event)
+        return _command(delivery, ref, c.get("body"), who, event)
     return WebhookEvent("other", "other", delivery, raw_event=event)
 
 
