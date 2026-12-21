@@ -2583,3 +2583,29 @@ def test_patch_mail_is_reviewed_and_the_review_mailed_back(web: Harness, monkeyp
     assert sent[0][0] == ["ann@example.org", "list@example.org"] and sent[0][1] == "Re: [PATCH] fix session"
     assert sent[0][3] == {"in_reply_to": "m1@example.org"}
     assert web.req("GET", f"/api/outbox/{item['id']}")[1]["status"] == "published"
+
+
+def test_gerrit_and_azure_webhooks_need_the_token_and_match_the_repository(web: Harness) -> None:
+    def post(p, body, headers):
+        return web.req("POST", f"/hooks/{p['slug']}", raw=json.dumps(body).encode(), csrf=False, headers=headers)
+
+    g = web.req("POST", "/api/projects", {"slug": "gr", "name": "G", "forge": "gerrit", "repo": "acme/demo", "host": "https://g.example"})[1]
+    ev = {"type": "patchset-created", "change": {"project": "acme/demo", "number": 5, "subject": "Fix", "owner": {"username": "al"}},
+          "patchSet": {"number": 1}}
+    assert post(g, ev, {})[0] == 401
+    assert post(g, ev, {"X-Webhook-Token": "wrong"})[0] == 401
+    assert post(g, ev, {"X-Webhook-Token": g["webhook_secret"]})[1]["status"] == "queued"
+    other = {**ev, "change": {**ev["change"], "project": "other/repo"}}
+    assert post(g, other, {"X-Webhook-Token": g["webhook_secret"]})[1]["reason"].startswith("event is for another repository")
+    assert post(g, {**ev, "patchSet": {"number": 2}}, {"X-Webhook-Token": g["webhook_secret"]})[1]["status"] == "queued"
+
+    az = web.req("POST", "/api/projects", {"slug": "az", "name": "A", "forge": "azure", "repo": "demo/repo", "host": "https://dev.azure.com/acme"})[1]
+    import base64 as b64
+
+    basic = "Basic " + b64.b64encode(f"hook:{az['webhook_secret']}".encode()).decode()
+    pr = {"eventType": "git.pullrequest.created", "id": "e1", "resource": {
+        "pullRequestId": 9, "title": "Fix", "createdBy": {"uniqueName": "al@x"}, "repository": {"name": "repo", "project": {"name": "demo"}}}}
+    assert post(az, pr, {"Authorization": "Basic " + b64.b64encode(b"hook:nope").decode()})[0] == 401
+    assert post(az, pr, {"Authorization": basic})[1]["status"] == "queued"
+    done = {**pr, "id": "e2", "eventType": "git.pullrequest.updated", "resource": {**pr["resource"], "status": "completed"}}
+    assert post(az, done, {"Authorization": basic})[1]["status"] == "ignored"

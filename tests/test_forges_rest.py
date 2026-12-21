@@ -447,3 +447,54 @@ def test_reviewers_are_requested_on_github_gitlab_and_forgejo(mock: MockForge) -
     from rrm.forges import ForgeUnsupported
     with pytest.raises(ForgeUnsupported):
         adapter("bitbucket", mock, "o/r").request_reviewers("3", ["bob"])
+
+
+def test_gerrit_change_review_roundtrip(mock: MockForge) -> None:
+    import base64
+
+    patch = "From abc\nSubject: [PATCH] Fix loader\n\n---\n" + DIFF
+    mock.responses.update({
+        ("GET", "/a/changes/acme%2Fdemo~5"): ")]}'\n" + json.dumps({
+            "_number": 5, "subject": "Fix loader", "owner": {"username": "alice", "email": "a@x"}, "branch": "main",
+            "current_revision": "r1", "created": "2026-01-01", "revisions": {"r1": {"commit": {"message": "Fix loader\n\nlong text"}}}}),
+        ("GET", "/a/changes/5/revisions/current/patch"): base64.b64encode(patch.encode()).decode(),
+        ("GET", "/a/changes/"): ")]}'\n" + json.dumps([{"_number": 5, "subject": "Fix loader", "current_revision": "r1", "owner": {"username": "alice"}}]),
+        ("POST", "/a/changes/5/revisions/current/review"): ")]}'\n{}",
+    })
+    g = create_forge_adapter("gerrit", repo="acme/demo", host=mock.url, token="alice:pw", use_cli=False)
+    sub = g.fetch_submission("5", TopicClassifier())
+    assert (sub.author_name, sub.files_changed, sub.description, sub.base_ref) == ("alice", ["a.py"], "long text", "main")
+    assert mock.requests[0]["headers"]["Authorization"].startswith("Basic ")
+    assert g.list_open_prs()[0] == {"ref": "5", "version": "r1", "title": "Fix loader", "author": "alice", "draft": False, "labels": []}
+    assert "status%3Aopen" in mock.requests[-1]["path"] or "status:open" in mock.requests[-1]["path"]
+    g.post_review_inline("5", "summary", "comment", [{"path": "a.py", "line": 2, "body": "nit"}])
+    assert mock.sent()[-1] == ("POST", "/a/changes/5/revisions/current/review",
+                               {"message": "summary", "comments": {"a.py": [{"line": 2, "message": "nit"}]}})
+    from rrm.forges import ForgeUnsupported
+
+    with pytest.raises(ForgeUnsupported):
+        g.fetch_issues(TopicClassifier())
+
+
+def test_azure_devops_pr_diff_is_rebuilt_from_file_contents(mock: MockForge) -> None:
+    base = "/acme/demo/_apis/git/repositories/repo"
+    mock.responses.update({
+        ("GET", f"{base}/pullRequests/9"): {"pullRequestId": 9, "title": "Fix", "description": "d", "createdBy": {"uniqueName": "al@x"},
+                                            "sourceRefName": "refs/heads/fix", "targetRefName": "refs/heads/main"},
+        ("GET", f"{base}/pullRequests/9/iterations"): {"value": [{"id": 1, "commonRefCommit": {"commitId": "B"}, "sourceRefCommit": {"commitId": "H"}}]},
+        ("GET", f"{base}/pullRequests/9/iterations/1/changes"): {"changeEntries": [
+            {"changeType": "edit", "item": {"path": "/src/a.py"}}, {"changeType": "add", "item": {"path": "/new.py"}}]},
+        ("GET", f"{base}/items"): lambda q: {("/src/a.py", "B"): "x = 1\n", ("/src/a.py", "H"): "x = 1\ny = 2\n",
+                                              ("/new.py", "H"): "z = 3\n"}[(q["path"][0], q["versionDescriptor.version"][0])],
+        ("POST", f"{base}/pullRequests/9/threads"): {"id": 4},
+    })
+    a = create_forge_adapter("azure", repo="demo/repo", host=mock.url + "/acme", token="pat", use_cli=False)
+    sub = a.fetch_submission("9", TopicClassifier())
+    assert sub.files_changed == ["src/a.py", "new.py"] and "+y = 2" in sub.diff_text and "--- /dev/null" in sub.diff_text
+    assert (sub.author_name, sub.base_ref, sub.head_ref) == ("al@x", "main", "fix")
+    assert mock.requests[0]["headers"]["Authorization"].startswith("Basic ")
+    assert "api-version=7.1" in mock.requests[0]["path"]
+    mock.requests.clear()
+    a.post_review_inline("9", "summary", "comment", [{"path": "src/a.py", "line": 2, "body": "nit"}])
+    inline = mock.sent()[0][2]
+    assert inline["threadContext"]["filePath"] == "/src/a.py" and inline["threadContext"]["rightFileStart"]["line"] == 2
