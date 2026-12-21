@@ -3409,3 +3409,17 @@ def test_teams_own_projects_with_quota_budget_and_member_roles(web: Harness) -> 
     assert web.req("DELETE", f"/api/teams/{tid}")[0] == 200
     assert web.db.get_project(p["id"])["team_id"] is None  # type: ignore[index]
     check(web.db, web.db.get_project(p["id"]))  # the budget went with the team
+
+
+def test_event_feed_resumes_from_the_cursor_and_is_admin_only(web: Harness) -> None:
+    make_project(web)
+    s, first = web.req("GET", "/api/audit/feed?limit=2")
+    assert s == 200 and len(first["items"]) <= 2 and first["next"] == first["items"][-1]["id"]
+    web.db.audit("bot", "custom", "x")
+    s, more = web.req("GET", f"/api/audit/feed?after={first['next']}&action=custom")
+    assert [i["detail"] for i in more["items"]] == ["x"] and more["next"] > first["next"]
+    assert web.req("GET", f"/api/audit/feed?after={more['next']}")[1]["items"] == []
+    assert web.req("GET", "/api/audit/feed?after=x")[0] == 400
+    web.db.create_user("vic", "correct horse", "viewer")
+    web.req("POST", "/api/login", {"username": "vic", "password": "correct horse"})
+    assert web.req("GET", "/api/audit/feed")[0] == 403
