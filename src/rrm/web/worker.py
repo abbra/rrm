@@ -20,7 +20,7 @@ from ..topics import TopicClassifier
 from .db import MAX_ATTEMPTS, WebDB, now_iso
 from .metrics import TimedLLM, Timings
 from .notify import Notifier
-from .policy import effective_verdict, should_auto_publish
+from .policy import effective_verdict, matches_any, should_auto_publish
 from .triage import issue_to_forum_item, triage_comment, triage_issue
 
 log = logging.getLogger("rrm.web.worker")
@@ -264,6 +264,9 @@ class Worker:
                  len(submission.files_changed), len(submission.diff_text))
         if len(submission.diff_text.encode()) > policy["max_diff_bytes"]:
             raise JobSkipped(f"diff larger than max_diff_bytes ({policy['max_diff_bytes']})")
+        files = list(submission.files_changed)
+        if files and policy["skip_paths"] and all(matches_any(f, policy["skip_paths"]) for f in files):
+            raise JobSkipped("every changed file matches policy.skip_paths")
         with StoreBundle(cfg) as bundle:
             record = ReviewEngine(bundle, self._llm(project)).review(
                 submission, mode=policy["review_mode"], window_days=policy["window_days"])
@@ -274,7 +277,7 @@ class Worker:
             title=submission.title, url=submission.url,
             detail={"review_id": record.review_id, "summary": record.summary,
                     "findings": [dataclasses.asdict(f) for f in record.findings]},
-            auto=should_auto_publish(policy, "pr_review", verdict=verdict, findings=len(record.findings)),
+            auto=should_auto_publish(policy, "pr_review", verdict=verdict, findings=len(record.findings), paths=files),
         )
         return ""
 

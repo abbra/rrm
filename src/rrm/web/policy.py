@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import fnmatch
 from typing import Any
 
 VERDICTS = ("approve", "comment", "request_changes")
@@ -17,6 +18,8 @@ DEFAULT_POLICY: dict[str, Any] = {
     "skip_draft_prs": True,
     "ignore_authors": [],
     "ignore_labels": [],
+    "skip_paths": [],  # globs: a PR whose changed files ALL match is not reviewed (docs-only, generated code...)
+    "manual_paths": [],  # globs: a PR touching ANY matching file is never auto-published
     "publish": {"pr_review": "manual", "issue_triage": "manual"},
     # Conservative: the bot may comment or request changes, but never approve on its own.
     "allowed_verdicts": ["comment", "request_changes"],
@@ -83,7 +86,7 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:
             raise ValueError(f"policy.{key} must be a number between 0 and 1")
         out[key] = float(v)
-    for key in ("ignore_authors", "ignore_labels", "allowed_verdicts", "auto_publish_verdicts"):
+    for key in ("ignore_authors", "ignore_labels", "skip_paths", "manual_paths", "allowed_verdicts", "auto_publish_verdicts"):
         out[key] = _str_list(out[key], key)
     for key in ("allowed_verdicts", "auto_publish_verdicts"):
         bad = [v for v in out[key] if v not in VERDICTS]
@@ -110,14 +113,21 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
+def matches_any(path: str, globs: list[str]) -> bool:
+    # shortcut: fnmatch semantics, so `*` also crosses `/` (`docs/*` covers docs/a/b.md); no `**` special-casing
+    return any(fnmatch.fnmatchcase(path, g) for g in globs)
+
+
 def effective_verdict(policy: dict[str, Any], verdict: str) -> str:
     """Downgrade verdicts the bot is not allowed to post to a plain comment."""
     return verdict if verdict in policy["allowed_verdicts"] else "comment"
 
 
 def should_auto_publish(policy: dict[str, Any], kind: str, *, verdict: str = "", confidence: float | None = None,
-                        is_duplicate: bool = False, findings: int = 0) -> bool:
+                        is_duplicate: bool = False, findings: int = 0, paths: list[str] | None = None) -> bool:
     if kind == "pr_review":
+        if any(matches_any(f, policy["manual_paths"]) for f in paths or []):
+            return False
         cap = policy["auto_publish_max_findings"]
         return (policy["publish"]["pr_review"] == "auto" and verdict in policy["auto_publish_verdicts"]
                 and (cap is None or findings <= cap))
