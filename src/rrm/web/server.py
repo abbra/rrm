@@ -43,7 +43,8 @@ from .worker import Worker, project_adapter, project_config
 log = logging.getLogger("rrm.web")
 STATIC_DIR = Path(__file__).parent / "static"
 STATIC_FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-                "/style.css": ("style.css", "text/css; charset=utf-8")}
+                "/style.css": ("style.css", "text/css; charset=utf-8"),
+                "/i18n.js": ("i18n.js", "text/javascript; charset=utf-8")}
 MAX_API_BODY = 1 << 20
 BULK_REDELIVER_MAX = 200  # per request; the response says `more` when ignored deliveries remain
 REPLAY_HOURLY_CAP = 1000  # replays per project per rolling hour; protects the queue from a runaway "redeliver all"

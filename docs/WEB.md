@@ -292,3 +292,7 @@ When a pull request is reviewed again (new commits, `/rrm review`, re-review), t
 ## Dashboard trends
 
 The dashboard shows daily bars for the last 30 days: webhook events, reviews, triage results, published, dropped and failed jobs. `GET /api/stats/trends?days=<1-365>&project_id=<id>` returns the same series (one value per UTC day, oldest first).
+
+## Localisation
+
+The UI picks its language from the browser (`en`, `de`) and the "Language" selector in the header, which stores the choice in the browser. Translations live in `src/rrm/web/static/i18n.js`, keyed by the English text: an untranslated string stays English, so a catalogue can grow gradually. To add a language, add a catalogue and a `LANGS` entry. Fixed labels, headings, buttons and table headers are translated; sentences assembled from data, server error messages and the CLI stay English.

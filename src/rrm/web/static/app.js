@@ -1,5 +1,7 @@
 // Admin UI for rrm.web. Vanilla ES2020, no build step. All data is attacker-controlled:
 // DOM is built only via h() (createElement / setAttribute / text nodes); no HTML string parsing.
+import { LANGS, currentLang, setLang, t, translatePage } from './i18n.js';
+
 const LIMIT = 25;
 const state = { session: { authenticated: false }, refresh: null };
 let renderToken = 0;
@@ -14,9 +16,9 @@ function h(tag, attrs, ...kids) {
   for (const [k, v] of Object.entries(attrs || {})) {
     if (v == null || v === false) continue;
     if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
-    else el.setAttribute(k, v === true ? '' : v);
+    else el.setAttribute(k, v === true ? '' : (k === 'placeholder' || k === 'title' || k === 'aria-label') ? t(v) : v);
   }
-  for (const kid of kids.flat(Infinity)) if (kid != null && kid !== false) el.append(kid);
+  for (const kid of kids.flat(Infinity)) if (kid != null && kid !== false) el.append(t(kid));
   return el;
 }
 
@@ -1330,6 +1332,13 @@ themeBtn.addEventListener('click', () => {
   localStorage.setItem('rrm-theme', theme);
   applyTheme(theme);
 });
+
+// language picker: the choice is kept in the browser and applied on reload
+const langSel = h('select', { id: 'lang', 'aria-label': 'Language', class: 'btn small' },
+  ...Object.entries(LANGS).map(([code, name]) => h('option', { value: code, selected: code === currentLang() }, name)));
+langSel.addEventListener('change', () => setLang(langSel.value));
+document.getElementById('theme').before(langSel);
+translatePage();
 
 // mobile menu: the button is only visible on narrow screens (CSS); links close it
 const menuBtn = document.getElementById('menu');
