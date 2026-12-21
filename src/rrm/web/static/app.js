@@ -528,6 +528,19 @@ function policyEditor(policy) {
   return { node, read };
 }
 
+// Follows next_after until the server has replayed every page; returns the summed counters.
+async function pagedReplay(url, body = {}) {
+  const total = { replayed: 0, queued: 0, ignored: 0, failed: 0 };
+  let after = 0;
+  while (after != null) {
+    const r = await api('POST', url, { ...body, after });
+    for (const k of Object.keys(total)) total[k] += r[k];
+    after = r.next_after ?? null;
+  }
+  return total;
+}
+const summarizeReplay = (t) => `Replayed ${t.replayed}: ${t.queued} queued, ${t.ignored} ignored${t.failed ? `, ${t.failed} failed` : ''}`;
+
 async function viewProjects(q, args) {
   const id = args[0];
   if (id === 'new' || /^\d+$/.test(id || '')) return viewProject(id);
@@ -644,6 +657,8 @@ async function viewProject(id) {
 }
 
 function projectActions(p) {
+  const since = inp('date', '', { 'aria-label': 'Received from (UTC, inclusive)' });
+  const until = inp('date', '', { 'aria-label': 'Received until (UTC, inclusive)' });
   const kind = sel(['review_pr', 'triage_issue'], 'review_pr', { 'aria-label': 'Job kind' });
   const ref = inp('text', '', { required: true, inputmode: 'numeric', pattern: '\\d+', 'aria-label': 'PR / issue number', placeholder: '123' });
   const path = (s) => `/api/projects/${p.id}/${s}`;
@@ -660,15 +675,7 @@ function projectActions(p) {
       btn('Redeliver ALL webhooks', async () => {
         if (!confirm('Replay EVERY stored webhook delivery of this project through its current policy? '
           + 'This can queue many reviews and triage runs.')) return;
-        const total = { replayed: 0, queued: 0, ignored: 0, failed: 0 };
-        let after = 0;
-        while (after != null) {
-          const r = await api('POST', path('redeliver-all'), { after });
-          for (const k of Object.keys(total)) total[k] += r[k];
-          after = r.next_after ?? null;
-        }
-        toast(`Replayed ${total.replayed}: ${total.queued} queued, ${total.ignored} ignored` +
-          `${total.failed ? `, ${total.failed} failed` : ''}`, 'ok');
+        toast(summarizeReplay(await pagedReplay(path('redeliver-all'))), 'ok');
       }, 'danger'),
       btn('Redeliver failed webhooks', async () => {
         if (!confirm('Re-run every webhook delivery whose job failed? Each creates a new job.')) return;
@@ -689,7 +696,15 @@ function projectActions(p) {
         toast(`Job #${r.job_id} queued`, 'ok');
         e.target.reset();
       }),
-    }, h('strong', null, 'Enqueue manually:'), kind, ref, h('button', { type: 'submit', class: 'btn' }, 'Enqueue')));
+    }, h('strong', null, 'Enqueue manually:'), kind, ref, h('button', { type: 'submit', class: 'btn' }, 'Enqueue')),
+    h('form', {
+      class: 'row',
+      onsubmit: guard(async () => {
+        if (!since.value && !until.value) throw new Error('Pick a start and/or end date');
+        if (!confirm(`Replay all webhook deliveries received ${since.value || '…'} to ${until.value || '…'} (UTC)?`)) return;
+        toast(summarizeReplay(await pagedReplay(path('redeliver-range'), { since: since.value, until: until.value })), 'ok');
+      }),
+    }, h('strong', null, 'Redeliver by date:'), since, '–', until, h('button', { type: 'submit', class: 'btn' }, 'Redeliver range')));
 }
 
 function memoryPanel(id) {

@@ -10,6 +10,7 @@ import secrets
 import shutil
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -133,6 +134,7 @@ class App:
         r("POST", r"/api/projects/(\d+)/enqueue", self.project_enqueue)
         r("POST", r"/api/projects/(\d+)/redeliver-selected", self.redeliver_selected)
         r("POST", r"/api/projects/(\d+)/redeliver-all", self.redeliver_all)
+        r("POST", r"/api/projects/(\d+)/redeliver-range", self.redeliver_range)
         r("POST", r"/api/projects/(\d+)/redeliver-failed", self.redeliver_failed)
         r("POST", r"/api/projects/(\d+)/redeliver-ignored", self.redeliver_ignored)
         r("GET", r"/api/projects/(\d+)/memory", self.project_memory)
@@ -504,21 +506,40 @@ class App:
         """Replay every original stored payload (not earlier replays), oldest first, one page per call.
 
         Pass the returned `next_after` as `after` to continue; it is absent on the last page."""
-        p = self._project(pid)
-        after = c.json().get("after", 0)
+        return self._replay_originals(c, pid, "webhook_redeliver_all")
+
+    def redeliver_range(self, c: "Request", pid: str) -> dict[str, Any]:
+        """Like redeliver_all, limited to deliveries received in [since, until); at least one bound is required."""
+        return self._replay_originals(c, pid, "webhook_redeliver_range", ranged=True)
+
+    def _replay_originals(self, c: "Request", pid: str, action: str, ranged: bool = False) -> dict[str, Any]:
+        p, b = self._project(pid), c.json()
+        after = b.get("after", 0)
         if isinstance(after, bool) or not isinstance(after, int) or after < 0:
             raise ApiError(400, "after must be a non-negative integer")
+        where, params = "", []
+        if ranged:
+            since, until = _bound(b.get("since"), "since", False), _bound(b.get("until"), "until", True)
+            if not (since or until):
+                raise ApiError(400, "give since and/or until (ISO date or datetime, UTC unless it has an offset)")
+            if since and until and since >= until:
+                raise ApiError(400, "since must be before until")
+            for sql, v in (("AND received_at >= ?", since), ("AND received_at < ?", until)):
+                if v:
+                    where += " " + sql
+                    params.append(v)
         if not p["enabled"]:
             raise ApiError(409, "project is disabled")
         rows = self.db.q(
             "SELECT id FROM deliveries WHERE project_id = ? AND id > ? AND payload IS NOT NULL "
-            "AND reason NOT LIKE 'redelivered #%' ORDER BY id LIMIT ?", (p["id"], after, BULK_REDELIVER_MAX + 1))
+            f"AND reason NOT LIKE 'redelivered #%'{where} ORDER BY id LIMIT ?",
+            (p["id"], after, *params, BULK_REDELIVER_MAX + 1))
         page = [r["id"] for r in rows[:BULK_REDELIVER_MAX]]
         out = self._replay_many(c, p, page)
         if len(rows) > BULK_REDELIVER_MAX:
             out["next_after"] = page[-1]
-        self.db.audit(c.user["username"], "webhook_redeliver_all",
-                      f"{p['slug']} after #{after}: " + ", ".join(f"{k}={v}" for k, v in out.items()))
+        detail = f"{p['slug']} after #{after}" + (f" [{b.get('since') or ''}, {b.get('until') or ''})" if ranged else "")
+        self.db.audit(c.user["username"], action, f"{detail}: " + ", ".join(f"{k}={v}" for k, v in out.items()))
         return out
 
     def _replay_many(self, c: "Request", p: dict[str, Any], ids: list[int]) -> dict[str, Any]:
@@ -554,6 +575,21 @@ class App:
         self.db.audit(c.user["username"], "webhook_redeliver_selected",
                       f"{p['slug']}: " + ", ".join(f"{k}={v}" for k, v in out.items()))
         return out
+
+
+def _bound(value: Any, name: str, end: bool) -> str:
+    """ISO date/datetime -> the UTC string form stored in received_at; a date-only `until` includes that whole day."""
+    if value in (None, ""):
+        return ""
+    try:
+        dt = datetime.fromisoformat(str(value))
+    except ValueError:
+        raise ApiError(400, f"{name} is not an ISO date or datetime") from None
+    if end and len(str(value)) == 10:
+        dt += timedelta(days=1)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat()
 
 
 class Request:
