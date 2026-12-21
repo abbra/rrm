@@ -316,3 +316,7 @@ Policy `patch_hygiene` adds a "Patch hygiene" note to the review (and `hygiene` 
 ## CI context
 
 Policy `ci_context` reads the PR's CI results from the forge REST API (GitHub check runs, Forgejo/Gitea commit statuses, the newest GitLab pipeline, Bitbucket statuses). Failing check names are added to the model's guidelines, and the review gets a "CI failing: …; pending: …" line. The results are also kept in the queue item (`ci`). If the status API fails the review goes ahead without them.
+
+## Linked-issue check
+
+Policy `check_linked_issues` judges the issues a PR says it closes ("fixes #12") against the project's synced issues: one that is already closed, or whose wording shares almost nothing with the PR's title and description, is listed under "Linked issues" in the review. `require_linked_issue` also flags a PR that links none. Issues that were never synced are not judged.

@@ -57,6 +57,24 @@ def similar_prs(bundle: StoreBundle, sub: Submission, *, threshold: float, limit
     return [{"id": r["submission_id"], "title": r["title"], "url": r["url"], "score": s} for s, r in scored]
 
 
+def check_linked_issues(bundle: StoreBundle, sub: Submission, issues: list[str], *, required: bool) -> list[str]:
+    """Problems with the issues a PR claims to close, judged from the synced issues: already closed, or unrelated in wording.
+    # shortcut: an issue that was never synced is not judged; unrelated = lexical overlap under 0.04."""
+    if not issues:
+        return ["the PR does not link an issue (\"fixes #N\")"] if required else []
+    me = NS(title=sub.title, body=sub.description)
+    out = []
+    for n in issues:
+        row = bundle.forums.conn.execute("SELECT title, body, status FROM forum_items WHERE external_id=? AND source_kind LIKE '%\\_issue' ESCAPE '\\'", (n,)).fetchone()
+        if not row:
+            continue
+        if row["status"].lower() not in ("open", "opened", "reopened"):
+            out.append(f"#{n} is already {row['status'].lower()}")
+        elif similarity(me, NS(title=row["title"], body=row["body"])) < 0.04:  # type: ignore[arg-type]
+            out.append(f"#{n} (\"{row['title'][:60]}\") looks unrelated to this PR's title and description")
+    return out
+
+
 def memory_note(issues: list[str], prs: list[dict[str, object]]) -> str:
     parts = []
     if issues:

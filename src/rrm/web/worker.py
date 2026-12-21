@@ -24,7 +24,7 @@ from .db import MAX_ATTEMPTS, WebDB, now_iso
 from .metrics import TimedLLM, Timings
 from .notify import Notifier
 from .inline import inline_comments
-from .routing import linked_issues, memory_note, reviewers_note, similar_prs, suggest_reviewers
+from .routing import check_linked_issues, linked_issues, memory_note, reviewers_note, similar_prs, suggest_reviewers
 from .policy import effective_verdict, filter_findings, matches_any, should_auto_publish
 from .budget import BudgetExceeded
 from .github_app import installation_token
@@ -422,7 +422,9 @@ class Worker:
                 guidelines=guidelines, chunk=policy["chunk_large_diffs"])
             suggested = (suggest_reviewers(bundle, submission, exclude=policy["ignore_authors"], limit=policy["suggest_reviewers"])
                          if policy["suggest_reviewers"] else [])
-            issues = linked_issues(submission) if policy["pr_memory"] else []
+            issues = linked_issues(submission) if policy["pr_memory"] or policy["check_linked_issues"] else []
+            link_problems = (check_linked_issues(bundle, submission, issues, required=policy["require_linked_issue"])
+                             if policy["check_linked_issues"] else [])
             related = similar_prs(bundle, submission, threshold=policy["duplicate_threshold"]) if policy["pr_memory"] else []
         if self._superseded(job):  # the review is of an outdated head; the queued job will redo it
             raise JobSkipped("superseded by a newer push while reviewing")
@@ -438,14 +440,14 @@ class Worker:
             summary = f"Incremental review of {len(submission.files_changed)} changed file(s). {summary}"
         record = dataclasses.replace(record, verdict=verdict, findings=kept, summary=summary)
         problems = hygiene.run(project_adapter(project), job["ref"], full_diff, policy) if policy["patch_hygiene"] else []
-        notes = memory_note(issues, related) + reviewers_note(suggested) + hygiene.note(problems) + hygiene.ci_note(ci)
+        notes = memory_note(issues, related) + reviewers_note(suggested) + hygiene.note(problems) + hygiene.ci_note(ci) + hygiene.linked_note(link_problems)
         self._queue(
             project, job, "pr_review", job["ref"], verdict=verdict, body=format_review_markdown(record) + notes,
             title=submission.title, url=submission.url,
             detail={"review_id": record.review_id, "summary": record.summary, "file_hashes": file_hashes, "carried_over": len(carried),
                     "findings": [dataclasses.asdict(f) for f in record.findings], "inline": inline_comments(record.findings, submission.diff_text) if policy["inline_comments"] else [],
                     "model": record.model, "mode": record.mode, "notes": notes, "dismissed": [],
-                    "hygiene": problems, "ci": ci, "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related},
+                    "hygiene": problems, "ci": ci, "linked_problems": link_problems, "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related},
             auto=should_auto_publish(policy, "pr_review", verdict=verdict, findings=len(record.findings), paths=files),
         )
         return ""

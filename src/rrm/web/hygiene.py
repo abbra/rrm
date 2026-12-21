@@ -54,6 +54,10 @@ def ci_note(checks: list[dict[str, str]]) -> str:
     return "\n\n**CI** " + "; ".join(bits) if bits else ""
 
 
+def linked_note(problems: list[str]) -> str:
+    return "\n\n**Linked issues**\n" + "\n".join(f"- {p}" for p in problems) if problems else ""
+
+
 def run(adapter: Any, ref: str, diff: str, policy: dict[str, Any]) -> list[str]:
     problems = check_diff(diff)
     try:
