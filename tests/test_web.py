@@ -3423,3 +3423,22 @@ def test_event_feed_resumes_from_the_cursor_and_is_admin_only(web: Harness) -> N
     web.db.create_user("vic", "correct horse", "viewer")
     web.req("POST", "/api/login", {"username": "vic", "password": "correct horse"})
     assert web.req("GET", "/api/audit/feed")[0] == 403
+
+
+def test_secret_references_are_resolved_when_read_and_survive_a_save(web: Harness, tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("RRM_TEST_TOKEN", "from-the-environment")
+    f = tmp_path / "hook"
+    f.write_text("file-secret-value\n")
+    p = make_project(web)
+    s, out = web.req("PUT", f"/api/projects/{p['id']}", {"token": "env:RRM_TEST_TOKEN", "webhook_secret": f"file:{f}",
+                                                         "llm": {"api_key": "env:RRM_TEST_TOKEN"}})
+    assert s == 200 and out["webhook_secret"] == f"file:{f}"
+    row = web.db.get_project(p["id"])
+    assert (row["token"], row["webhook_secret"], row["llm"]["api_key"]) == ("from-the-environment", "file-secret-value", "from-the-environment")
+    # rotating the value behind the reference needs no save; saving other fields keeps the reference
+    monkeypatch.setenv("RRM_TEST_TOKEN", "rotated")
+    web.req("PUT", f"/api/projects/{p['id']}", {"name": "Renamed"})
+    row = web.db.get_project(p["id"])
+    assert row["token"] == "rotated" and row["refs"]["token"] == "env:RRM_TEST_TOKEN" and row["refs"]["webhook_secret"] == f"file:{f}"
+    # webhooks are verified against the resolved secret
+    assert web.hook(p, "ping", {}, "ref1", secret="file-secret-value")[0] == 200
