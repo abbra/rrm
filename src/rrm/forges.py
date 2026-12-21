@@ -9,6 +9,8 @@ import os
 import re
 import shutil
 import subprocess
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -35,11 +37,52 @@ def _run_cli(cmd: list[str], *, cwd: str | Path | None = None) -> str:
     return proc.stdout
 
 
+MAX_ATTEMPTS = 4
+MAX_WAIT = 60.0  # seconds; longer waits fail fast so a worker thread is never parked for minutes
+_sleep = time.sleep  # replaced in tests
+
+
+def _retry_delay(err: urllib.error.HTTPError, method: str, attempt: int) -> float | None:
+    """Seconds to wait before retrying, or None when the error is final.
+
+    Rate-limit rejections (429, or 403 carrying a rate-limit signal) were not processed, so any method may
+    retry. 502/503/504 may have been processed, so only GET retries them (a POST could double-post).
+    """
+    h = err.headers
+    retry_after = h.get("Retry-After") if h else None
+    remaining = h.get("X-RateLimit-Remaining") if h else None
+    limited = err.code == 429 or (err.code == 403 and (retry_after is not None or remaining == "0"))
+    if not limited and not (method == "GET" and err.code in (502, 503, 504)):
+        return None
+    delay = 2.0**attempt  # 1, 2, 4 ...
+    try:
+        if retry_after is not None:
+            delay = float(retry_after)
+        elif remaining == "0" and h.get("X-RateLimit-Reset"):
+            delay = float(h["X-RateLimit-Reset"]) - time.time()
+    except ValueError:
+        pass
+    delay = max(delay, 0.0)
+    return delay if delay <= MAX_WAIT else None
+
+
+def _urlopen_retry(req: urllib.request.Request) -> bytes:
+    for attempt in range(MAX_ATTEMPTS):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as err:
+            delay = _retry_delay(err, req.get_method(), attempt) if attempt < MAX_ATTEMPTS - 1 else None
+            if delay is None:
+                raise
+            _sleep(delay)
+    raise AssertionError("unreachable")
+
+
 def _http_json(url: str, headers: dict[str, str], *, method: str = "GET", payload: dict[str, Any] | None = None) -> Any:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    return json.loads(_urlopen_retry(req).decode("utf-8"))
 
 
 def _http_paged(url_for_page: Any, headers: dict[str, str], limit: int, per_page: int, keep: Any = None) -> list[Any]:
@@ -61,8 +104,7 @@ def _http_paged(url_for_page: Any, headers: dict[str, str], limit: int, per_page
 
 def _http_text(url: str, headers: dict[str, str]) -> str:
     req = urllib.request.Request(url, headers=headers, method="GET")
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+    return _urlopen_retry(req).decode("utf-8", errors="replace")
 
 
 def format_review_markdown(record: ReviewRecord) -> str:
