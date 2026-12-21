@@ -254,6 +254,18 @@ def build_parser() -> argparse.ArgumentParser:
     # mcp-serve
     sub.add_parser("mcp-serve", help="Start stdio JSON-RPC 2.0 MCP server advertising memory tools")
 
+    # web
+    p_web = sub.add_parser("web", help="Web admin UI + webhook backend for tracking projects")
+    web_sub = p_web.add_subparsers(dest="web_cmd", required=True)
+    p_ws = web_sub.add_parser("serve", help="Serve the admin UI, webhook endpoints and background worker "
+                                            "(state lives in --data-dir: web.db and projects/<slug>/)")
+    p_ws.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1; put TLS in front for anything else)")
+    p_ws.add_argument("--port", type=int, default=8080)
+    p_ws.add_argument("--public-url", default="", help="External base URL shown in webhook instructions")
+    p_ws.add_argument("--workers", type=int, default=1, help="Background worker threads")
+    p_ws.add_argument("--secure-cookies", action="store_true", help="Mark the session cookie Secure (set when behind HTTPS)")
+    p_ws.add_argument("--admin-user", default="", help="Create this admin on first start with the password from $RRM_ADMIN_PASSWORD")
+
     return parser
 
 
@@ -275,6 +287,12 @@ def _run(args: argparse.Namespace) -> int:
         with StoreBundle(cfg) as bundle:
             _print_json(bundle.summary_stats())
         return 0
+
+    if args.command == "web":
+        from .web.serve import serve  # noqa: PLC0415  (keeps CLI start-up light)
+
+        return serve(args.data_dir, host=args.host, port=args.port, public_url=args.public_url,
+                     workers=args.workers, secure_cookies=args.secure_cookies, admin_user=args.admin_user)
 
     if args.command == "db" and args.db_cmd == "inspect":
         _print_json(inspect_database(args.db_path))

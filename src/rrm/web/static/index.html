@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Request Review Memory</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="topbar">
+    <a class="brand" href="#/dashboard">Request Review Memory</a>
+    <nav id="nav" aria-label="Main" hidden>
+      <a href="#/dashboard" data-r="dashboard">Dashboard</a>
+      <a href="#/queue" data-r="queue">Review queue</a>
+      <a href="#/projects" data-r="projects">Projects</a>
+      <a href="#/jobs" data-r="jobs">Jobs &amp; events</a>
+      <a href="#/users" data-r="users">Users</a>
+      <a href="#/audit" data-r="audit">Audit log</a>
+    </nav>
+    <div id="userbox" class="userbox" hidden>
+      <span id="who"></span>
+      <button id="logout" type="button" class="btn small">Logout</button>
+    </div>
+  </header>
+  <main id="main" tabindex="-1"><p class="muted">Loading…</p></main>
+  <div id="toasts" role="status" aria-live="polite"></div>
+</body>
+</html>

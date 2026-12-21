@@ -1,0 +1,39 @@
+"""`rrm web serve`: wire DB, worker and HTTP server together."""
+
+from __future__ import annotations
+
+import logging
+import os
+import sys
+from pathlib import Path
+
+from .db import WebDB
+from .server import App, make_server
+from .worker import Worker
+
+
+def serve(data_dir: str | Path, *, host: str, port: int, public_url: str = "", workers: int = 1,
+          secure_cookies: bool = False, admin_user: str = "") -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    root = Path(data_dir)
+    db = WebDB(root / "web.db")
+    password = os.environ.get("RRM_ADMIN_PASSWORD", "")
+    if admin_user and password and db.user_count() == 0:
+        db.create_user(admin_user, password)
+        logging.getLogger("rrm.web").info("created admin user %r from --admin-user/RRM_ADMIN_PASSWORD", admin_user)
+    worker = Worker(db, root)
+    app = App(db, root, public_url=public_url, secure_cookies=secure_cookies, worker=worker)
+    server = make_server(app, host, port)
+    worker.start(workers)
+    if app.setup_token:
+        print(f"rrm web: no users yet. Open the UI and use setup token: {app.setup_token}", file=sys.stderr, flush=True)
+    print(f"rrm web: listening on http://{host}:{server.server_address[1]} (state in {root})", file=sys.stderr, flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        worker.stop()
+        db.close()
+    return 0

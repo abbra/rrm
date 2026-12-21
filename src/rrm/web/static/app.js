@@ -1,0 +1,782 @@
+// Admin UI for rrm.web. Vanilla ES2020, no build step. All data is attacker-controlled:
+// DOM is built only via h() (createElement / setAttribute / text nodes); no HTML string parsing.
+const LIMIT = 25;
+const state = { session: { authenticated: false }, refresh: null };
+let renderToken = 0;
+let uid = 0;
+const main = document.getElementById('main');
+const nav = document.getElementById('nav');
+const userbox = document.getElementById('userbox');
+
+// ---------------------------------------------------------------- DOM helpers
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const kid of kids.flat(Infinity)) if (kid != null && kid !== false) el.append(kid);
+  return el;
+}
+
+const safeUrl = (u) => (/^https?:\/\//i.test(u || '') ? u : null);
+const link = (url, text) => {
+  const u = safeUrl(url);
+  return u ? h('a', { href: u, target: '_blank', rel: 'noopener noreferrer' }, text) : text;
+};
+
+function toast(msg, kind = 'info') {
+  const t = h('div', { class: `toast ${kind}`, role: kind === 'error' ? 'alert' : null }, msg);
+  document.getElementById('toasts').append(t);
+  setTimeout(() => t.remove(), kind === 'error' ? 9000 : 4500);
+}
+
+// Wraps an event handler: no default action, disables the pressed button while running,
+// and toasts non-API errors (API errors are already toasted by api()).
+const guard = (fn) => async (e) => {
+  e.preventDefault();
+  const btn = e.submitter || (e.currentTarget instanceof HTMLButtonElement ? e.currentTarget : null);
+  if (btn) btn.disabled = true;
+  try {
+    await fn(e);
+  } catch (err) {
+    if (!err.reported) toast(err.message, 'error');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+};
+
+const btn = (text, onclick, cls = '') => h('button', { type: 'button', class: `btn ${cls}`.trim(), onclick: guard(onclick) }, text);
+const badge = (text, cls = '') => h('span', { class: `badge ${cls}`.trim() }, text);
+const chips = (arr) => (arr || []).map((x) => h('span', { class: 'chip' }, x));
+const muted = (t) => h('span', { class: 'muted' }, t);
+
+const STATUS_CLS = {
+  pending: 'warn', approved: 'info', published: 'ok', dropped: '', failed: 'bad',
+  queued: 'info', running: 'warn', done: 'ok', ignored: '', rejected: 'bad',
+};
+const statusBadge = (s) => badge(s, STATUS_CLS[s] || '');
+
+function when(iso) {
+  if (!iso) return muted('—');
+  const t = Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso.replace(' ', 'T')}Z`);
+  if (Number.isNaN(t)) return String(iso);
+  const s = Math.round((Date.now() - t) / 1000);
+  const a = Math.abs(s);
+  const [n, u] = a < 60 ? [a, 's'] : a < 3600 ? [Math.floor(a / 60), 'm'] : a < 86400 ? [Math.floor(a / 3600), 'h'] : [Math.floor(a / 86400), 'd'];
+  return h('time', { datetime: iso, title: iso }, a < 10 ? 'just now' : s < 0 ? `in ${n}${u}` : `${n}${u} ago`);
+}
+
+function table(head, rows, empty = 'Nothing to show.') {
+  if (!rows.length) return h('p', { class: 'muted' }, empty);
+  return h('div', { class: 'table-wrap' }, h('table', null,
+    h('thead', null, h('tr', null, head.map((x) => h('th', { scope: 'col' }, x)))),
+    h('tbody', null, rows.map((r) => h('tr', null, r.map((c) => h('td', null, c)))))));
+}
+
+function pager(total, offset, go) {
+  const end = Math.min(offset + LIMIT, total);
+  return h('div', { class: 'pager' },
+    h('button', { type: 'button', class: 'btn small', disabled: offset <= 0, onclick: () => go(Math.max(0, offset - LIMIT)) }, '← Prev'),
+    h('span', null, total ? `${offset + 1}–${end} of ${total}` : '0 results'),
+    h('button', { type: 'button', class: 'btn small', disabled: end >= total, onclick: () => go(offset + LIMIT) }, 'Next →'));
+}
+
+const sel = (opts, value, attrs) => h('select', attrs, opts.map((o) => {
+  const [v, l] = Array.isArray(o) ? o : [o, o];
+  return h('option', { value: v, selected: String(v) === String(value) }, l);
+}));
+
+// Form field helpers: wire label/help to the control for accessibility.
+function ctlIds(ctl, help) {
+  const id = ctl.id || (ctl.id = `c${++uid}`);
+  let hel = null;
+  if (help) {
+    hel = h('small', { class: 'help', id: `${id}-h` }, help);
+    ctl.setAttribute('aria-describedby', `${id}-h`);
+  }
+  return [id, hel];
+}
+const field = (label, ctl, help) => {
+  const [id, hel] = ctlIds(ctl, help);
+  return h('div', { class: 'field' }, h('label', { for: id }, label), ctl, hel);
+};
+const checkField = (label, ctl, help) => {
+  const [id, hel] = ctlIds(ctl, help);
+  return h('div', { class: 'field check' }, ctl, h('label', { for: id }, label), hel);
+};
+const inp = (type, value, extra) => h('input', { type, value: value ?? '', ...extra });
+const cbox = (checked, extra) => h('input', { type: 'checkbox', checked: !!checked, ...extra });
+const parseList = (s) => s.split(',').map((x) => x.trim()).filter(Boolean);
+const randHex = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
+
+async function copy(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('Copied', 'ok');
+  } catch {
+    toast('Copy failed; select the text and copy manually', 'error');
+  }
+}
+
+// ---------------------------------------------------------------- API
+async function api(method, path, body) {
+  const opts = { method, credentials: 'same-origin', headers: { Accept: 'application/json' } };
+  if (method !== 'GET') {
+    opts.headers['X-Requested-With'] = 'rrm';
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body ?? {});
+  }
+  let res;
+  try {
+    res = await fetch(path, opts);
+  } catch (e) {
+    toast(`Network error: ${e.message}`, 'error');
+    throw Object.assign(e, { reported: true });
+  }
+  let data = null;
+  try { data = await res.json(); } catch { /* empty or non-JSON body */ }
+  const fail = (msg) => Object.assign(new Error(msg), { reported: true });
+  if (res.status === 401 && !/^\/api\/(login|setup)/.test(path)) {
+    state.session = { ...state.session, authenticated: false };
+    showAuth();
+    throw fail('Not authenticated');
+  }
+  if (!res.ok) {
+    const msg = data?.error || `HTTP ${res.status}`;
+    toast(msg, 'error');
+    throw fail(msg);
+  }
+  return data;
+}
+
+const qs = (o) => {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(o)) if (v !== '' && v != null) q.set(k, v);
+  const s = q.toString();
+  return s ? `?${s}` : '';
+};
+const go = (route, params) => {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params || {})) if (v) q.set(k, v);
+  const s = q.toString();
+  location.hash = `#/${route}${s ? `?${s}` : ''}`;
+};
+
+// ---------------------------------------------------------------- shell: auth + router
+function showAuth() {
+  ++renderToken;
+  state.refresh = null;
+  nav.hidden = true;
+  userbox.hidden = true;
+  const setup = state.session.setup_required;
+  const user = inp('text', '', { required: true, autocomplete: 'username' });
+  const pass = inp('password', '', { required: true, autocomplete: setup ? 'new-password' : 'current-password' });
+  const token = inp('text', '', { required: true, autocomplete: 'off', spellcheck: 'false' });
+  const form = h('form', {
+    class: 'panel login',
+    onsubmit: guard(async () => {
+      if (setup) await api('POST', '/api/setup', { token: token.value.trim(), username: user.value.trim(), password: pass.value });
+      else await api('POST', '/api/login', { username: user.value.trim(), password: pass.value });
+      state.session = await api('GET', '/api/session');
+      showApp();
+    }),
+  },
+  h('h1', null, setup ? 'Initial setup' : 'Sign in'),
+  setup && h('p', { class: 'muted' }, 'Create the first administrator. The setup token is printed in the server log.'),
+  setup && field('Setup token', token),
+  field('Username', user),
+  field('Password', pass),
+  h('button', { type: 'submit', class: 'btn primary' }, setup ? 'Create administrator' : 'Sign in'));
+  main.replaceChildren(form);
+  user.focus();
+}
+
+function showApp() {
+  nav.hidden = false;
+  userbox.hidden = false;
+  document.getElementById('who').textContent = state.session.username;
+  if (location.hash.length > 2) route();
+  else location.hash = '#/dashboard';
+}
+
+const ROUTES = { dashboard: viewDashboard, queue: viewQueue, projects: viewProjects, jobs: viewJobs, users: viewUsers, audit: viewAudit };
+
+async function route() {
+  if (!state.session.authenticated) return;
+  const [path, query = ''] = location.hash.replace(/^#\/?/, '').split('?');
+  const [name = 'dashboard', ...args] = path.split('/').filter(Boolean);
+  const key = Object.hasOwn(ROUTES, name) ? name : 'dashboard';
+  const token = ++renderToken;
+  state.refresh = null;
+  for (const a of nav.querySelectorAll('a')) {
+    if (a.dataset.r === key) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
+  }
+  main.replaceChildren(h('p', { class: 'muted' }, 'Loading…'));
+  try {
+    const node = await ROUTES[key](new URLSearchParams(query), args);
+    if (token !== renderToken) return;
+    main.replaceChildren(node);
+    document.title = `${nav.querySelector(`[data-r="${key}"]`).textContent} · RRM`;
+  } catch (e) {
+    if (token === renderToken) main.replaceChildren(h('p', { class: 'error' }, `Failed to load: ${e.message}`));
+  }
+}
+
+// ---------------------------------------------------------------- dashboard
+const eventRows = (items, full) => table(
+  full ? ['Received', 'Project', 'Kind', 'Action', 'Ref', 'Status', 'Reason', 'Delivery'] : ['Received', 'Project', 'Event', 'Ref', 'Status', 'Reason'],
+  items.map((e) => (full
+    ? [when(e.received_at), e.project_slug, e.kind, e.action, e.ref, statusBadge(e.status), e.reason, h('code', null, e.delivery_id)]
+    : [when(e.received_at), e.project_slug, `${e.kind} ${e.action}`.trim(), e.ref, statusBadge(e.status), e.reason])),
+  'No webhook events yet.');
+
+async function viewDashboard() {
+  const body = h('div');
+  const paint = async () => {
+    const d = await api('GET', '/api/dashboard');
+    const stat = (n, label, href, bad) => h('a', { class: `stat${bad && n > 0 ? ' attn' : ''}`, href },
+      h('span', { class: 'num' }, n), h('span', { class: 'lbl' }, label));
+    body.replaceChildren(
+      h('div', { class: 'stats' },
+        stat(d.projects, 'Projects', '#/projects'),
+        stat(d.outbox_pending, 'Pending in outbox', '#/queue?status=pending'),
+        stat(d.jobs_queued, 'Queued jobs', '#/jobs?status=queued'),
+        stat(d.jobs_failed, 'Failed jobs', '#/jobs?status=failed', true),
+        stat(d.outbox_failed, 'Failed outbox', '#/queue?status=failed', true),
+        stat(d.published_7d, 'Published (7 days)', '#/queue?status=published')),
+      h('h2', null, 'Recent webhook events'),
+      eventRows(d.recent_events || [], false));
+  };
+  await paint();
+  state.refresh = paint;
+  return h('div', null, h('h1', null, 'Dashboard'), body);
+}
+
+// ---------------------------------------------------------------- review queue
+const VERDICT_CLS = { approve: 'ok', comment: 'info', request_changes: 'bad' };
+const SEV_CLS = { critical: 'bad', high: 'bad', error: 'bad', medium: 'warn', warning: 'warn', low: 'info', info: 'info' };
+const KIND_LABEL = { pr_review: 'PR review', issue_triage: 'Issue triage' };
+const pct = (x) => `${Math.round(x * 100)}%`;
+
+async function viewQueue(q) {
+  const status = q.get('status') || 'pending';
+  const project = q.get('project') || '';
+  const offset = +q.get('offset') || 0;
+  const projects = (await api('GET', '/api/projects')).items;
+  const list = h('div');
+  const pg = h('div');
+  const selected = () => [...list.querySelectorAll('input.sel:checked')].map((e) => +e.dataset.id);
+
+  const load = async () => {
+    const d = await api('GET', `/api/outbox${qs({ status, project_id: project, limit: LIMIT, offset })}`);
+    all.checked = false;
+    list.replaceChildren(...(d.items.length ? d.items.map((i) => outboxCard(i, load)) : [h('p', { class: 'muted' }, 'No items.')]));
+    pg.replaceChildren(pager(d.total, offset, (o) => go('queue', { status, project, offset: o })));
+  };
+  const bulk = (action) => async () => {
+    const ids = selected();
+    if (!ids.length) throw new Error('Select at least one pending item');
+    if (action === 'approve' && !confirm(`Approve and publish ${ids.length} item(s)?`)) return;
+    const r = await api('POST', '/api/outbox/bulk', { ids, action });
+    toast(`${r.updated} item(s) updated`, 'ok');
+    await load();
+  };
+  const all = cbox(false, {
+    onchange: () => list.querySelectorAll('input.sel').forEach((c) => { c.checked = all.checked; }),
+  });
+
+  const root = h('div', null,
+    h('h1', null, 'Review queue'),
+    h('div', { class: 'filters' },
+      h('label', null, 'Status', sel(['pending', 'approved', 'published', 'dropped', 'failed', 'all'], status,
+        { onchange: (e) => go('queue', { status: e.target.value, project }) })),
+      h('label', null, 'Project', sel([['', 'All projects'], ...projects.map((p) => [p.id, p.name || p.slug])], project,
+        { onchange: (e) => go('queue', { status, project: e.target.value }) }))),
+    h('div', { class: 'row' },
+      h('label', null, all, ' Select all on page'),
+      btn('Approve selected', bulk('approve'), 'primary small'),
+      btn('Drop selected', bulk('drop'), 'danger small')),
+    list, pg);
+  await load();
+  return root;
+}
+
+function outboxCard(item, reload) {
+  const body = h('div', { class: 'card-body', hidden: true });
+  let loaded = false;
+  const toggle = h('button', {
+    type: 'button', class: 'btn small', 'aria-expanded': 'false',
+    onclick: guard(async () => {
+      const open = body.hidden;
+      body.hidden = !open;
+      toggle.setAttribute('aria-expanded', String(open));
+      toggle.textContent = open ? 'Collapse' : 'Details';
+      if (open && !loaded) {
+        loaded = true;
+        try { body.replaceChildren(await outboxDetail(item.id, reload)); } catch (e) { loaded = false; throw e; }
+      }
+    }),
+  }, 'Details');
+  return h('article', { class: 'card' },
+    h('div', { class: 'card-head' },
+      item.status === 'pending' && h('input', { type: 'checkbox', class: 'sel', 'data-id': item.id, 'aria-label': `Select ${item.project_slug} #${item.target_ref}` }),
+      h('div', { class: 'card-main' },
+        h('div', { class: 'meta' },
+          h('strong', null, item.project_name || item.project_slug),
+          badge(KIND_LABEL[item.kind] || item.kind, 'kind'),
+          statusBadge(item.status),
+          item.auto && badge('auto', 'info'),
+          when(item.created_at)),
+        h('div', { class: 'title' }, link(item.target_url, `#${item.target_ref} ${item.target_title}`)),
+        h('div', { class: 'badges' },
+          item.verdict && badge(item.verdict, VERDICT_CLS[item.verdict] || ''),
+          item.confidence != null && badge(`confidence ${pct(item.confidence)}`),
+          item.duplicate_of && badge(`duplicate of #${item.duplicate_of}`, 'warn'),
+          chips(item.labels))),
+      toggle),
+    body);
+}
+
+function findingsTable(findings) {
+  return table(['Severity', 'Pattern', 'Location', 'Message'], findings.map((f) => [
+    badge(f.severity || '?', SEV_CLS[String(f.severity).toLowerCase()] || ''),
+    f.pattern_key,
+    f.file_path ? `${f.file_path}${f.line ? `:${f.line}` : ''}` : '',
+    h('div', { class: 'msg' }, f.message, f.suggestion && h('div', { class: 'sugg' }, `Suggestion: ${f.suggestion}`)),
+  ]), 'No findings.');
+}
+
+function candidatesTable(cands) {
+  return table(['ID', 'Title', 'Similarity', 'Status', 'URL'], cands.map((c) => [
+    c.external_id, c.title, typeof c.similarity === 'number' ? c.similarity.toFixed(2) : '', c.status,
+    safeUrl(c.url) ? link(c.url, c.url) : c.url,
+  ]), 'No candidate duplicates.');
+}
+
+async function outboxDetail(id, reload) {
+  const full = await api('GET', `/api/outbox/${id}`);
+  const editable = full.status === 'pending' || full.status === 'failed';
+  const d = full.detail || {};
+  const ro = !editable;
+  const ta = h('textarea', { rows: 12, readonly: ro, spellcheck: 'true' }, full.body);
+  const lab = inp('text', (full.labels || []).join(', '), { readonly: ro });
+  const close = full.kind === 'issue_triage' ? cbox(full.close, { disabled: ro }) : null;
+
+  const edits = () => {
+    const e = {};
+    if (ta.value !== full.body) e.body = ta.value;
+    const l = parseList(lab.value);
+    if (l.join('\n') !== (full.labels || []).join('\n')) e.labels = l;
+    if (close && close.checked !== full.close) e.close = close.checked;
+    return e;
+  };
+  const save = async () => {
+    const e = edits();
+    if (!Object.keys(e).length) return false;
+    Object.assign(full, await api('PUT', `/api/outbox/${id}`, e));
+    return true;
+  };
+
+  const detail = full.kind === 'pr_review'
+    ? [h('h3', null, 'Review'), d.summary && h('p', { class: 'summary' }, d.summary), findingsTable(d.findings || [])]
+    : [h('h3', null, 'Triage'),
+      d.summary && h('p', { class: 'summary' }, d.summary),
+      d.reasoning && h('details', null, h('summary', null, 'Reasoning'), h('p', { class: 'summary' }, d.reasoning)),
+      h('h3', null, 'Candidate duplicates'), candidatesTable(d.candidates || []),
+      (d.suggested_labels || []).length > 0 && h('p', null, 'Suggested labels: ', chips(d.suggested_labels))];
+
+  return h('div', null,
+    field('Body', ta, editable ? 'Markdown posted to the forge when approved.' : 'Read-only: only pending or failed items can be edited.'),
+    field('Labels (comma-separated)', lab),
+    close && checkField('Close issue', close, 'Close the issue when published.'),
+    editable && h('div', { class: 'row' },
+      btn('Save edits', async () => { toast((await save()) ? 'Saved' : 'No changes', 'ok'); }),
+      full.status === 'pending' && btn('Approve & publish', async () => {
+        await save();
+        await api('POST', `/api/outbox/${id}/approve`);
+        toast('Approved', 'ok');
+        await reload();
+      }, 'primary'),
+      full.status === 'pending' && btn('Drop', async () => {
+        await api('POST', `/api/outbox/${id}/drop`);
+        toast('Dropped', 'ok');
+        await reload();
+      }, 'danger'),
+      full.status === 'failed' && btn('Retry', async () => {
+        await save();
+        await api('POST', `/api/outbox/${id}/requeue`);
+        toast('Requeued', 'ok');
+        await reload();
+      }, 'primary'),
+      full.status === 'failed' && btn('Drop', async () => {
+        await api('POST', `/api/outbox/${id}/drop`);
+        await reload();
+      }, 'danger')),
+    full.error && h('div', null, h('h3', null, 'Error'), h('pre', { class: 'error' }, full.error)),
+    full.result && h('div', null, h('h3', null, 'Result'), h('pre', null, JSON.stringify(full.result, null, 2))),
+    full.decided_by && h('p', { class: 'muted' }, `Decided by ${full.decided_by} `, when(full.decided_at),
+      full.published_at ? [' · published ', when(full.published_at)] : null),
+    detail);
+}
+
+// ---------------------------------------------------------------- projects
+const FORGES = ['github', 'gitlab', 'forgejo'];
+const PROVIDERS = ['heuristic', 'openai', 'anthropic', 'ollama'];
+const VERDICTS = ['approve', 'comment', 'request_changes'];
+const DEFAULT_POLICY = {
+  review_prs: true, review_on_update: true, triage_issues: true,
+  review_mode: 'context', window_days: 90, max_diff_bytes: 200000, skip_draft_prs: true,
+  ignore_authors: [], ignore_labels: [],
+  publish: { pr_review: 'manual', issue_triage: 'manual' },
+  allowed_verdicts: [...VERDICTS], auto_publish_verdicts: ['approve'],
+  duplicate_threshold: 0.85, auto_publish_min_confidence: 0.8,
+  duplicate_action: 'comment', duplicate_label: 'duplicate',
+  triage_labels: true, comment_on_non_duplicates: false, dry_run: false,
+};
+// [path, type, label, help]; type: bool | int | float | list | text | verdicts | enum:a,b,c
+const POLICY_SECTIONS = [
+  ['What to process', [
+    ['review_prs', 'bool', 'Review pull requests', 'Run an LLM review when a pull/merge request is opened.'],
+    ['review_on_update', 'bool', 'Re-review on update', 'Review again when new commits are pushed to an already reviewed PR.'],
+    ['triage_issues', 'bool', 'Triage issues', 'Check new issues for duplicates and suggest labels.'],
+    ['skip_draft_prs', 'bool', 'Skip draft PRs', 'Ignore draft / work-in-progress pull requests.'],
+    ['ignore_authors', 'list', 'Ignore authors', 'Comma-separated logins whose PRs/issues are never processed (e.g. dependabot).'],
+    ['ignore_labels', 'list', 'Ignore labels', 'Comma-separated labels; items carrying any of them are skipped.'],
+  ]],
+  ['Review', [
+    ['review_mode', 'enum:context,tools,hybrid', 'Review mode', 'context: memory is put in the prompt; tools: the model queries memory itself; hybrid: both.'],
+    ['window_days', 'int', 'History window (days)', 'How far back to look in project memory for context.'],
+    ['max_diff_bytes', 'int', 'Max diff size (bytes)', 'Larger diffs are truncated before being sent to the LLM.'],
+    ['allowed_verdicts', 'verdicts', 'Allowed verdicts', 'Verdicts the bot may post; any other verdict is downgraded to "comment".'],
+  ]],
+  ['Publishing', [
+    ['publish.pr_review', 'enum:manual,auto', 'PR reviews', 'manual: wait in the review queue for approval; auto: publish without approval.'],
+    ['publish.issue_triage', 'enum:manual,auto', 'Issue triage', 'manual: wait in the review queue for approval; auto: publish without approval.'],
+    ['auto_publish_verdicts', 'verdicts', 'Auto-publish verdicts', 'With PR reviews on auto, only these verdicts publish automatically; the rest wait for approval.'],
+    ['auto_publish_min_confidence', 'float', 'Auto-publish min confidence (0–1)', 'Below this model confidence an item always waits for approval.'],
+    ['dry_run', 'bool', 'Dry run', 'Never post to the forge, even when approved or on auto.'],
+  ]],
+  ['Issue triage', [
+    ['duplicate_threshold', 'float', 'Duplicate threshold (0–1)', 'Minimum similarity for an existing issue to count as a duplicate.'],
+    ['duplicate_action', 'enum:comment,comment_label,comment_close', 'Duplicate action', 'comment: reply only; comment_label: also add the duplicate label; comment_close: also close the issue.'],
+    ['duplicate_label', 'text', 'Duplicate label', 'Label added when the action includes labelling.'],
+    ['triage_labels', 'bool', 'Apply suggested labels', 'Apply topic labels suggested by triage.'],
+    ['comment_on_non_duplicates', 'bool', 'Comment on non-duplicates', 'Also post a triage comment when no duplicate was found.'],
+  ]],
+];
+const getp = (o, path) => path.split('.').reduce((x, k) => x?.[k], o);
+const setp = (o, path, v) => {
+  const ks = path.split('.');
+  const last = ks.pop();
+  ks.reduce((x, k) => (x[k] ??= {}), o)[last] = v;
+};
+
+function policyEditor(policy) {
+  const readers = [];
+  const num = (el, label, int) => {
+    const n = int ? parseInt(el.value, 10) : parseFloat(el.value);
+    if (Number.isNaN(n)) throw new Error(`${label}: enter a number`);
+    return n;
+  };
+  const make = ([path, type, label, help]) => {
+    const v = getp(policy, path);
+    if (type === 'bool') {
+      const c = cbox(v);
+      readers.push([path, () => c.checked]);
+      return checkField(label, c, help);
+    }
+    if (type === 'verdicts') {
+      const boxes = VERDICTS.map((x) => [x, cbox((v || []).includes(x))]);
+      readers.push([path, () => boxes.filter(([, c]) => c.checked).map(([x]) => x)]);
+      return h('fieldset', null, h('legend', null, label),
+        h('div', { class: 'inline-checks' }, boxes.map(([x, c]) => checkField(x, c))), h('small', { class: 'help' }, help));
+    }
+    let c;
+    if (type.startsWith('enum:')) {
+      c = sel(type.slice(5).split(','), v);
+      readers.push([path, () => c.value]);
+    } else if (type === 'int' || type === 'float') {
+      const int = type === 'int';
+      c = inp('number', v, int ? { min: 0, step: 1 } : { min: 0, max: 1, step: 0.01 });
+      readers.push([path, () => num(c, label, int)]);
+    } else if (type === 'list') {
+      c = inp('text', (v || []).join(', '));
+      readers.push([path, () => parseList(c.value)]);
+    } else {
+      c = inp('text', v);
+      readers.push([path, () => c.value.trim()]);
+    }
+    return field(label, c, help);
+  };
+  const node = h('div', null, POLICY_SECTIONS.map(([title, fields]) =>
+    h('fieldset', null, h('legend', null, `Policy: ${title}`), h('div', { class: 'fields' }, fields.map(make)))));
+  const read = () => {
+    const out = structuredClone(policy);
+    for (const [path, fn] of readers) setp(out, path, fn());
+    return out;
+  };
+  return { node, read };
+}
+
+async function viewProjects(q, args) {
+  const id = args[0];
+  if (id === 'new' || /^\d+$/.test(id || '')) return viewProject(id);
+  const items = (await api('GET', '/api/projects')).items;
+  return h('div', null,
+    h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Projects'),
+      h('a', { class: 'btn primary', href: '#/projects/new' }, 'New project')),
+    table(['Name', 'Slug', 'Forge', 'Repository', 'Enabled', 'Token', 'Pending', 'Queued'], items.map((p) => [
+      h('a', { href: `#/projects/${p.id}` }, p.name || p.slug), p.slug, p.forge,
+      p.host ? `${p.host}: ${p.repo}` : p.repo,
+      badge(p.enabled ? 'enabled' : 'disabled', p.enabled ? 'ok' : ''),
+      badge(p.has_token ? 'set' : 'missing', p.has_token ? 'ok' : 'warn'),
+      p.counts?.outbox_pending ?? 0, p.counts?.jobs_queued ?? 0,
+    ]), 'No projects yet.'));
+}
+
+const HOWTO = {
+  github: ['Repository → Settings → Webhooks → Add webhook.', 'Payload URL: the URL above. Content type: application/json.', 'Secret: the webhook secret above.', 'Events: "Let me select individual events" → Pull requests and Issues.'],
+  forgejo: ['Repository → Settings → Webhooks → Add webhook → Forgejo.', 'Target URL: the URL above. POST content type: application/json.', 'Secret: the webhook secret above.', 'Trigger on: custom events → Pull request and Issues.'],
+  gitlab: ['Project → Settings → Webhooks → Add new webhook.', 'URL: the URL above (GitLab always sends JSON).', 'Secret token: the webhook secret above.', 'Triggers: Merge request events and Issues events.'],
+};
+
+async function viewProject(id) {
+  const isNew = id === 'new';
+  const p = isNew ? {
+    slug: '', name: '', forge: 'github', repo: '', host: '', enabled: true, bot_login: '', has_token: false,
+    webhook_secret: randHex(), webhook_path: '', llm: { provider: 'heuristic', model: '', base_url: '', has_api_key: false },
+    policy: DEFAULT_POLICY,
+  } : await api('GET', `/api/projects/${id}`);
+  const base = (state.session.public_url || location.origin).replace(/\/+$/, '');
+  const policy = policyEditor({ ...DEFAULT_POLICY, ...p.policy });
+
+  const c = {
+    slug: inp('text', p.slug, { required: true, readonly: !isNew, autocomplete: 'off' }),
+    name: inp('text', p.name, { required: true }),
+    forge: sel(FORGES, p.forge),
+    repo: inp('text', p.repo, { required: true, placeholder: 'owner/name or group/project' }),
+    host: inp('text', p.host, { placeholder: 'git.example.org (blank for the public host)' }),
+    enabled: cbox(p.enabled),
+    bot: inp('text', p.bot_login),
+    token: inp('password', '', { autocomplete: 'new-password', placeholder: p.has_token ? 'token set — leave empty to keep' : 'forge access token' }),
+    secret: inp('text', p.webhook_secret, { readonly: true, class: 'mono' }),
+    provider: sel(PROVIDERS, p.llm?.provider),
+    model: inp('text', p.llm?.model),
+    baseUrl: inp('text', p.llm?.base_url, { placeholder: 'provider default' }),
+    apiKey: inp('password', '', { autocomplete: 'new-password', placeholder: p.llm?.has_api_key ? 'key set — leave empty to keep' : 'API key (if required)' }),
+  };
+  const urlOut = h('code');
+  const howto = h('ol');
+  const paint = () => {
+    urlOut.textContent = `${base}${isNew || !p.webhook_path ? `/hooks/${c.slug.value || '<slug>'}` : p.webhook_path}`;
+    howto.replaceChildren(...HOWTO[c.forge.value].map((l) => h('li', null, l)));
+  };
+  c.slug.addEventListener('input', paint);
+  c.forge.addEventListener('change', paint);
+  paint();
+
+  const collect = () => {
+    const body = {
+      slug: c.slug.value.trim(), name: c.name.value.trim(), forge: c.forge.value, repo: c.repo.value.trim(),
+      host: c.host.value.trim(), enabled: c.enabled.checked, bot_login: c.bot.value.trim(),
+      webhook_secret: c.secret.value,
+      llm: { provider: c.provider.value, model: c.model.value.trim(), base_url: c.baseUrl.value.trim() },
+      policy: policy.read(),
+    };
+    if (c.token.value) body.token = c.token.value;
+    if (c.apiKey.value) body.llm.api_key = c.apiKey.value;
+    return body;
+  };
+
+  const form = h('form', {
+    onsubmit: guard(async () => {
+      const saved = await api(isNew ? 'POST' : 'PUT', isNew ? '/api/projects' : `/api/projects/${p.id}`, collect());
+      toast('Project saved', 'ok');
+      if (isNew) location.hash = `#/projects/${saved.id}`;
+      else await route();
+    }),
+  },
+  h('fieldset', null, h('legend', null, 'Project'), h('div', { class: 'fields' },
+    field('Slug', c.slug, isNew ? 'Short identifier used in the webhook URL. Cannot be changed after creation.' : 'Immutable.'),
+    field('Name', c.name),
+    field('Forge', c.forge),
+    field('Repository', c.repo, 'owner/name (GitHub, Forgejo) or group/project (GitLab).'),
+    field('Host', c.host, 'Only for self-hosted forges.'),
+    field('Bot login', c.bot, 'Account the bot posts as; its own activity is ignored.'),
+    checkField('Enabled', c.enabled, 'Disabled projects reject webhooks.')),
+  field(p.has_token ? 'Forge token (set)' : 'Forge token', c.token, p.has_token ? 'A token is stored. Enter a new one to replace it.' : 'Needed to read PRs/issues and publish responses.')),
+  h('fieldset', null, h('legend', null, 'Webhook'),
+    h('p', null, 'URL: ', urlOut, ' ', btn('Copy', () => copy(urlOut.textContent), 'small')),
+    field('Webhook secret', c.secret, 'Takes effect on Save; update the secret in the forge as well.'),
+    h('div', { class: 'row' },
+      btn('Copy secret', () => copy(c.secret.value), 'small'),
+      btn('Regenerate', () => { c.secret.value = randHex(); toast('New secret generated; Save to apply', 'info'); }, 'small')),
+    h('p', { class: 'help' }, 'Setup in the forge:'), howto),
+  h('fieldset', null, h('legend', null, 'LLM'), h('div', { class: 'fields' },
+    field('Provider', c.provider, 'heuristic needs no model or key.'),
+    field('Model', c.model),
+    field('Base URL', c.baseUrl, 'Override for self-hosted endpoints (e.g. Ollama).'),
+    field(p.llm?.has_api_key ? 'API key (set)' : 'API key', c.apiKey))),
+  policy.node,
+  h('div', { class: 'row' },
+    h('button', { type: 'submit', class: 'btn primary' }, isNew ? 'Create project' : 'Save'),
+    !isNew && btn('Delete', async () => {
+      if (!confirm(`Delete project "${p.slug}" and its queued items?`)) return;
+      await api('DELETE', `/api/projects/${p.id}`);
+      toast('Project deleted', 'ok');
+      location.hash = '#/projects';
+    }, 'danger')));
+
+  const root = h('div', null, h('p', null, h('a', { href: '#/projects' }, '← Projects')),
+    h('h1', null, isNew ? 'New project' : (p.name || p.slug)), form);
+  if (!isNew) root.append(projectActions(p), memoryPanel(p.id));
+  return root;
+}
+
+function projectActions(p) {
+  const kind = sel(['review_pr', 'triage_issue'], 'review_pr', { 'aria-label': 'Job kind' });
+  const ref = inp('text', '', { required: true, inputmode: 'numeric', pattern: '\\d+', 'aria-label': 'PR / issue number', placeholder: '123' });
+  const path = (s) => `/api/projects/${p.id}/${s}`;
+  return h('section', { class: 'panel' }, h('h2', null, 'Actions'),
+    h('div', { class: 'row' },
+      btn('Test connection', async () => {
+        const r = await api('POST', path('test'));
+        toast(r.message || (r.ok ? 'OK' : 'Failed'), r.ok ? 'ok' : 'error');
+      }),
+      btn('Sync issues into memory', async () => {
+        const r = await api('POST', path('sync'));
+        toast(`Sync job #${r.job_id} queued`, 'ok');
+      })),
+    h('form', {
+      class: 'row',
+      onsubmit: guard(async (e) => {
+        const r = await api('POST', path('enqueue'), { kind: kind.value, ref: ref.value.trim() });
+        toast(`Job #${r.job_id} queued`, 'ok');
+        e.target.reset();
+      }),
+    }, h('strong', null, 'Enqueue manually:'), kind, ref, h('button', { type: 'submit', class: 'btn' }, 'Enqueue')));
+}
+
+function memoryPanel(id) {
+  const out = h('div');
+  const paint = async () => {
+    const m = await api('GET', `/api/projects/${id}/memory`);
+    const dbs = Object.entries(m.stats?.databases || {});
+    out.replaceChildren(
+      table(['Database', 'Counts'], dbs.map(([name, counts]) => [name,
+        Object.entries(counts || {}).map(([k, v]) => `${k}: ${v}`).join(' · ') || '—']), 'No memory databases.'),
+      h('h3', null, 'Contributors'),
+      table(['Name', 'Email', 'Submissions', 'Findings', 'Expertise'], (m.contributors || []).map((x) => [
+        x.name, x.email, x.total_submissions, x.total_findings, chips(x.expertise)]), 'No contributors recorded.'));
+  };
+  paint().catch(() => out.replaceChildren(h('p', { class: 'error' }, 'Could not load memory.')));
+  return h('section', { class: 'panel' },
+    h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Memory'), btn('Refresh', paint, 'small')), out);
+}
+
+// ---------------------------------------------------------------- jobs & events
+async function viewJobs(q) {
+  const tab = q.get('tab') === 'events' ? 'events' : 'jobs';
+  const status = tab === 'jobs' ? q.get('status') || '' : '';
+  const project = q.get('project') || '';
+  const offset = +q.get('offset') || 0;
+  const projects = (await api('GET', '/api/projects')).items;
+  const psel = sel([['', 'All projects'], ...projects.map((p) => [p.id, p.name || p.slug])], project,
+    { onchange: (e) => go('jobs', { tab, status, project: e.target.value }) });
+  const d = await api('GET', `/api/${tab}${qs({ status, project_id: project, limit: LIMIT, offset })}`);
+  const nextPage = (o) => go('jobs', { tab, status, project, offset: o });
+
+  const content = tab === 'jobs'
+    ? table(['ID', 'Project', 'Kind', 'Ref', 'Status', 'Attempts', 'Error', 'Created', 'Finished', ''], d.items.map((j) => [
+      j.id, j.project_slug, j.kind, j.ref, statusBadge(j.status), j.attempts,
+      h('span', { title: j.error }, (j.error || '').slice(0, 80)), when(j.created_at), when(j.finished_at),
+      j.status === 'failed' && btn('Retry', async () => {
+        await api('POST', `/api/jobs/${j.id}/retry`);
+        toast(`Job #${j.id} requeued`, 'ok');
+        await route();
+      }, 'small'),
+    ]), 'No jobs.')
+    : eventRows(d.items, true);
+
+  return h('div', null, h('h1', null, 'Jobs & events'),
+    h('div', { class: 'tabs' },
+      h('a', { href: '#/jobs', 'aria-current': tab === 'jobs' ? 'page' : null }, 'Jobs'),
+      h('a', { href: '#/jobs?tab=events', 'aria-current': tab === 'events' ? 'page' : null }, 'Events')),
+    h('div', { class: 'filters' },
+      tab === 'jobs' && h('label', null, 'Status', sel([['', 'All'], 'queued', 'running', 'done', 'failed'], status,
+        { onchange: (e) => go('jobs', { tab, status: e.target.value, project }) })),
+      h('label', null, 'Project', psel)),
+    content, pager(d.total, offset, nextPage));
+}
+
+// ---------------------------------------------------------------- users
+async function viewUsers() {
+  const d = await api('GET', '/api/users');
+  const user = inp('text', '', { required: true, autocomplete: 'off' });
+  const pass = inp('password', '', { required: true, autocomplete: 'new-password' });
+  const cur = inp('password', '', { required: true, autocomplete: 'current-password' });
+  const next = inp('password', '', { required: true, autocomplete: 'new-password' });
+  return h('div', null, h('h1', null, 'Users'),
+    table(['Username', 'Created', ''], d.items.map((u) => [
+      [u.username, u.username === d.me && [' ', badge('you', 'info')]], when(u.created_at),
+      btn('Delete', async () => {
+        if (!confirm(`Delete user "${u.username}"?`)) return;
+        await api('DELETE', `/api/users/${u.id}`);
+        toast('User deleted', 'ok');
+        await route();
+      }, 'small danger'),
+    ])),
+    h('form', {
+      class: 'panel',
+      onsubmit: guard(async () => {
+        await api('POST', '/api/users', { username: user.value.trim(), password: pass.value });
+        toast('User added', 'ok');
+        await route();
+      }),
+    }, h('h2', null, 'Add user'), h('div', { class: 'fields' }, field('Username', user), field('Password', pass)),
+    h('button', { type: 'submit', class: 'btn primary' }, 'Add user')),
+    h('form', {
+      class: 'panel',
+      onsubmit: guard(async (e) => {
+        await api('POST', '/api/password', { current: cur.value, new: next.value });
+        toast('Password changed', 'ok');
+        e.target.reset();
+      }),
+    }, h('h2', null, 'Change your password'), h('div', { class: 'fields' }, field('Current password', cur), field('New password', next)),
+    h('button', { type: 'submit', class: 'btn primary' }, 'Change password')));
+}
+
+// ---------------------------------------------------------------- audit
+async function viewAudit(q) {
+  const offset = +q.get('offset') || 0;
+  const d = await api('GET', `/api/audit${qs({ limit: LIMIT, offset })}`);
+  const text = (x) => (typeof x === 'string' ? x : JSON.stringify(x));
+  return h('div', null, h('h1', null, 'Audit log'),
+    table(['When', 'Actor', 'Action', 'Detail'], d.items.map((a) => [when(a.at), a.actor, a.action, h('span', { class: 'msg' }, text(a.detail ?? ''))]), 'No audit entries.'),
+    pager(d.total, offset, (o) => go('audit', { offset: o })));
+}
+
+// ---------------------------------------------------------------- boot
+document.getElementById('logout').addEventListener('click', guard(async () => {
+  await api('POST', '/api/logout');
+  state.session = { authenticated: false, setup_required: false };
+  location.hash = '';
+  showAuth();
+}));
+window.addEventListener('hashchange', route);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) state.refresh?.().catch(() => {}); });
+setInterval(() => { if (!document.hidden) state.refresh?.().catch(() => {}); }, 15000);
+
+(async () => {
+  try {
+    state.session = await api('GET', '/api/session');
+  } catch (e) {
+    main.replaceChildren(h('p', { class: 'error' }, `Cannot reach the server: ${e.message}`));
+    return;
+  }
+  if (state.session.authenticated && !state.session.setup_required) showApp();
+  else showAuth();
+})();

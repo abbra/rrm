@@ -1,0 +1,492 @@
+"""HTTP server: admin JSON API, webhook endpoint and static UI (stdlib only)."""
+
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+import re
+import secrets
+import shutil
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import parse_qs, urlparse
+
+from ..storage.sync import StoreBundle
+from ..topics import TopicClassifier
+from .db import OUTBOX_STATUSES, WebDB, now_iso
+from .intake import handle_webhook
+from .webhooks import WebhookError
+from .worker import Worker, project_adapter, project_config
+
+log = logging.getLogger("rrm.web")
+STATIC_DIR = Path(__file__).parent / "static"
+STATIC_FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+                "/style.css": ("style.css", "text/css; charset=utf-8")}
+MAX_API_BODY = 1 << 20
+MAX_HOOK_BODY = 25 << 20  # GitHub caps webhook payloads at 25 MB
+COOKIE = "rrm_session"
+LOGIN_WINDOW, LOGIN_MAX_FAILURES = 300, 10
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status, self.message = status, message
+
+
+def _int(value: str | None, default: int, lo: int = 0, hi: int = 1000) -> int:
+    try:
+        return max(lo, min(hi, int(value))) if value not in (None, "") else default
+    except ValueError:
+        raise ApiError(400, "expected an integer") from None
+
+
+class App:
+    def __init__(self, db: WebDB, root: Path, *, public_url: str = "", secure_cookies: bool = False,
+                 worker: Worker | None = None) -> None:
+        self.db, self.root, self.public_url = db, Path(root), public_url.rstrip("/")
+        self.secure_cookies, self.worker = secure_cookies, worker
+        self.setup_token = secrets.token_urlsafe(16) if db.user_count() == 0 else ""
+        self._failures: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+        self.routes: list[tuple[str, re.Pattern[str], Callable[..., Any], bool]] = []
+        self._register()
+
+    # ---- helpers --------------------------------------------------------------------
+    def route(self, method: str, pattern: str, fn: Callable[..., Any], auth: bool = True) -> None:
+        self.routes.append((method, re.compile(f"^{pattern}$"), fn, auth))
+
+    def _throttled(self, ip: str) -> bool:
+        with self._lock:
+            now = time.monotonic()
+            recent = [t for t in self._failures.get(ip, []) if now - t < LOGIN_WINDOW]
+            self._failures[ip] = recent
+            return len(recent) >= LOGIN_MAX_FAILURES
+
+    def _fail(self, ip: str) -> None:
+        with self._lock:
+            self._failures.setdefault(ip, []).append(time.monotonic())
+
+    def project_public(self, p: dict[str, Any], *, counts: bool = True) -> dict[str, Any]:
+        llm = p["llm"]
+        out = {k: p[k] for k in ("id", "slug", "name", "forge", "repo", "host", "enabled", "bot_login",
+                                 "webhook_secret", "policy", "created_at")}
+        out.update(has_token=bool(p["token"]), webhook_path=f"/hooks/{p['slug']}",
+                   llm={"provider": llm["provider"], "model": llm["model"], "base_url": llm["base_url"],
+                        "has_api_key": bool(llm.get("api_key"))})
+        if counts:
+            out["counts"] = self.db.project_counts(p["id"])
+        return out
+
+    def _project(self, pid: str) -> dict[str, Any]:
+        p = self.db.get_project(int(pid))
+        if not p:
+            raise ApiError(404, "project not found")
+        return p
+
+    def _outbox(self, oid: str) -> dict[str, Any]:
+        item = self.db.get_outbox(int(oid))
+        if not item:
+            raise ApiError(404, "outbox item not found")
+        return item
+
+    def _outbox_public(self, item: dict[str, Any], with_detail: bool = False) -> dict[str, Any]:
+        p = self.db.one("SELECT slug, name FROM projects WHERE id = ?", (item["project_id"],)) or {}
+        out = {k: v for k, v in item.items() if k != "detail"}
+        out.update(project_slug=p.get("slug", ""), project_name=p.get("name", ""))
+        if with_detail:
+            out["detail"] = item["detail"]
+        return out
+
+    # ---- routes ---------------------------------------------------------------------
+    def _register(self) -> None:
+        r = self.route
+        r("GET", "/healthz", lambda c: {"ok": True}, auth=False)
+        r("GET", "/api/session", self.session, auth=False)
+        r("POST", "/api/setup", self.setup, auth=False)
+        r("POST", "/api/login", self.login, auth=False)
+        r("POST", "/api/logout", self.logout)
+        r("GET", "/api/dashboard", self.dashboard)
+        r("GET", "/api/projects", lambda c: {"items": [self.project_public(p) for p in self.db.list_projects()]})
+        r("POST", "/api/projects", self.project_create)
+        r("GET", r"/api/projects/(\d+)", lambda c, pid: self.project_public(self._project(pid)))
+        r("PUT", r"/api/projects/(\d+)", self.project_update)
+        r("DELETE", r"/api/projects/(\d+)", self.project_delete)
+        r("POST", r"/api/projects/(\d+)/test", self.project_test)
+        r("POST", r"/api/projects/(\d+)/sync", self.project_sync)
+        r("POST", r"/api/projects/(\d+)/enqueue", self.project_enqueue)
+        r("GET", r"/api/projects/(\d+)/memory", self.project_memory)
+        r("GET", "/api/outbox", self.outbox_list)
+        r("POST", "/api/outbox/bulk", self.outbox_bulk)
+        r("GET", r"/api/outbox/(\d+)", lambda c, i: self._outbox_public(self._outbox(i), True))
+        r("PUT", r"/api/outbox/(\d+)", self.outbox_edit)
+        r("POST", r"/api/outbox/(\d+)/(approve|drop|requeue)", self.outbox_decide)
+        r("GET", "/api/jobs", self.jobs_list)
+        r("POST", r"/api/jobs/(\d+)/retry", self.job_retry)
+        r("GET", "/api/events", self.events_list)
+        r("GET", "/api/users", lambda c: {"items": self.db.q("SELECT id, username, created_at FROM users ORDER BY id"),
+                                          "me": c.user["username"]})
+        r("POST", "/api/users", self.user_create)
+        r("DELETE", r"/api/users/(\d+)", self.user_delete)
+        r("POST", "/api/password", self.password)
+        r("GET", "/api/audit", self.audit_list)
+        r("POST", r"/hooks/([a-z0-9-]+)", self.webhook, auth=False)
+
+    # ---- auth -----------------------------------------------------------------------
+    def session(self, c: "Request") -> dict[str, Any]:
+        return {"authenticated": bool(c.user), "setup_required": bool(self.setup_token),
+                "username": c.user["username"] if c.user else "", "public_url": self.public_url}
+
+    def _login_response(self, c: "Request", user: dict[str, Any]) -> dict[str, Any]:
+        token = self.db.new_session(user["id"])
+        flags = "; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800" + ("; Secure" if self.secure_cookies else "")
+        c.set_cookie = f"{COOKIE}={token}{flags}"
+        return {"ok": True, "username": user["username"]}
+
+    def setup(self, c: "Request") -> dict[str, Any]:
+        b = c.json()
+        with self._lock:
+            if not self.setup_token or not hmac.compare_digest(str(b.get("token", "")), self.setup_token):
+                raise ApiError(403, "invalid or expired setup token")
+            try:
+                uid = self.db.create_user(str(b.get("username", "")), str(b.get("password", "")))
+            except ValueError as exc:
+                raise ApiError(400, str(exc)) from None
+            self.setup_token = ""
+        self.db.audit(b["username"], "setup", "first admin created")
+        return self._login_response(c, {"id": uid, "username": b["username"].strip()})
+
+    def login(self, c: "Request") -> dict[str, Any]:
+        if self._throttled(c.ip):
+            raise ApiError(429, "too many failed logins; try again later")
+        b = c.json()
+        user = self.db.check_login(str(b.get("username", "")), str(b.get("password", "")))
+        if not user:
+            self._fail(c.ip)
+            self.db.audit(str(b.get("username", ""))[:64], "login_failed", c.ip)
+            raise ApiError(401, "invalid username or password")
+        self.db.audit(user["username"], "login", c.ip)
+        return self._login_response(c, user)
+
+    def logout(self, c: "Request") -> dict[str, Any]:
+        self.db.end_session(c.cookie_token)
+        c.set_cookie = f"{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+        return {"ok": True}
+
+    def user_create(self, c: "Request") -> dict[str, Any]:
+        b = c.json()
+        try:
+            uid = self.db.create_user(str(b.get("username", "")), str(b.get("password", "")))
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        self.db.audit(c.user["username"], "user_create", str(b["username"]))
+        return {"id": uid, "username": b["username"].strip()}
+
+    def user_delete(self, c: "Request", uid: str) -> dict[str, Any]:
+        if int(uid) == c.user["id"]:
+            raise ApiError(400, "you cannot delete your own account")
+        try:
+            self.db.delete_user(int(uid))
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        self.db.audit(c.user["username"], "user_delete", uid)
+        return {"ok": True}
+
+    def password(self, c: "Request") -> dict[str, Any]:
+        b = c.json()
+        if not self.db.check_login(c.user["username"], str(b.get("current", ""))):
+            raise ApiError(403, "current password is wrong")
+        try:
+            self.db.set_password(c.user["id"], str(b.get("new", "")))
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        self.db.audit(c.user["username"], "password_change")
+        return self._login_response(c, c.user)  # set_password revoked all sessions, including this one
+
+    # ---- dashboard / lists ------------------------------------------------------------
+    def dashboard(self, c: "Request") -> dict[str, Any]:
+        n = lambda sql, *a: self.db.q(sql, a)[0]["n"]  # noqa: E731
+        since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 7 * 86400))
+        return {
+            "projects": n("SELECT COUNT(*) n FROM projects"),
+            "outbox_pending": n("SELECT COUNT(*) n FROM outbox WHERE status='pending'"),
+            "outbox_failed": n("SELECT COUNT(*) n FROM outbox WHERE status='failed'"),
+            "jobs_queued": n("SELECT COUNT(*) n FROM jobs WHERE status IN ('queued','running')"),
+            "jobs_failed": n("SELECT COUNT(*) n FROM jobs WHERE status='failed'"),
+            "published_7d": n("SELECT COUNT(*) n FROM outbox WHERE status='published' AND published_at >= ?", since),
+            "recent_events": self.db.q(
+                "SELECT x.*, (SELECT slug FROM projects WHERE id = x.project_id) AS project_slug "
+                "FROM events x ORDER BY x.id DESC LIMIT 10"),
+        }
+
+    def _page(self, table: str, where: list[str], params: list[Any], c: "Request", select: str, order: str) -> dict[str, Any]:
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        limit, offset = _int(c.query.get("limit"), 25, 1, 200), _int(c.query.get("offset"), 0, 0, 10**9)
+        total = self.db.q(f"SELECT COUNT(*) n FROM {table} x{clause}", params)[0]["n"]
+        rows = self.db.q(f"SELECT {select} FROM {table} x{clause} ORDER BY {order} LIMIT ? OFFSET ?", [*params, limit, offset])
+        return {"items": rows, "total": total}
+
+    def _filters(self, c: "Request", status_ok: tuple[str, ...] = ()) -> tuple[list[str], list[Any]]:
+        where: list[str] = []
+        params: list[Any] = []
+        status = c.query.get("status", "")
+        if status and status != "all":
+            if status_ok and status not in status_ok:
+                raise ApiError(400, f"status must be one of {', '.join(status_ok)}, all")
+            where.append("x.status = ?")
+            params.append(status)
+        if c.query.get("project_id"):
+            where.append("x.project_id = ?")
+            params.append(_int(c.query["project_id"], 0))
+        return where, params
+
+    def events_list(self, c: "Request") -> dict[str, Any]:
+        where, params = self._filters(c)
+        return self._page("events", where, params, c,
+                          "x.*, (SELECT slug FROM projects WHERE id = x.project_id) AS project_slug", "x.id DESC")
+
+    def jobs_list(self, c: "Request") -> dict[str, Any]:
+        where, params = self._filters(c)
+        page = self._page("jobs", where, params, c,
+                          "x.id, x.project_id, x.kind, x.ref, x.status, x.attempts, x.error, x.created_at, x.started_at, "
+                          "x.finished_at, (SELECT slug FROM projects WHERE id = x.project_id) AS project_slug", "x.id DESC")
+        return page
+
+    def job_retry(self, c: "Request", jid: str) -> dict[str, Any]:
+        cur = self.db.x("UPDATE jobs SET status='queued', attempts=0, error='', run_after=?, finished_at='' "
+                        "WHERE id=? AND status='failed'", (now_iso(), int(jid)))
+        if not cur.rowcount:
+            raise ApiError(409, "only failed jobs can be retried")
+        self.db.audit(c.user["username"], "job_retry", jid)
+        return self.db.one("SELECT id, project_id, kind, ref, status, attempts, error, created_at, started_at, finished_at "
+                           "FROM jobs WHERE id=?", (int(jid),)) or {}
+
+    def audit_list(self, c: "Request") -> dict[str, Any]:
+        return self._page("audit", [], [], c, "x.*", "x.id DESC")
+
+    # ---- projects ---------------------------------------------------------------------
+    def _write_project(self, c: "Request", pid: int | None) -> dict[str, Any]:
+        try:
+            new_id = self.db.save_project(c.json(), pid)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        p = self.db.get_project(new_id)
+        self.db.audit(c.user["username"], "project_update" if pid else "project_create", p["slug"])
+        return self.project_public(p)
+
+    def project_create(self, c: "Request") -> dict[str, Any]:
+        return self._write_project(c, None)
+
+    def project_update(self, c: "Request", pid: str) -> dict[str, Any]:
+        self._project(pid)
+        return self._write_project(c, int(pid))
+
+    def project_delete(self, c: "Request", pid: str) -> dict[str, Any]:
+        p = self._project(pid)
+        self.db.delete_project(p["id"])
+        shutil.rmtree(self.root / "projects" / p["slug"], ignore_errors=True)
+        self.db.audit(c.user["username"], "project_delete", p["slug"])
+        return {"ok": True}
+
+    def project_test(self, c: "Request", pid: str) -> dict[str, Any]:
+        p = self._project(pid)
+        try:
+            items = project_adapter(p).fetch_issues(TopicClassifier(), state="open", limit=1)
+        except Exception as exc:  # report any connectivity/auth problem to the admin verbatim
+            return {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
+        return {"ok": True, "message": f"Connected to {p['forge']}:{p['repo']} ({len(items)} sample issue fetched)"}
+
+    def project_sync(self, c: "Request", pid: str) -> dict[str, Any]:
+        p = self._project(pid)
+        self.db.audit(c.user["username"], "project_sync", p["slug"])
+        return {"job_id": self.db.enqueue_job(p["id"], "sync_issues")}
+
+    def project_enqueue(self, c: "Request", pid: str) -> dict[str, Any]:
+        p, b = self._project(pid), c.json()
+        kind, ref = str(b.get("kind", "")), str(b.get("ref", "")).strip().lstrip("#")
+        if kind not in ("review_pr", "triage_issue") or not ref.isdigit():
+            raise ApiError(400, "kind must be review_pr|triage_issue and ref a number")
+        self.db.audit(c.user["username"], "enqueue", f"{p['slug']} {kind} #{ref}")
+        return {"job_id": self.db.enqueue_job(p["id"], kind, ref)}
+
+    def project_memory(self, c: "Request", pid: str) -> dict[str, Any]:
+        p = self._project(pid)
+        with StoreBundle(project_config(self.root, p)) as bundle:
+            return {"stats": bundle.summary_stats(),
+                    "contributors": [{"name": x.display_name, "email": x.primary_email,
+                                      "total_submissions": x.total_submissions, "total_findings": x.total_findings,
+                                      "expertise": x.expertise_topics} for x in bundle.contributors.list_contributors()]}
+
+    # ---- outbox -----------------------------------------------------------------------
+    def outbox_list(self, c: "Request") -> dict[str, Any]:
+        where, params = self._filters(c, OUTBOX_STATUSES)
+        page = self._page("outbox", where, params, c, "x.*", "x.id DESC")
+        page["items"] = [self._outbox_public(self.db.outbox_row(r)) for r in page["items"]]
+        return page
+
+    def outbox_edit(self, c: "Request", oid: str) -> dict[str, Any]:
+        item, b = self._outbox(oid), c.json()
+        if item["status"] not in ("pending", "failed"):
+            raise ApiError(409, f"item is {item['status']} and can no longer be edited")
+        body = str(b["body"]) if "body" in b else item["body"]
+        labels = b["labels"] if "labels" in b else item["labels"]
+        if not isinstance(labels, list) or not all(isinstance(x, str) for x in labels):
+            raise ApiError(400, "labels must be a list of strings")
+        close = bool(b["close"]) if "close" in b else item["close"]
+        if item["kind"] == "pr_review" and not body.strip():
+            raise ApiError(400, "review body cannot be empty")
+        self.db.x("UPDATE outbox SET body=?, labels_json=?, close=? WHERE id=?",
+                  (body, json.dumps([x.strip() for x in labels if x.strip()]), int(close), item["id"]))
+        self.db.audit(c.user["username"], "outbox_edit", oid)
+        return self._outbox_public(self._outbox(oid))
+
+    def _decide(self, c: "Request", oid: int, action: str) -> dict[str, Any]:
+        status = {"approve": "approved", "requeue": "approved", "drop": "dropped"}[action]
+        try:
+            item = self.db.decide_outbox(oid, status, c.user["username"])
+        except LookupError:
+            raise ApiError(404, "outbox item not found") from None
+        except ValueError as exc:
+            raise ApiError(409, str(exc)) from None
+        self.db.audit(c.user["username"], f"outbox_{action}", str(oid))
+        return item
+
+    def outbox_decide(self, c: "Request", oid: str, action: str) -> dict[str, Any]:
+        return self._outbox_public(self._decide(c, int(oid), action))
+
+    def outbox_bulk(self, c: "Request") -> dict[str, Any]:
+        b = c.json()
+        ids, action = b.get("ids"), b.get("action")
+        if action not in ("approve", "drop") or not isinstance(ids, list) or not all(isinstance(i, int) for i in ids):
+            raise ApiError(400, "ids must be a list of integers and action approve|drop")
+        done = 0
+        for i in ids:
+            try:
+                self._decide(c, i, action)
+                done += 1
+            except ApiError:
+                continue  # already decided by someone else; report only what changed
+        return {"updated": done}
+
+    # ---- webhooks ---------------------------------------------------------------------
+    def webhook(self, c: "Request", slug: str) -> dict[str, Any]:
+        p = self.db.get_project_by_slug(slug)
+        if not p:
+            raise ApiError(404, "unknown project")
+        try:
+            return handle_webhook(self.db, p, c.headers, c.body(MAX_HOOK_BODY))
+        except WebhookError as exc:
+            log.warning("webhook for %s rejected: %s", slug, exc)
+            raise ApiError(exc.status, str(exc)) from None
+
+
+class Request:
+    def __init__(self, handler: "Handler") -> None:
+        self.h = handler
+        parsed = urlparse(handler.path)
+        self.path = parsed.path
+        self.query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+        self.headers = handler.headers
+        self.ip = handler.client_address[0]
+        self.user: dict[str, Any] | None = None
+        self.set_cookie = ""
+        self._body: bytes | None = None
+        cookie = handler.headers.get("Cookie", "")
+        self.cookie_token = next((p.split("=", 1)[1] for p in (x.strip() for x in cookie.split(";"))
+                                  if p.startswith(f"{COOKIE}=")), "")
+
+    def body(self, limit: int = MAX_API_BODY) -> bytes:
+        if self._body is None:
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                raise ApiError(400, "bad Content-Length") from None
+            if n > limit:
+                raise ApiError(413, "request body too large")
+            self._body = self.h.rfile.read(n)
+        return self._body
+
+    def json(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.body() or b"{}")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ApiError(400, "body must be valid JSON") from None
+        if not isinstance(data, dict):
+            raise ApiError(400, "body must be a JSON object")
+        return data
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "rrm-web"
+    app: App  # set on the subclass created by make_server
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        log.info("%s %s", self.address_string(), fmt % args)
+
+    def _send(self, status: int, payload: bytes, ctype: str, extra: dict[str, str] | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(payload)
+
+    def _json(self, status: int, obj: Any, cookie: str = "") -> None:
+        self._send(status, json.dumps(obj).encode(), "application/json", {"Set-Cookie": cookie} if cookie else None)
+
+    def _dispatch(self) -> None:
+        req = Request(self)
+        try:
+            if self.command in ("GET", "HEAD") and req.path in STATIC_FILES:
+                name, ctype = STATIC_FILES[req.path]
+                return self._send(200, (STATIC_DIR / name).read_bytes(), ctype)
+            allowed_methods = set()
+            for method, pat, fn, auth in self.app.routes:
+                m = pat.match(req.path)
+                if not m:
+                    continue
+                allowed_methods.add(method)
+                if method != self.command:
+                    continue
+                if auth:
+                    req.user = self.app.db.session_user(req.cookie_token)
+                    if not req.user:
+                        raise ApiError(401, "authentication required")
+                else:
+                    req.user = self.app.db.session_user(req.cookie_token) if req.path == "/api/session" else None
+                if self.command != "GET" and req.path.startswith("/api/") and req.headers.get("X-Requested-With") != "rrm":
+                    raise ApiError(403, "missing X-Requested-With header")  # CSRF guard; SameSite=Strict is the first layer
+                result = fn(req, *m.groups())
+                return self._json(200, result, req.set_cookie)
+            if allowed_methods:
+                raise ApiError(405, "method not allowed")
+            raise ApiError(404, "not found")
+        except ApiError as exc:
+            self._json(exc.status, {"error": exc.message})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            log.exception("unhandled error for %s %s", self.command, self.path)
+            self._json(500, {"error": "internal server error"})
+
+    do_GET = do_POST = do_PUT = do_DELETE = do_HEAD = _dispatch
+
+
+def make_server(app: App, host: str = "127.0.0.1", port: int = 8080) -> ThreadingHTTPServer:
+    handler = type("BoundHandler", (Handler,), {"app": app})
+    srv = ThreadingHTTPServer((host, port), handler)
+    srv.daemon_threads = True
+    return srv
+
+
