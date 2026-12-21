@@ -27,7 +27,7 @@ from . import openapi
 from ..forges import ForgeUnsupported, format_review_markdown
 from ..models import ReviewFinding, ReviewRecord
 from ..topics import TopicClassifier
-from . import totp
+from . import totp, webauthn
 from .db import OUTBOX_STATUSES, ROLES, WebDB, now_iso
 from . import scim
 from .ldapauth import LDAP, LDAPDenied, LDAPError
@@ -290,6 +290,12 @@ class App:
             "items": self.db.q("SELECT id, username, role, created_at FROM users ORDER BY id") if _is_admin(c) else [],
             "me": c.user["username"], "role": c.user["role"], "roles": list(ROLES)})
         r("PUT", r"/api/users/(\d+)", self.user_update)
+        r("GET", "/api/me/passkeys", self.passkey_list)
+        r("POST", "/api/me/passkeys/begin", self.passkey_begin)
+        r("POST", "/api/me/passkeys/finish", self.passkey_finish)
+        r("DELETE", r"/api/me/passkeys/(\d+)", self.passkey_delete)
+        r("POST", "/api/passkey/login/begin", self.passkey_login_begin, auth=False)
+        r("POST", "/api/passkey/login/finish", self.passkey_login_finish, auth=False)
         r("GET", "/api/me/totp", self.totp_status)
         r("POST", "/api/me/totp/setup", self.totp_setup)
         r("POST", "/api/me/totp/enable", self.totp_enable)
@@ -370,7 +376,7 @@ class App:
     # ---- auth -----------------------------------------------------------------------
     def session(self, c: "Request") -> dict[str, Any]:
         return {"authenticated": bool(c.user), "setup_required": bool(self.setup_token),
-                "username": c.user["username"] if c.user else "", "role": c.user["role"] if c.user else "", "public_url": self.public_url, "oidc": self.oidc is not None, "ldap": self.ldap is not None,
+                "username": c.user["username"] if c.user else "", "role": c.user["role"] if c.user else "", "public_url": self.public_url, "oidc": self.oidc is not None, "ldap": self.ldap is not None, "passkeys": bool(self.public_url),
                 "memberships": self.db.member_roles(c.user["id"]) if c.user else {}}
 
     def _login_response(self, c: "Request", user: dict[str, Any]) -> dict[str, Any]:
@@ -474,6 +480,87 @@ class App:
     def _session_only(self, c: "Request") -> None:
         if c.via_token:
             raise ApiError(403, "manage your account in the web UI, not with an API token")
+
+    PASSKEY_TTL = 300
+
+    def _rp(self) -> tuple[str, str]:
+        try:
+            return webauthn.rp_of(self.public_url)
+        except webauthn.WebAuthnError as exc:
+            raise ApiError(404, str(exc)) from None
+
+    def _challenge(self, purpose: str) -> str:
+        challenge = webauthn.b64u(secrets.token_bytes(32))
+        self.db.oidc_put({"state": challenge, "nonce": purpose, "verifier": ""}, self.PASSKEY_TTL)
+        return challenge
+
+    def _take_challenge(self, challenge: str, purpose: str) -> None:
+        rec = self.db.oidc_take(challenge)
+        if not rec or rec["nonce"] != purpose:
+            raise ApiError(400, "the passkey challenge expired; try again")
+
+    def passkey_list(self, c: "Request") -> dict[str, Any]:
+        self._session_only(c)
+        return {"available": bool(self.public_url), "items": [{k: v for k, v in p.items() if k != "cred_id"} for p in self.db.passkeys(c.user["id"])]}
+
+    def passkey_begin(self, c: "Request") -> dict[str, Any]:
+        self._session_only(c)
+        rp_id, _ = self._rp()
+        return {"challenge": self._challenge(f"reg:{c.user['id']}"), "rp": {"id": rp_id, "name": "rrm"},
+                "user": {"id": webauthn.b64u(str(c.user["id"]).encode()), "name": c.user["username"], "displayName": c.user["username"]},
+                "pubKeyCredParams": [{"type": "public-key", "alg": -7}], "timeout": 60000, "attestation": "none",
+                "authenticatorSelection": {"residentKey": "required", "userVerification": "preferred"},
+                "excludeCredentials": [{"type": "public-key", "id": p["cred_id"]} for p in self.db.passkeys(c.user["id"])]}
+
+    def passkey_finish(self, c: "Request") -> dict[str, Any]:
+        self._session_only(c)
+        b = c.json()
+        rp_id, origin = self._rp()
+        try:
+            client = json.loads(webauthn.unb64u(str(b.get("clientDataJSON", ""))))
+            self._take_challenge(str(client.get("challenge", "")), f"reg:{c.user['id']}")
+            cred, x, y, count = webauthn.verify_registration(rp_id, origin, client["challenge"], b["clientDataJSON"], str(b.get("attestationObject", "")))
+            self.db.passkey_add(c.user["id"], webauthn.b64u(cred), x, y, count, str(b.get("name", "")))
+        except (webauthn.WebAuthnError, ValueError, KeyError, AttributeError) as exc:
+            raise ApiError(400, f"passkey registration failed: {exc}") from None
+        self.db.audit(c.user["username"], "passkey_add", str(b.get("name", ""))[:64])
+        return {"ok": True}
+
+    def passkey_delete(self, c: "Request", pid: str) -> dict[str, Any]:
+        self._session_only(c)
+        if not self.db.passkey_delete(c.user["id"], int(pid)):
+            raise ApiError(404, "no such passkey")
+        self.db.audit(c.user["username"], "passkey_delete", pid)
+        return {"ok": True}
+
+    def passkey_login_begin(self, c: "Request") -> dict[str, Any]:
+        rp_id, _ = self._rp()
+        if self._throttled(c.ip):
+            raise ApiError(429, "too many failed logins; try again later")
+        return {"challenge": self._challenge("login"), "rpId": rp_id, "timeout": 60000, "userVerification": "preferred", "allowCredentials": []}
+
+    def passkey_login_finish(self, c: "Request") -> dict[str, Any]:
+        b = c.json()
+        rp_id, origin = self._rp()
+        if self._throttled(c.ip):
+            raise ApiError(429, "too many failed logins; try again later")
+        try:
+            row = self.db.one("SELECT p.*, u.username FROM passkeys p JOIN users u ON u.id = p.user_id WHERE p.cred_id = ? AND u.active = 1",
+                              (str(b.get("id", "")),))
+            if not row:
+                raise webauthn.WebAuthnError("unknown passkey")
+            client = json.loads(webauthn.unb64u(str(b.get("clientDataJSON", ""))))
+            self._take_challenge(str(client.get("challenge", "")), "login")
+            count = webauthn.verify_assertion(rp_id, origin, client["challenge"], (int(row["x"], 16), int(row["y"], 16)), row["sign_count"],
+                                              b["clientDataJSON"], str(b.get("authenticatorData", "")), str(b.get("signature", "")))
+        except (webauthn.WebAuthnError, ValueError, KeyError, AttributeError, ApiError) as exc:
+            self._fail(c.ip)
+            self.db.audit("-", "login_failed", f"{c.ip} (passkey: {getattr(exc, 'message', exc)})")
+            raise ApiError(401, "passkey sign-in failed") from None
+        self.db.x("UPDATE passkeys SET sign_count = ?, last_used_at = ? WHERE id = ?", (count, now_iso(), row["id"]))
+        user = self.db.one("SELECT * FROM users WHERE id = ?", (row["user_id"],))
+        self.db.audit(row["username"], "login", f"{c.ip} (passkey)")
+        return self._login_response(c, user)  # type: ignore[arg-type]  # a passkey is already two factors: no TOTP prompt
 
     def totp_status(self, c: "Request") -> dict[str, Any]:
         self._session_only(c)

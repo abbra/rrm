@@ -208,7 +208,8 @@ function showAuth() {
   field('Password', pass),
   codeField,
   h('button', { type: 'submit', class: 'btn primary' }, setup ? 'Create administrator' : 'Sign in'));
-  main.replaceChildren(form, !setup && state.session.oidc && h('p', null, h('a', { class: 'btn', href: '/api/oidc/login' }, 'Sign in with single sign-on')));
+  main.replaceChildren(form, !setup && state.session.passkeys && window.PublicKeyCredential && h('p', null, btn('Sign in with a passkey', guard(passkeyLogin))),
+    !setup && state.session.oidc && h('p', null, h('a', { class: 'btn', href: '/api/oidc/login' }, 'Sign in with single sign-on')));
   user.focus();
 }
 
@@ -1225,6 +1226,30 @@ async function viewUsers() {
     own);
 }
 
+const b64u = {
+  dec: (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (ch) => ch.charCodeAt(0)),
+  enc: (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''),
+};
+
+async function passkeyLogin() {
+  const o = await api('POST', '/api/passkey/login/begin');
+  const cred = await navigator.credentials.get({ publicKey: { challenge: b64u.dec(o.challenge), rpId: o.rpId, timeout: o.timeout,
+    userVerification: o.userVerification, allowCredentials: [] } });
+  const r = cred.response;
+  await api('POST', '/api/passkey/login/finish', { id: cred.id, clientDataJSON: b64u.enc(r.clientDataJSON),
+    authenticatorData: b64u.enc(r.authenticatorData), signature: b64u.enc(r.signature) });
+  state.session = await api('GET', '/api/session');
+  showApp();
+}
+
+async function passkeyAdd(name) {
+  const o = await api('POST', '/api/me/passkeys/begin');
+  const cred = await navigator.credentials.create({ publicKey: { ...o, challenge: b64u.dec(o.challenge),
+    user: { ...o.user, id: b64u.dec(o.user.id) }, excludeCredentials: o.excludeCredentials.map((e) => ({ ...e, id: b64u.dec(e.id) })) } });
+  await api('POST', '/api/me/passkeys/finish', { name, clientDataJSON: b64u.enc(cred.response.clientDataJSON),
+    attestationObject: b64u.enc(cred.response.attestationObject) });
+}
+
 async function securityPanel() {
   const [tf, tk, ss] = await Promise.all([api('GET', '/api/me/totp'), api('GET', '/api/me/tokens'), api('GET', '/api/me/sessions')]);
   const parts = [h('h2', null, 'Security')];
@@ -1252,6 +1277,15 @@ async function securityPanel() {
           showCodes(r.recovery_codes);
         }, 'primary'));
     }));
+  }
+  const pk = await api('GET', '/api/me/passkeys');
+  if (pk.available && window.PublicKeyCredential) {
+    const pname = inp('text', '', { placeholder: 'e.g. laptop' });
+    parts.push(h('h3', null, 'Passkeys'), h('p', { class: 'muted' }, 'Sign in without a password; a passkey replaces the two-factor code.'),
+      table(['Name', 'Added', 'Last used', ''], pk.items.map((p) => [p.name, when(p.created_at), p.last_used_at ? when(p.last_used_at) : 'never',
+        btn('Remove', async () => { await api('DELETE', `/api/me/passkeys/${p.id}`); await route(); }, 'danger')]), 'No passkeys yet.'),
+      field('Name', pname),
+      btn('Add a passkey', guard(async () => { await passkeyAdd(pname.value); toast('Passkey added', 'ok'); await route(); }), 'primary'));
   }
   const holder = h('div');
   const showCodes = (codes) => holder.replaceChildren(h('p', null, 'Keep these recovery codes somewhere safe. Each works once if you lose your authenticator; they are not shown again:'),

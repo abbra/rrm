@@ -32,6 +32,10 @@ CREATE TABLE IF NOT EXISTS users (
     role TEXT NOT NULL DEFAULT 'admin', totp_secret TEXT NOT NULL DEFAULT '', totp_pending TEXT NOT NULL DEFAULT '',
     totp_last INTEGER NOT NULL DEFAULT 0, sso TEXT NOT NULL DEFAULT '',
     active INTEGER NOT NULL DEFAULT 1, provisioned INTEGER NOT NULL DEFAULT 0, external_id TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS passkeys (
+    id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, cred_id TEXT NOT NULL UNIQUE,
+    x TEXT NOT NULL, y TEXT NOT NULL, sign_count INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL,
+    created_at TEXT NOT NULL, last_used_at TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS oidc_states (state TEXT PRIMARY KEY, nonce TEXT NOT NULL, verifier TEXT NOT NULL, expires REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS api_tokens (
     id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, name TEXT NOT NULL,
@@ -288,6 +292,20 @@ class WebDB:
         if row and self.x("DELETE FROM oidc_states WHERE state = ?", (state,)).rowcount:
             return {"state": state, "nonce": row["nonce"], "verifier": row["verifier"]}
         return None
+
+    # ---- passkeys (the challenge store is shared with OIDC: state = challenge, nonce = what it is for) ----
+    def passkeys(self, user_id: int) -> list[dict[str, Any]]:
+        return self.q("SELECT id, cred_id, name, created_at, last_used_at FROM passkeys WHERE user_id = ? ORDER BY id", (user_id,))
+
+    def passkey_add(self, user_id: int, cred_id: str, x: int, y: int, count: int, name: str) -> None:
+        try:
+            self.x("INSERT INTO passkeys(user_id, cred_id, x, y, sign_count, name, created_at) VALUES (?,?,?,?,?,?,?)",
+                   (user_id, cred_id, f"{x:x}", f"{y:x}", count, name.strip()[:64] or "passkey", now_iso()))
+        except sqlite3.IntegrityError:
+            raise ValueError("this passkey is already registered") from None
+
+    def passkey_delete(self, user_id: int, passkey_id: int) -> bool:
+        return bool(self.x("DELETE FROM passkeys WHERE id = ? AND user_id = ?", (passkey_id, user_id)).rowcount)
 
     def sso_user(self, subject: str, username: str, role: str, sync_role: bool = False) -> dict[str, Any]:
         """The account linked to this issuer|subject, created on first sign-in. A local account is never taken over.
