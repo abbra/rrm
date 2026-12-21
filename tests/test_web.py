@@ -1518,3 +1518,28 @@ def test_scheduled_sync_queues_once_per_interval(web: Harness) -> None:
     web.db.x("UPDATE jobs SET created_at='2000-01-01T00:00:00+00:00' WHERE project_id=?", (p["id"],))
     assert web.worker.schedule_syncs() == 1
     assert web.db.one("SELECT COUNT(*) n FROM jobs WHERE project_id=?", (off["id"],))["n"] == 0
+
+
+def test_scheduled_backup_is_throttled_pruned_and_audited(web: Harness, tmp_path_factory: pytest.TempPathFactory) -> None:
+    import os
+    import tarfile
+
+    dest = tmp_path_factory.mktemp("bk")  # the harness uses tmp_path as its data dir, so this is outside it
+    web.worker.backup_dir, web.worker.backup_keep, web.worker.backup_hours = str(dest), 2, 24
+    web.worker.scheduled_backup()
+    first = sorted(dest.glob("rrm-backup-*.tar.gz"))
+    assert len(first) == 1 and "web.db" in tarfile.open(first[0]).getnames()
+    web.worker.scheduled_backup()  # newest is fresh: nothing more to do
+    assert sorted(dest.glob("rrm-backup-*.tar.gz")) == first
+    for i, name in enumerate(("rrm-backup-20200101T000000Z.tar.gz", "rrm-backup-20200102T000000Z.tar.gz")):
+        (dest / name).write_bytes(b"x")  # older archives, plus age the real one so a new backup is due
+    aged = first[0].rename(dest / "rrm-backup-20210101T000000Z.tar.gz")  # (a same-second name would collide)
+    os.utime(aged, (0, 0))
+    web.worker.scheduled_backup()
+    names = sorted(p.name for p in dest.glob("rrm-backup-*.tar.gz"))
+    assert len(names) == 2 and "rrm-backup-20200101T000000Z.tar.gz" not in names  # pruned to the newest two
+    assert web.db.one("SELECT COUNT(*) n FROM audit WHERE action='backup'")["n"] == 2
+
+    web.worker.backup_dir = str(web.worker.root / "inside")  # inside the data dir: refused, loudly, without crashing
+    web.worker.scheduled_backup()
+    assert web.db.one("SELECT COUNT(*) n FROM audit WHERE action='backup_failed'")["n"] == 1
