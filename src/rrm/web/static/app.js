@@ -892,7 +892,7 @@ function policyEditor(policy) {
     return field(label, c, help);
   };
   const node = h('div', null, POLICY_SECTIONS.map(([title, fields]) =>
-    h('fieldset', null, h('legend', null, `Policy: ${title}`), h('div', { class: 'fields' }, fields.map(make)))));
+    h('details', { class: 'policy-section' }, h('summary', null, title), h('div', { class: 'fields' }, fields.map(make)))));
   const read = () => {
     const out = structuredClone(policy);
     for (const [path, fn] of readers) setp(out, path, fn());
@@ -952,18 +952,22 @@ function revealer() {
   return { blocks, when_: (cond, ...kids) => { const el = h('div', { class: 'reveal' }, ...kids); blocks.push([el, cond]); return el; } };
 }
 // steps: [{ title, ok(), body: [nodes] }]; onRefresh(cur) runs before every repaint, submit() on the last step.
-function wizard(steps, rv, { createLabel, onRefresh, submit }) {
+// free: every step is open from the start and Save is always available (editing something that exists).
+function wizard(steps, rv, { createLabel, onRefresh, submit, free = false }) {
   let cur = 0;
-  let reached = 0;
+  let reached = free ? steps.length - 1 : 0;
   const panels = steps.map((s) => h('section', { class: 'wizard-step', hidden: true }, h('h2', null, s.title), ...s.body));
   const nav = h('ol', { class: 'stepper' });
   const back = btn('Back', () => show(cur - 1));
   const next = h('button', { type: 'submit', class: 'btn primary' });
+  const fwd = btn('Next', () => show(cur + 1));
   const refresh = () => {
     onRefresh?.(cur);
     for (const [el, cond] of rv.blocks) el.hidden = !cond();
-    next.textContent = cur === steps.length - 1 ? createLabel : 'Next';
-    next.disabled = !steps[cur].ok();
+    const last = cur === steps.length - 1;
+    next.textContent = free || last ? createLabel : 'Next';
+    next.disabled = free ? !steps.every((s) => s.ok()) : !steps[cur].ok();
+    fwd.hidden = !free || last;
     back.hidden = cur === 0;
     nav.replaceChildren(...steps.map((s, i) => h('li', { class: i === cur ? 'current' : i <= reached ? 'done' : '' },
       i <= reached && i !== cur ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); show(i); } }, s.title) : h('span', null, s.title))));
@@ -975,9 +979,9 @@ function wizard(steps, rv, { createLabel, onRefresh, submit }) {
     refresh();
   };
   const form = h('form', { class: 'wizard', onsubmit: guard(async () => {
-    if (cur < steps.length - 1) { show(cur + 1); return; }
+    if (!free && cur < steps.length - 1) { show(cur + 1); return; }
     await submit();
-  }) }, nav, ...panels, h('div', { class: 'row' }, back, next));
+  }) }, nav, ...panels, h('div', { class: 'row' }, back, fwd, next));
   form.addEventListener('input', refresh);
   form.addEventListener('change', refresh);
   show(0);
@@ -1146,13 +1150,10 @@ async function viewProject(id) {
   };
   const urlOut = h('code');
   const howto = h('ol');
-  const paint = () => {
-    urlOut.textContent = `${base}${p.webhook_path || `/hooks/${c.slug.value}`}`;
-    howto.replaceChildren(...HOWTO[c.forge.value].map((l) => h('li', null, l)));
-  };
-  c.slug.addEventListener('input', paint);
-  c.forge.addEventListener('change', paint);
-  paint();
+  c.useApp = cbox(!!p.github_app);
+  const rv = revealer();
+  const { when_ } = rv;
+  const llm = () => c.provider.value !== 'heuristic';
 
   const collect = () => {
     const body = {
@@ -1163,57 +1164,63 @@ async function viewProject(id) {
       policy: policy.read(),
     };
     if (c.token.value) body.token = c.token.value;
-    if (c.appId.value.trim() || c.installId.value.trim() || c.appKey.value.trim()) {
+    if (c.useApp.checked) {
       body.github_app = { app_id: c.appId.value.trim(), installation_id: c.installId.value.trim(), private_key: c.appKey.value.trim() };
-    } else if (p.github_app) body.github_app = {};  // all fields cleared: remove the app
+    } else if (p.github_app) body.github_app = {};  // unticked: remove the app
     if (c.apiKey.value) body.llm.api_key = c.apiKey.value;
     return body;
   };
 
-  const form = h('form', {
-    onsubmit: guard(async () => {
+  const steps = [
+    { title: 'Repository', ok: () => c.name.value.trim() && c.repo.value.trim(), body: [
+      h('div', { class: 'fields' }, field('Name', c.name), field('Slug', c.slug, 'Immutable.'),
+        field('Forge', c.forge), field('Repository', c.repo, 'owner/name (GitHub, Forgejo) or group/project (GitLab).')),
+      when_(() => c.forge.value !== 'github' || c.host.value.trim() !== '', field('Host', c.host, 'Only for self-hosted forges.')),
+      teams.length > 0 && field('Team', c.team, 'The team\'s members get their team role on this project; its project quota and daily token budget apply.'),
+      field('Bot login', c.bot, 'Account the bot posts as; its own activity is ignored.'),
+      checkField('Enabled', c.enabled, 'Disabled projects reject webhooks.')] },
+    { title: 'Access', ok: () => !c.useApp.checked || (c.appId.value.trim() && c.installId.value.trim() && (p.github_app || c.appKey.value.trim())), body: [
+      when_(() => !c.useApp.checked, field(p.has_token ? 'Forge token (set)' : 'Forge token', c.token, p.has_token ? 'A token is stored. Enter a new one to replace it.' : 'Needed to read PRs/issues and publish responses.')),
+      when_(() => c.forge.value === 'github', checkField('Use a GitHub App instead of a token', c.useApp)),
+      when_(() => c.forge.value === 'github' && c.useApp.checked, h('div', { class: 'fields' },
+        field('App ID', c.appId), field('Installation ID', c.installId),
+        field(p.github_app ? 'Private key (set)' : 'Private key', c.appKey, 'PEM of the app. Installation tokens are minted and renewed automatically; needs the openssl binary on the server.')))] },
+    { title: 'Behaviour', ok: () => true, body: [h('p', { class: 'muted' }, 'Open a section to change its rules.'), policy.node] },
+    { title: 'Model', ok: () => true, body: [
+      field('Provider', c.provider, 'heuristic needs no model or key.'),
+      when_(llm, h('div', { class: 'fields' },
+        field('Model', c.model), field('Base URL', c.baseUrl, 'Override for self-hosted endpoints (e.g. Ollama).'),
+        when_(() => c.provider.value !== 'ollama', field(p.llm?.has_api_key ? 'API key (set)' : 'API key', c.apiKey))))] },
+    { title: 'Webhook', ok: () => c.secret.value.length >= 8, body: [
+      h('p', null, 'URL: ', urlOut, ' ', btn('Copy', () => copy(urlOut.textContent), 'small')),
+      field('Webhook secret', c.secret, 'Takes effect on Save; update the secret in the forge as well.'),
+      h('div', { class: 'row' },
+        btn('Copy secret', () => copy(c.secret.value), 'small'),
+        btn('Regenerate', () => { c.secret.value = randHex(); c.secret.dispatchEvent(new Event('input', { bubbles: true })); toast('New secret generated; Save to apply', 'info'); }, 'small')),
+      h('p', { class: 'help' }, 'Setup in the forge:'), howto] },
+  ];
+  const form = wizard(steps, rv, {
+    free: true,
+    createLabel: 'Save',
+    onRefresh: () => {
+      urlOut.textContent = `${base}${p.webhook_path || `/hooks/${c.slug.value}`}`;
+      howto.replaceChildren(...HOWTO[c.forge.value].map((l) => h('li', null, l)));
+    },
+    submit: async () => {
       await api('PUT', `/api/projects/${p.id}`, collect());
       toast('Project saved', 'ok');
       await route();
-    }),
-  },
-  h('fieldset', null, h('legend', null, 'Project'), h('div', { class: 'fields' },
-    field('Slug', c.slug, 'Immutable.'),
-    field('Name', c.name),
-    field('Forge', c.forge),
-    field('Repository', c.repo, 'owner/name (GitHub, Forgejo) or group/project (GitLab).'),
-    field('Host', c.host, 'Only for self-hosted forges.'),
-    teams.length > 0 && field('Team', c.team, 'The team\'s members get their team role on this project; its project quota and daily token budget apply.'),
-    field('Bot login', c.bot, 'Account the bot posts as; its own activity is ignored.'),
-    checkField('Enabled', c.enabled, 'Disabled projects reject webhooks.')),
-  field(p.has_token ? 'Forge token (set)' : 'Forge token', c.token, p.has_token ? 'A token is stored. Enter a new one to replace it.' : 'Needed to read PRs/issues and publish responses.')),
-  h('fieldset', null, h('legend', null, 'GitHub App (optional, replaces the token)'), h('div', { class: 'fields' },
-    field('App ID', c.appId), field('Installation ID', c.installId),
-    field(p.github_app ? 'Private key (set)' : 'Private key', c.appKey, 'PEM of the app. Installation tokens are minted and renewed automatically; needs the openssl binary on the server.'))),
-  h('fieldset', null, h('legend', null, 'Webhook'),
-    h('p', null, 'URL: ', urlOut, ' ', btn('Copy', () => copy(urlOut.textContent), 'small')),
-    field('Webhook secret', c.secret, 'Takes effect on Save; update the secret in the forge as well.'),
-    h('div', { class: 'row' },
-      btn('Copy secret', () => copy(c.secret.value), 'small'),
-      btn('Regenerate', () => { c.secret.value = randHex(); toast('New secret generated; Save to apply', 'info'); }, 'small')),
-    h('p', { class: 'help' }, 'Setup in the forge:'), howto),
-  h('fieldset', null, h('legend', null, 'LLM'), h('div', { class: 'fields' },
-    field('Provider', c.provider, 'heuristic needs no model or key.'),
-    field('Model', c.model),
-    field('Base URL', c.baseUrl, 'Override for self-hosted endpoints (e.g. Ollama).'),
-    field(p.llm?.has_api_key ? 'API key (set)' : 'API key', c.apiKey))),
-  policy.node,
-  h('div', { class: 'row' },
-    h('button', { type: 'submit', class: 'btn primary' }, 'Save'),
-    btn('Delete', async () => {
-      if (prompt(`This permanently deletes the project, its queue, history and review memory.\nType "${p.slug}" to confirm.`) !== p.slug) return;
-      await api('DELETE', `/api/projects/${p.id}`);
-      toast('Project deleted', 'ok');
-      location.hash = '#/projects';
-    }, 'danger')));
+    },
+  });
+  const del = btn('Delete project', async () => {
+    if (prompt(`This permanently deletes the project, its queue, history and review memory.\nType "${p.slug}" to confirm.`) !== p.slug) return;
+    await api('DELETE', `/api/projects/${p.id}`);
+    toast('Project deleted', 'ok');
+    location.hash = '#/projects';
+  }, 'danger');
 
   const root = h('div', null, h('p', null, h('a', { href: '#/projects' }, '← Projects')),
-    h('h1', null, p.name || p.slug), form);
+    h('h1', null, p.name || p.slug), form, h('div', { class: 'row' }, del));
   root.append(projectActions(p), membersPanel(p.id), usagePanel(p.id), thresholdPanel(p.id), backtestPanel(p.id), releaseNotesPanel(p.id), memoryPanel(p.id));
   return root;
 }
@@ -1308,12 +1315,38 @@ async function confirmReplay(path, what, body = {}) {
   return confirm(`${what}\n\nThis would replay ${d.would_replay} deliver${d.would_replay === 1 ? 'y' : 'ies'}${more}.`);
 }
 
-async function teamsPanel() {
-  const d = await api('GET', '/api/teams');
-  const name = inp('text', '');
+function teamWizard(roles, users) {
+  const rv = revealer();
+  const { when_ } = rv;
+  const num = (el) => parseInt(el.value || '0', 10);
+  const name = inp('text', '', { maxlength: '60' });
+  const limited = cbox(false);
   const maxP = inp('number', '0', { min: '0' });
   const tok = inp('number', '0', { min: '0' });
-  const num = (el) => parseInt(el.value || '0', 10);
+  const rows = users.items.map((u) => ({ u, on: cbox(false), role: sel(roles, 'approver', { 'aria-label': `Role of ${u.username}` }) }));
+  const steps = [
+    { title: 'Team', ok: () => name.value.trim(), body: [
+      field('Team name', name),
+      when_(() => name.value.trim() !== '', checkField('Set limits', limited, 'Cap the number of projects or the LLM tokens per day for the whole team.')),
+      when_(() => limited.checked, h('div', { class: 'fields' },
+        field('Project quota', maxP, '0 means unlimited'), field('Daily token budget', tok, '0 means unlimited')))] },
+    { title: 'Members', ok: () => true, body: [
+      h('p', { class: 'muted' }, 'Optional. Members get their role on all of the team\'s projects.'),
+      ...rows.map((r) => h('div', { class: 'row member-pick' }, checkField(r.u.username, r.on), when_(() => r.on.checked, r.role)))] },
+  ];
+  return wizard(steps, rv, {
+    createLabel: 'Add team',
+    submit: async () => {
+      const t = await api('POST', '/api/teams', { name: name.value.trim(), max_projects: limited.checked ? num(maxP) : 0, daily_llm_tokens: limited.checked ? num(tok) : 0 });
+      for (const r of rows.filter((x) => x.on.checked)) await api('PUT', `/api/teams/${t.id}/members`, { username: r.u.username, role: r.role.value });
+      toast('Team added', 'ok');
+      await route();
+    },
+  });
+}
+
+async function teamsPanel() {
+  const [d, users] = await Promise.all([api('GET', '/api/teams'), api('GET', '/api/users')]);
   return h('section', { class: 'panel' }, h('h2', null, 'Teams'),
     h('p', { class: 'muted' }, 'A team owns projects (set on the project) and gives its members a role on all of them. Quotas: number of projects and LLM tokens per day across the team.'),
     table(['Team', 'Projects', 'Quota', 'Daily tokens', 'Members', ''], d.items.map((t) => [
@@ -1336,13 +1369,7 @@ async function teamsPanel() {
           await api('DELETE', `/api/teams/${t.id}`);
           await route();
         }, 'danger small'))]), 'No teams.'),
-    h('h3', null, 'Add team'),
-    h('div', { class: 'form-row' },
-      field('Team name', name), field('Project quota', maxP, '0 means unlimited'), field('Daily token budget', tok, '0 means unlimited'),
-      h('div', { class: 'field submit' }, btn('Add team', async () => {
-        await api('POST', '/api/teams', { name: name.value.trim(), max_projects: num(maxP), daily_llm_tokens: num(tok) });
-        await route();
-      }, 'primary'))));
+    addPanel('Add team…', () => teamWizard(d.roles, users)));
 }
 
 function membersPanel(id) {

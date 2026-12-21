@@ -521,3 +521,7 @@ Both already posted line comments. Now `suggestion` blocks (which they cannot ap
 ## Adding users and channels
 
 Both open from an "Add user…" / "Add channel…" button and use the same step-by-step form as the project wizard. Users: account (the password field appears once there is a username; "Generate" makes one), then access (role with a one-line description; an optional team and team role, hidden for admins). Channels: kind, then a destination whose labels and hints follow the kind (the signing secret or API token only for webhook, Jira and Linear), then which project and events, in plain words, and a name suggested from the choices.
+
+## Teams and editing projects
+
+"Add team…" is a two-step form: name (quota and token budget appear only after ticking "Set limits"), then optional members with a role each. An existing project opens in the same stepper (Repository, Access, Behaviour, Model, Webhook) with every step reachable at once and Save always available. Fields appear only when they apply (host for self-hosted forges, GitHub App fields on request, model fields for a real provider) and the policy sections are collapsed until opened.
