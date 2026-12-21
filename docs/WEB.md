@@ -149,3 +149,7 @@ Every bulk redeliver endpoint (`redeliver-all|range|selected|failed|ignored`) ac
 ### Checked against real forges
 
 Read-only, unauthenticated issue listing through the REST adapters was run against GitHub (`cli/cli`), GitLab.com (`gitlab-org/gitlab-runner`), Codeberg/Forgejo (`forgejo/forgejo`) and Bitbucket Cloud. This found that GitHub's REST API returns `comments` as a count (fixed). Bitbucket Cloud answers its issue-tracker API with `CHANGE-3071 - Functionality has been deprecated` (HTTP 410): pull-request review is unaffected, but issue triage/sync on Bitbucket projects is reported as `ForgeUnsupported` ("Bitbucket Cloud has retired its issue API"): such jobs are skipped without retries, and **Test connection** says so while still reporting the connection as OK. Posting, webhooks, 2FA, SMTP and LLM calls were not exercised against live services.
+
+### Evaluating duplicate detection
+
+`rrm web eval dataset.json [--threshold 0.6]` scores the built-in heuristic detector on labelled issues and prints precision, recall and F1 for a sweep of thresholds, marking the best F1 and your configured value (see `docs/examples/dup-eval.json` for the format). It does not call an LLM, so it measures the lexical fallback and the candidate list the LLM sees, not the LLM's own judgment. Build a dataset from your own tracker: pick issues you know are duplicates (and some you know are not) and record the original.

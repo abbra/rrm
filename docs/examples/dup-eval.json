@@ -1,0 +1,10 @@
+{
+  "issues": [
+    {"id": "1", "title": "Crash when saving an empty widget", "body": "Saving a widget with no name raises a traceback in widget.save", "created_at": "2026-01-01T00:00:00+00:00"},
+    {"id": "2", "title": "Export to CSV is slow on large tables", "body": "Exporting 100k rows takes minutes", "created_at": "2026-01-02T00:00:00+00:00"},
+    {"id": "3", "title": "Widget save crashes if the name is empty", "body": "Empty widget name gives a traceback when saving", "created_at": "2026-01-03T00:00:00+00:00"},
+    {"id": "4", "title": "Add dark mode to the dashboard", "body": "Please support a dark colour scheme", "created_at": "2026-01-04T00:00:00+00:00"},
+    {"id": "5", "title": "CSV export very slow for big tables", "body": "Exporting large tables to CSV takes minutes", "created_at": "2026-01-05T00:00:00+00:00"}
+  ],
+  "labels": {"3": "1", "4": null, "5": "2"}
+}
