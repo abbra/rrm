@@ -208,3 +208,7 @@ A PR review item has a collapsible "Diff" section showing the diff the review wa
 ### Queue shortcuts and bulk labels
 
 On the queue page: `j`/`k` move between items, `x` selects, `Enter` opens details, `a`/`d` approve/drop the selection (approve still asks for confirmation). Shortcuts are ignored while typing in a field. "Add labels" appends labels to every selected pending item (marking them edited); bulk actions are capped at 200 items.
+
+### Browser test
+
+`tests/test_browser.py` starts headless Chrome (skipped if `google-chrome`/`chromium` is missing), signs in with a harness session, opens every page plus a review's details and diff, uses the queue shortcuts, and fails on any uncaught script error or console error (including CSP violations). It speaks the DevTools protocol over a small stdlib WebSocket client, so it needs no extra packages.
