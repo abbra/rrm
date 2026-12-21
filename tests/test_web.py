@@ -1444,3 +1444,24 @@ def test_review_of_an_outdated_push_is_discarded(web: Harness) -> None:
     assert web.req("GET", "/api/outbox?status=all")[1]["total"] == 0
     web.drain()  # the newer job produces the one review
     assert web.req("GET", "/api/outbox?status=pending")[1]["total"] == 1
+
+
+def test_reviewer_suggestions_rank_by_topic_overlap_and_skip_author() -> None:
+    from types import SimpleNamespace as NS
+
+    from rrm.models import ContributorProfile, Submission
+    from rrm.web.routing import reviewers_note, suggest_reviewers
+
+    def prof(name, topics, n, login=None):
+        return ContributorProfile(contributor_id=name, display_name=name, expertise_topics=topics, total_submissions=n,
+                                  aliases=[("github", login)] if login else [])
+
+    bundle = NS(contributors=NS(list_contributors=lambda: [
+        prof("Bob", ["auth"], 9, "bob"), prof("Carol", ["auth", "net"], 2, "carol"), prof("Dan", ["docs"], 50),
+        prof("alice", ["auth", "net"], 5), prof("Bot", ["auth", "net"], 5, "ci-bot")]))
+    sub = Submission(submission_id="1", source_kind="github_pr", title="t", author_name="alice", author_email="",
+                     created_at="", diff_text="", topics=["auth", "net", "general"])
+    got = suggest_reviewers(bundle, sub, exclude=["ci-bot"], limit=2)
+    assert [g["handle"] for g in got] == ["carol", "bob"]  # two shared topics beat nine submissions; Dan has no overlap
+    assert "@carol (auth, net)" in reviewers_note(got)
+    assert suggest_reviewers(bundle, sub, exclude=[], limit=0) == []
