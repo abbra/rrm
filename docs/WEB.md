@@ -212,3 +212,7 @@ On the queue page: `j`/`k` move between items, `x` selects, `Enter` opens detail
 ### Browser test
 
 `tests/test_browser.py` starts headless Chrome (skipped if `google-chrome`/`chromium` is missing), signs in with a harness session, opens every page plus a review's details and diff, uses the queue shortcuts, and fails on any uncaught script error or console error (including CSP violations). It speaks the DevTools protocol over a small stdlib WebSocket client, so it needs no extra packages.
+
+### Compose and CI
+
+`deploy/compose.yaml` builds the image and runs it with a named volume, daily backups (7 kept) and the first admin taken from `$RRM_ADMIN_PASSWORD`: `RRM_ADMIN_PASSWORD=… docker compose -f deploy/compose.yaml up -d`. `.github/workflows/test.yml` runs the suite on Python 3.11–3.13 plus a syntax check of `app.js`.
