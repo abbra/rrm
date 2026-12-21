@@ -498,3 +498,18 @@ def test_azure_devops_pr_diff_is_rebuilt_from_file_contents(mock: MockForge) -> 
     a.post_review_inline("9", "summary", "comment", [{"path": "src/a.py", "line": 2, "body": "nit"}])
     inline = mock.sent()[0][2]
     assert inline["threadContext"]["filePath"] == "/src/a.py" and inline["threadContext"]["rightFileStart"]["line"] == 2
+
+
+def test_file_text_at_the_pr_head_on_github_gitlab_and_forgejo(mock: MockForge) -> None:
+    mock.responses.update({
+        ("GET", "/api/v3/repos/o/r/pulls/3"): {"head": {"sha": "abc"}}, ("GET", "/api/v3/repos/o/r/contents/src/a.py"): "gh text\n",
+        ("GET", "/api/v1/repos/o/r/pulls/3"): {"head": {"sha": "abc"}}, ("GET", "/api/v1/repos/o/r/raw/src/a.py"): "fj text\n",
+        ("GET", "/api/v4/projects/o%2Fr/merge_requests/3"): {"diff_refs": {"head_sha": "abc"}},
+        ("GET", "/api/v4/projects/o%2Fr/repository/files/src%2Fa.py/raw"): "gl text\n"})
+    for forge, text in (("github", "gh text\n"), ("forgejo", "fj text\n"), ("gitlab", "gl text\n")):
+        a = adapter(forge, mock, "o/r")
+        assert a.fetch_file("3", "src/a.py") == text, forge
+        assert a.fetch_file("3", "src/missing.py") is None, forge  # 404: deleted or never existed
+    assert any(r["path"].endswith("ref=abc") for r in mock.requests)  # asked for the head commit, not the default branch
+    mock.responses[("GET", "/api/v3/repos/o/r/contents/bin.dat")] = "a\0b"
+    assert adapter("github", mock, "o/r").fetch_file("3", "bin.dat") is None  # binary

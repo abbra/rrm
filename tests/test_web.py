@@ -53,6 +53,11 @@ class FakeAdapter:
     def fetch_ci(self, pr_id: str) -> list[dict[str, str]]:
         return self.ci
 
+    files: dict[str, str] = {}
+
+    def fetch_file(self, pr_id: str, path: str) -> str | None:
+        return self.files.get(path)
+
     def fetch_commits(self, pr_id: str) -> list[dict[str, str]]:
         return self.commits
 
@@ -3055,3 +3060,45 @@ def test_webhook_burst_loses_nothing_and_deduplicates_redeliveries(web: Harness)
     assert web.db.q("SELECT COUNT(*) n FROM outbox WHERE project_id = ?", (p["id"],))[0]["n"] == n
     assert web.db.q("SELECT COUNT(DISTINCT target_ref) n FROM outbox")[0]["n"] == n
     assert time.monotonic() - start < 60  # a gross regression guard, not a benchmark
+
+
+def test_repo_context_adds_changed_and_test_files_to_the_prompt_within_budget(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm.reviewer import ReviewEngine
+
+    seen: list[str] = []
+    real = ReviewEngine.review
+    monkeypatch.setattr(ReviewEngine, "review", lambda self, *a, **kw: (seen.append(kw.get("context", "")), real(self, *a, **kw))[1])
+    web.adapter.files = {"src/auth/session.py": "def load_session(raw):\n    return parse(raw)\n" + "x = 1\n" * 4000,
+                         "src/auth/test_session.py": "def test_load():\n    pass\n"}
+    p = make_project(web, repo_context=True, repo_context_bytes=1500)
+    web.hook(p, "pull_request", pr_payload(5), "ctx1")
+    web.drain()
+    ctx = seen[-1]
+    assert "### src/auth/session.py" in ctx and "def load_session" in ctx and "(file truncated)" in ctx
+    assert len(ctx) < 2500  # budget respected (fences and headings add a little)
+    assert web.req("PUT", f"/api/projects/{p['id']}", {"policy": {"repo_context": False}})[0] == 200
+    web.hook(p, "pull_request", pr_payload(6), "ctx2")
+    web.drain()
+    assert seen[-1] == ""
+
+
+def test_repo_context_looks_for_conventional_test_files_and_skips_what_is_missing() -> None:
+    from rrm.web import repoctx
+
+    assert "src/auth/test_session.py" in repoctx.test_candidates("src/auth/session.py") and "tests/test_session.py" in repoctx.test_candidates("src/auth/session.py")
+    assert repoctx.test_candidates("src/auth/test_session.py") == []  # a test file has no tests of its own
+
+    class A:
+        def fetch_file(self, pr, path):
+            if path == "boom.py":
+                raise RuntimeError("api down")
+            return {"a.py": "A", "test_a.py": "T"}.get(path)
+
+    out = repoctx.build(A(), "1", ["boom.py", "a.py", "gone.py"], 5000)
+    assert "### a.py" in out and "### test_a.py" in out and "boom" not in out and "gone" not in out
+
+    class NoFiles:
+        def fetch_file(self, pr, path):
+            raise NotImplementedError
+
+    assert repoctx.build(NoFiles(), "1", ["a.py"], 5000) == ""
