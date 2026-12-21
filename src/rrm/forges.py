@@ -132,6 +132,13 @@ class GitHubForgeAdapter(ForgeAdapter):
             h["Authorization"] = f"Bearer {tok}"
         return h
 
+    def _api_base(self) -> str:
+        if not self.host:
+            return "https://api.github.com"
+        if self.host.startswith(("http://", "https://")):
+            return f"{self.host.rstrip('/')}/api/v3"
+        return f"https://{self.host}/api/v3"
+
     def fetch_submission(self, pr_id: str, classifier: TopicClassifier) -> Submission:
         if self._has_cli():
             fields = "number,title,body,author,url,baseRefName,headRefName,labels,createdAt,files"
@@ -173,7 +180,7 @@ class GitHubForgeAdapter(ForgeAdapter):
 
         if not self.repo:
             raise RuntimeError("`gh` CLI not available; pass --forge-repo owner/repo for GitHub REST fallback.")
-        base_api = f"https://{self.host}/api/v3" if self.host else "https://api.github.com"
+        base_api = self._api_base()
         pr_url = f"{base_api}/repos/{self.repo}/pulls/{pr_id}"
         pr = _http_json(pr_url, self._api_headers())
         diff_headers = dict(self._api_headers())
@@ -224,7 +231,7 @@ class GitHubForgeAdapter(ForgeAdapter):
         else:
             if not self.repo:
                 raise RuntimeError("`gh` CLI not available; pass --forge-repo owner/repo for GitHub REST fallback.")
-            base_api = f"https://{self.host}/api/v3" if self.host else "https://api.github.com"
+            base_api = self._api_base()
             url = f"{base_api}/repos/{self.repo}/issues?state={state}&per_page={limit}"
             issues = [i for i in _http_json(url, self._api_headers()) if "pull_request" not in i]
 
@@ -279,7 +286,7 @@ class GitHubForgeAdapter(ForgeAdapter):
             return {"forge": "github", "via": "gh", "pr_id": pr_id, "output": out.strip()}
         if not self.repo:
             raise RuntimeError("`gh` CLI not available; pass --forge-repo owner/repo.")
-        base_api = f"https://{self.host}/api/v3" if self.host else "https://api.github.com"
+        base_api = self._api_base()
         event = {"approve": "APPROVE", "request_changes": "REQUEST_CHANGES"}.get(verdict, "COMMENT")
         res = _http_json(
             f"{base_api}/repos/{self.repo}/pulls/{pr_id}/reviews",
@@ -290,7 +297,7 @@ class GitHubForgeAdapter(ForgeAdapter):
         return {"forge": "github", "via": "rest", "pr_id": pr_id, "id": res.get("id")}
 
     def _issue_api(self, issue_id: str, suffix: str = "") -> str:
-        base_api = f"https://{self.host}/api/v3" if self.host else "https://api.github.com"
+        base_api = self._api_base()
         return f"{base_api}/repos/{self.repo}/issues/{issue_id}{suffix}"
 
     def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
