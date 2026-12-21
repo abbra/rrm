@@ -3490,3 +3490,23 @@ def test_slack_buttons_decide_queue_items_for_verified_approvers_only(web: Harne
     from rrm.web.notify import _send_slack
     _send_slack({"target": "https://hooks.slack.test/x"}, "s", "t", {"outbox_id": oid})
     assert [e["action_id"] for e in sent[0]["blocks"][1]["elements"]] == ["approve", "drop"]
+
+
+def test_jira_and_linear_channels_create_tickets(web: Harness, monkeypatch) -> None:
+    import base64
+    sent = []
+    monkeypatch.setattr("rrm.web.notify.urlguard.urlopen",
+                        lambda req, timeout=None: sent.append((req.full_url, dict(req.header_items()), json.loads(req.data))) or __import__("contextlib").nullcontext())
+    from rrm.web.notify import _send_jira, _send_linear
+    _send_jira({"target": "https://x.atlassian.net/OPS", "secret": "me@x.org:tok"}, "PR 1 escalated", "details", {})
+    url, hdr, body = sent[0]
+    assert url == "https://x.atlassian.net/rest/api/2/issue" and body["fields"]["project"] == {"key": "OPS"}
+    assert base64.b64decode(hdr["Authorization"].split()[1]) == b"me@x.org:tok"
+    _send_linear({"target": "team-0123456789", "secret": "lin_key"}, "PR 1 escalated", "details", {})
+    assert sent[1][0] == "https://api.linear.app/graphql" and sent[1][2]["variables"]["t"] == "team-0123456789"
+    ok = {"kind": "jira", "events": ["escalated"], "secret": "me@x.org:tok"}
+    assert web.req("POST", "/api/channels", {**ok, "name": "j", "target": "https://x.atlassian.net/OPS"})[0] == 200
+    assert web.req("POST", "/api/channels", {**ok, "name": "j2", "target": "https://x.atlassian.net/"})[0] == 400
+    assert web.req("POST", "/api/channels", {**ok, "name": "j3", "target": "https://x.atlassian.net/OPS", "secret": "nocolon"})[0] == 400
+    assert web.req("POST", "/api/channels", {"kind": "linear", "name": "l", "events": ["escalated"], "target": "team-0123456789"})[0] == 400  # no key
+    assert web.req("POST", "/api/channels", {"kind": "linear", "name": "l", "events": ["escalated"], "target": "team-0123456789", "secret": "k"})[0] == 200
