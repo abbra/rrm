@@ -3,6 +3,7 @@
 // strings, server error messages) are not translated.
 const CATALOGS = {
   de: {
+    'Workflow': 'Ablauf',
     'Dashboard': 'Übersicht', 'Review queue': 'Prüfwarteschlange', 'Projects': 'Projekte', 'Jobs & events': 'Aufträge & Ereignisse',
     'Notifications': 'Benachrichtigungen', 'Users': 'Benutzer', 'Audit log': 'Protokoll', 'Logout': 'Abmelden', 'Menu': 'Menü',
     'Skip to content': 'Zum Inhalt springen', 'Loading…': 'Lädt…', 'Colour theme': 'Farbschema',
@@ -36,6 +37,7 @@ const CATALOGS = {
     'Sign in': 'Anmelden', 'Password': 'Passwort', 'Save': 'Speichern',
   },
   fr: {
+    'Workflow': 'Flux de travail',
     'Dashboard': 'Tableau de bord', 'Review queue': 'File de relecture', 'Projects': 'Projets', 'Jobs & events': 'Tâches et événements',
     'Notifications': 'Notifications', 'Users': 'Utilisateurs', 'Audit log': 'Journal d\'audit', 'Logout': 'Déconnexion',
     'Menu': 'Menu', 'Skip to content': 'Aller au contenu', 'Loading…': 'Chargement…', 'Colour theme': 'Thème de couleurs',
@@ -69,6 +71,7 @@ const CATALOGS = {
     'Language': 'Langue', 'Sign in': 'Se connecter', 'Password': 'Mot de passe', 'Save': 'Enregistrer',
   },
   es: {
+    'Workflow': 'Flujo de trabajo',
     'Dashboard': 'Panel', 'Review queue': 'Cola de revisión', 'Projects': 'Proyectos', 'Jobs & events': 'Tareas y eventos',
     'Notifications': 'Notificaciones', 'Users': 'Usuarios', 'Audit log': 'Registro de auditoría', 'Logout': 'Salir',
     'Menu': 'Menú', 'Skip to content': 'Saltar al contenido', 'Loading…': 'Cargando…', 'Colour theme': 'Tema de color',

@@ -24,7 +24,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
 from ..storage.sync import StoreBundle
-from . import mail, openapi, releasenotes, sarif
+from . import mail, openapi, releasenotes, sarif, workflow
 from ..forges import ForgeUnsupported, format_review_markdown
 from ..models import ReviewFinding, ReviewRecord
 from ..topics import TopicClassifier
@@ -241,6 +241,7 @@ class App:
         r("POST", "/api/login", self.login, auth=False)
         r("POST", "/api/logout", self.logout)
         r("GET", "/api/dashboard", self.dashboard)
+        r("GET", "/api/workflow", lambda c: workflow.build(self.db, c.user))
         r("GET", "/api/projects", lambda c: {"items": [self.project_public(p, reveal=self._can(c, p["id"], "admin")) for p in self.db.list_projects()]})
         r("POST", "/api/projects", self.project_create)
         r("POST", "/api/projects/import", self.project_import)

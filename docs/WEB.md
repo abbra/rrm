@@ -507,3 +507,9 @@ Channel kinds `jira` and `linear` create a ticket for every event the channel su
 ## Gerrit and Azure line comments
 
 Both already posted line comments. Now `suggestion` blocks (which they cannot apply) are shown as a plain "Suggested replacement" code block, and Gerrit, which rejects the whole review when one path or line is not in the change, retries as a summary-only review with the line comments folded in.
+
+## Workflow page
+
+`#/workflow` (API: `GET /api/workflow`) shows, per project, the path a result takes: analysing, awaiting a decision, publishing, published. Each stage links to the matching queue or job list and lists the project's own rules in plain sentences (who decides, approvals needed, assignment, escalation, SLA, dry run). The rules are read from the policy; there is no separate workflow definition to keep in sync.
+
+"Needs you" lists, most urgent first, results assigned to you, escalated, overdue against the SLA, waiting for your approval, unassigned ones you may pick up (approvers and admins), and failed publications. It shows the 50 most urgent.

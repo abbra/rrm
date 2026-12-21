@@ -268,7 +268,7 @@ function showApp() {
   else location.hash = '#/dashboard';
 }
 
-const ROUTES = { dashboard: viewDashboard, queue: viewQueue, projects: viewProjects, jobs: viewJobs, job: viewJob, users: viewUsers, audit: viewAudit, channels: viewChannels };
+const ROUTES = { dashboard: viewDashboard, workflow: viewWorkflow, queue: viewQueue, projects: viewProjects, jobs: viewJobs, job: viewJob, users: viewUsers, audit: viewAudit, channels: viewChannels };
 
 async function route(silent = false) {
   if (!state.session.authenticated) return;
@@ -291,6 +291,39 @@ async function route(silent = false) {
   } catch (e) {
     if (token === renderToken) main.replaceChildren(h('p', { class: 'error' }, `Failed to load: ${e.message}`));
   }
+}
+
+// ---------------------------------------------------------------- workflow
+const WHY_CLS = { overdue: 'bad', escalated: 'bad', 'publishing failed': 'bad', 'assigned to you': 'info' };
+async function viewWorkflow() {
+  const d = await api('GET', '/api/workflow');
+  const stage = (st, last) => {
+    const sp = st.split;
+    const parts = sp ? [[sp.mine, 'yours'], [sp.unassigned, 'unassigned'], [sp.others, 'with others'], [sp.escalated, 'escalated'], [sp.overdue, 'overdue']].filter(([n]) => n) : [];
+    return h('div', { class: 'stage-wrap' },
+      h('a', { class: `stage s-${st.key}${st.count ? ' active' : ''}`, href: st.href },
+        h('span', { class: 'lbl' }, st.label), h('span', { class: 'num' }, st.count),
+        parts.length > 0 && h('span', { class: 'split' }, ...parts.map(([n, l]) => h('span', { class: `chip${l === 'overdue' || l === 'escalated' ? ' hot' : l === 'yours' ? ' mine' : ''}` }, `${n} ${l}`)))),
+      h('ul', { class: 'rules' }, ...st.rules.map((r) => h('li', null, r))),
+      !last && h('span', { class: 'arrow', 'aria-hidden': 'true' }, '→'));
+  };
+  const needs = d.needs.length
+    ? h('div', { class: 'needs' }, ...d.needs.map((n) => h('a', { class: 'need', href: `#/queue?status=${n.why.includes('publishing failed') ? 'failed' : 'pending'}&project=${n.project_id}` },
+      h('span', { class: 'who' }, n.project, ' ', badge(n.kind === 'pr_review' ? 'PR review' : 'Issue triage', 'kind')),
+      h('span', { class: 'what' }, n.title),
+      h('span', { class: 'why' }, ...n.why.map((w) => badge(w, WHY_CLS[w] || 'warn')), ' ', when(n.created_at)))))
+    : h('p', { class: 'muted empty' }, 'Nothing needs you right now.');
+  return h('div', null, h('h1', null, 'Workflow'),
+    h('section', { class: 'panel' }, h('h2', null, `Needs you (${d.needs_total})`),
+      h('p', { class: 'muted' }, 'Results assigned to you, escalated, overdue, waiting for your approval or failed to publish. Most urgent first.'), needs),
+    ...d.projects.map((p) => h('section', { class: `panel flow${p.enabled ? '' : ' off'}` },
+      h('h2', null, h('a', { href: `#/projects/${p.id}` }, p.name || p.slug), !p.enabled && badge('disabled', '')),
+      h('div', { class: 'pipeline' }, ...p.stages.map((st, i) => stage(st, i === p.stages.length - 1))),
+      h('p', { class: 'side' },
+        h('a', { href: `#/queue?status=dropped&project=${p.id}` }, `${p.dropped} dropped (7 days)`),
+        p.failed.jobs > 0 && h('a', { class: 'bad', href: '#/jobs?status=failed' }, `${p.failed.jobs} failed jobs`),
+        p.failed.outbox > 0 && h('a', { class: 'bad', href: `#/queue?status=failed&project=${p.id}` }, `${p.failed.outbox} failed to publish`)))),
+    d.projects.length === 0 && h('p', { class: 'muted' }, 'No projects yet.'));
 }
 
 // ---------------------------------------------------------------- dashboard
