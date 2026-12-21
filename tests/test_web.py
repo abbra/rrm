@@ -1603,3 +1603,36 @@ def test_openapi_lists_every_route_with_auth_and_role(web: Harness) -> None:
     assert "security" not in paths["/hooks/{hook}"]["post"] and paths["/api/login"]["post"]["x-required-role"] == "none"
     # every registered route shows up
     assert sum(len(v) for v in paths.values()) == len(web.app.routes)
+
+
+def test_sessions_can_be_listed_and_revoked_but_only_your_own(web: Harness) -> None:
+    web.db.create_user("eve", "correct horse", "viewer")
+
+    def login(name: str) -> str:
+        web.cookie = ""
+        assert web.req("POST", "/api/login", {"username": name, "password": "correct horse"})[0] == 200
+        return web.cookie
+
+    first, second = login("eve"), login("eve")
+    login("eve")  # a third session
+    web.cookie = second
+    _, listing = web.req("GET", "/api/me/sessions")
+    assert len(listing["items"]) == 3 and [s["current"] for s in listing["items"]].count(True) == 1
+    assert next(s for s in listing["items"] if s["current"])["ip"]  # login address is recorded
+    victim = next(s for s in listing["items"] if not s["current"])["id"]
+    assert web.req("DELETE", f"/api/me/sessions/{victim}")[0] == 200
+    assert web.req("DELETE", f"/api/me/sessions/{victim}")[0] == 404
+
+    web.db.create_user("mallory", "correct horse", "viewer")
+    mine = login("mallory")
+    web.cookie = second
+    theirs = web.req("GET", "/api/me/sessions")[1]["items"]
+    web.cookie = mine
+    assert web.req("DELETE", f"/api/me/sessions/{theirs[0]['id']}")[0] == 404  # not mallory's
+    web.cookie = second
+    assert len(web.req("GET", "/api/me/sessions")[1]["items"]) == 2
+
+    assert web.req("POST", "/api/me/sessions/revoke-others")[1]["revoked"] == 1
+    assert web.req("GET", "/api/me/sessions")[0] == 200  # this session survives
+    web.cookie = first
+    assert web.req("GET", "/api/me/sessions")[0] == 401  # the revoked session is dead
