@@ -113,3 +113,7 @@ A channel of kind `webhook` POSTs JSON (`event`, `project`, `subject`, `text`, i
 ### Bitbucket and Gitea
 
 Projects may use forge `bitbucket` (Bitbucket Cloud REST 2.0; token is a repository/workspace access token sent as a Bearer token; webhook secret is verified via `X-Hub-Signature`; events `pullrequest:created|updated|fulfilled|rejected` and `issue:created|updated`). Bitbucket issues have no labels, so label actions are skipped when publishing. Forge `gitea` is accepted and stored as `forgejo` (same API and webhook format).
+
+### Forge rate limits
+
+REST calls honour `Retry-After` and the reset headers (`X-RateLimit-Reset`, GitLab's `RateLimit-Reset`) and retry up to 4 attempts, never waiting longer than 60 s. The `gh`/`glab`/`fj` CLI paths retry on rate-limit/429 stderr with exponential backoff; `glab issue list` now pages past 100 items (`gh` paginates itself; `fj issue search` is not paged).

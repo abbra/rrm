@@ -26,15 +26,20 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+_RATE_LIMITED = re.compile(r"rate limit|too many requests|\b429\b|abuse detection", re.IGNORECASE)
+
+
 def _run_cli(cmd: list[str], *, cwd: str | Path | None = None) -> str:
-    proc = subprocess.run(
-        cmd,
-        cwd=str(cwd) if cwd else None,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return proc.stdout
+    """Run a forge CLI; a rate-limit rejection (it was not processed) is retried with backoff for any command."""
+    for attempt in range(MAX_ATTEMPTS):
+        try:
+            return subprocess.run(cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True, check=True).stdout
+        except subprocess.CalledProcessError as err:
+            delay = 2.0**attempt
+            if attempt == MAX_ATTEMPTS - 1 or delay > MAX_WAIT or not _RATE_LIMITED.search(f"{err.stderr}{err.stdout}"):
+                raise
+            _sleep(delay)
+    raise AssertionError("unreachable")
 
 
 MAX_ATTEMPTS = 4
@@ -50,7 +55,8 @@ def _retry_delay(err: urllib.error.HTTPError, method: str, attempt: int) -> floa
     """
     h = err.headers
     retry_after = h.get("Retry-After") if h else None
-    remaining = h.get("X-RateLimit-Remaining") if h else None
+    remaining = (h.get("X-RateLimit-Remaining") or h.get("RateLimit-Remaining")) if h else None
+    reset = (h.get("X-RateLimit-Reset") or h.get("RateLimit-Reset")) if h else None  # GitLab omits the X- prefix
     limited = err.code == 429 or (err.code == 403 and (retry_after is not None or remaining == "0"))
     if not limited and not (method == "GET" and err.code in (502, 503, 504)):
         return None
@@ -58,8 +64,8 @@ def _retry_delay(err: urllib.error.HTTPError, method: str, attempt: int) -> floa
     try:
         if retry_after is not None:
             delay = float(retry_after)
-        elif remaining == "0" and h.get("X-RateLimit-Reset"):
-            delay = float(h["X-RateLimit-Reset"]) - time.time()
+        elif remaining == "0" and reset:
+            delay = float(reset) - time.time()
     except ValueError:
         pass
     delay = max(delay, 0.0)
@@ -452,12 +458,21 @@ class GitLabForgeAdapter(ForgeAdapter):
 
     def fetch_issues(self, classifier: TopicClassifier, *, state: str = "all", limit: int = 50) -> list[ForumItem]:
         if self._has_cli():
-            cmd = ["glab", "issue", "list", *self._repo_flags(), "--per-page", str(limit), "--output", "json"]
+            per_page = min(limit, 100)  # GitLab caps per_page at 100
+            cmd = ["glab", "issue", "list", *self._repo_flags(), "--per-page", str(per_page), "--output", "json"]
             if state == "all":
                 cmd.append("--all")
             elif state == "closed":
                 cmd.append("--closed")
-            issues = json.loads(_run_cli(cmd, cwd=self.cwd))
+            issues = []
+            page = 1
+            while len(issues) < limit:
+                batch = json.loads(_run_cli([*cmd, "--page", str(page)], cwd=self.cwd))
+                issues.extend(batch)
+                if len(batch) < per_page:
+                    break
+                page += 1
+            issues = issues[:limit]
         else:
             if not self.repo:
                 raise RuntimeError("`glab` CLI not available; pass --forge-repo group/project for GitLab REST fallback.")
