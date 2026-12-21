@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .policy import normalize_policy
+from .secretbox import SecretBox
 
 SESSION_TTL = timedelta(days=7)
 SLUG_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-")
@@ -93,7 +94,8 @@ def _token_hash(token: str) -> str:
 class WebDB:
     """Thread-safe wrapper around one SQLite connection (serialised by a lock)."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, box: SecretBox | None = None) -> None:
+        self.box = box  # encrypts forge tokens, webhook secrets and LLM keys at rest; None stores them in clear text
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fresh = not self.path.exists()
@@ -111,6 +113,23 @@ class WebDB:
             self.conn.execute("ALTER TABLE deliveries ADD COLUMN headers_json TEXT NOT NULL DEFAULT '{}'")
             self.conn.execute("ALTER TABLE deliveries ADD COLUMN payload BLOB")
         self.conn.commit()
+        if box:
+            self._encrypt_legacy()
+
+    def _seal(self, v: str) -> str:
+        return self.box.seal(v) if self.box else v
+
+    def _open(self, v: str) -> str:
+        return self.box.open(v) if self.box else v
+
+    def _encrypt_legacy(self) -> None:
+        """Re-save every project so values written before encryption was enabled are sealed (idempotent)."""
+        for r in self.q("SELECT id, token, webhook_secret, llm_json FROM projects"):
+            llm = json.loads(r["llm_json"])
+            if any(v and not v.startswith("enc1:") for v in (r["token"], r["webhook_secret"], llm.get("api_key", ""))):
+                llm["api_key"] = self._seal(llm.get("api_key", ""))
+                self.x("UPDATE projects SET token=?, webhook_secret=?, llm_json=? WHERE id=?",
+                       (self._seal(r["token"]), self._seal(r["webhook_secret"]), json.dumps(llm), r["id"]))
 
     def close(self) -> None:
         with self._lock:
@@ -187,10 +206,11 @@ class WebDB:
         self.x("DELETE FROM sessions WHERE token_hash = ?", (_token_hash(token),))
 
     # ---- projects ----------------------------------------------------------------
-    @staticmethod
-    def _project_row(r: dict[str, Any]) -> dict[str, Any]:
+    def _project_row(self, r: dict[str, Any]) -> dict[str, Any]:
         r["enabled"] = bool(r["enabled"])
+        r["token"], r["webhook_secret"] = self._open(r["token"]), self._open(r["webhook_secret"])
         r["llm"] = json.loads(r.pop("llm_json"))
+        r["llm"]["api_key"] = self._open(r["llm"].get("api_key", ""))
         r["policy"] = json.loads(r.pop("policy_json"))
         return r
 
@@ -246,6 +266,8 @@ class WebDB:
         enabled = bool(data.get("enabled", existing["enabled"] if existing else True))
         bot = str(data.get("bot_login", existing["bot_login"] if existing else "")).strip()
         now = now_iso()
+        token, secret = self._seal(token), self._seal(secret)
+        llm = {**llm, "api_key": self._seal(llm.get("api_key", ""))}
         try:
             if existing:
                 self.x(

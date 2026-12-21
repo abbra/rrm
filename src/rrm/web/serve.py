@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from .db import WebDB
+from .secretbox import load_box
 from .server import App, make_server
 from .worker import Worker
 
@@ -16,7 +17,7 @@ def serve(data_dir: str | Path, *, host: str, port: int, public_url: str = "", w
           secure_cookies: bool = False, admin_user: str = "", metrics_token: str = "", retention_days: int = 90, audit_retention_days: int = 365) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     root = Path(data_dir)
-    db = WebDB(root / "web.db")
+    db = WebDB(root / "web.db", load_box(root))
     password = os.environ.get("RRM_ADMIN_PASSWORD", "")
     if admin_user and password and db.user_count() == 0:
         db.create_user(admin_user, password)

@@ -16,7 +16,7 @@ rrm --data-dir /var/lib/rrm web serve --port 8080 --public-url https://rrm.examp
 
 On first start with no users, the server prints a one-time **setup token** on stderr; open the UI and create the first admin with it.
 For unattended deployments use `--admin-user NAME` with `RRM_ADMIN_PASSWORD` in the environment.
-State lives in `--data-dir`: `web.db` (users, projects, queue, audit; mode 0600, holds forge tokens and API keys in clear text) and `projects/<slug>/` (one rrm memory per project).
+State lives in `--data-dir`: `web.db` (users, projects, queue, audit; mode 0600; forge tokens, webhook secrets and LLM keys are encrypted, see below) and `projects/<slug>/` (one rrm memory per project).
 Containers and systemd: see `deploy/`.
 Listen on 127.0.0.1 and put a TLS reverse proxy in front; the server speaks plain HTTP.
 
@@ -29,6 +29,10 @@ Then add a webhook on the forge pointing to `<public-url>/hooks/<slug>` with the
 `GET /healthz` answers without authentication (the Containerfile's `HEALTHCHECK` uses it). *Jobs & events → Deliveries* lists every webhook HTTP delivery per project, including rejected ones (bad signature, malformed or oversized body) and redeliveries, with outcome, HTTP status, reason and source IP. Payloads are not stored; the newest 500 per project are kept.
 
 `GET /metrics` (Prometheus text format) is **off** unless you set `--metrics-token` or `RRM_METRICS_TOKEN`; scrapers must send `Authorization: Bearer <token>`. It exports `rrm_projects`, `rrm_queue_depth`, `rrm_oldest_queued_job_age_seconds`, `rrm_jobs{project,status}`, `rrm_outbox_items{project,status}` (gauges read from the database) and `rrm_webhook_deliveries_total{project,outcome}` (a counter kept in memory, so it restarts at 0 with the process).
+
+## Secrets at rest
+
+Forge tokens, webhook secrets and LLM API keys are stored as `enc1:` values (HMAC-SHA256 keystream + encrypt-then-MAC, stdlib only). The key is `$RRM_SECRET_KEY` if set, else `<data-dir>/secret.key` (created 0600 on first start). Keep the key apart from backups of `web.db`, and do not lose it: without it the stored secrets are unrecoverable. Databases written by older versions are encrypted in place on the next start. Wrong keys fail loudly instead of returning garbage.
 
 ## Redeliver
 
