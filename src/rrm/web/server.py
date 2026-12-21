@@ -1192,12 +1192,22 @@ class App:
         """Dismiss (or restore) one finding of a pending review: it leaves the line comments and, if the text was not edited, the body."""
         item, b = self._outbox(oid), c.json()
         detail = dict(item["detail"] or {})
-        fid, dismissed = str(b.get("finding_id", "")), bool(b.get("dismissed", True))
+        fid = str(b.get("finding_id", ""))
+        message = str(b["message"]).strip() if "message" in b else None
+        dismissed = bool(b["dismissed"]) if "dismissed" in b else message is None
         if item["kind"] != "pr_review" or item["status"] not in ("pending", "failed"):
             raise ApiError(409, "only pending or failed PR reviews have dismissible findings")
         if fid not in {f["finding_id"] for f in detail.get("findings", [])}:
             raise ApiError(404, "no such finding in this review")
+        if message is not None:
+            if not message or len(message) > 4000:
+                raise ApiError(400, "message must be 1-4000 characters")
+            old = next(f["message"] for f in detail["findings"] if f["finding_id"] == fid)
+            detail["findings"] = [{**f, "message": message} if f["finding_id"] == fid else f for f in detail["findings"]]
+            detail["inline"] = [{**i, "body": i["body"].replace(old, message, 1)} if i["finding_id"] == fid else i for i in detail.get("inline", [])]
         gone = [x for x in detail.get("dismissed", []) if x != fid] + ([fid] if dismissed else [])
+        if "dismissed" not in b and message is not None:
+            gone = list(detail.get("dismissed", []))  # an edit alone leaves the dismissal state as it was
         detail["dismissed"] = gone
         regenerated = not item["edited"]
         body = item["body"]
@@ -1208,10 +1218,10 @@ class App:
                 summary=detail.get("summary", ""), verdict=item["verdict"], findings=kept)) + detail.get("notes", "")
         self.db.x("UPDATE outbox SET body = ?, detail_json = ? WHERE id = ?", (body, json.dumps(detail), item["id"]))
         project = self.db.get_project(item["project_id"])
-        if project:  # the memory learns which findings maintainers rejected
+        if project and ("dismissed" in b or message is None):  # the memory learns which findings maintainers rejected
             with StoreBundle(project_config(self.root, project)) as bundle:
                 bundle.reviews.set_finding_status(fid, "dismissed" if dismissed else "open")
-        self.db.audit(c.user["username"], "finding_dismiss" if dismissed else "finding_restore", f"{oid} {fid}")
+        self.db.audit(c.user["username"], "finding_edit" if "dismissed" not in b and message is not None else "finding_dismiss" if dismissed else "finding_restore", f"{oid} {fid}")
         out = self._outbox_public(self._outbox(oid), with_detail=True)
         out["body_regenerated"] = regenerated
         return out

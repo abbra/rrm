@@ -513,7 +513,7 @@ function annotateDiff(diff, findings) {
   });
 }
 
-function diffView(id, findings = []) {
+function diffView(id, findings = [], actions = null) {
   const box = h('div');
   const d = h('details', null, h('summary', null, 'Diff'), box);
   d.addEventListener('toggle', async () => {
@@ -523,7 +523,8 @@ function diffView(id, findings = []) {
       const cls = (l) => (l.startsWith('+++') || l.startsWith('---') || l.startsWith('diff ') ? 'meta' : l.startsWith('@@') ? 'hunk'
         : l.startsWith('+') ? 'add' : l.startsWith('-') ? 'del' : '');
       const rows = annotateDiff(r.diff, findings).flatMap(({ text, hits }) => [h('span', { class: cls(text) }, `${text}\n`),
-        ...hits.map((f) => h('span', { class: `note ${String(f.severity).toLowerCase()}` }, `  ▶ ${f.severity}: ${f.message}\n`))]);
+        ...hits.map((f) => h('span', { class: `note ${String(f.severity).toLowerCase()}` }, `  ▶ ${f.severity}: ${f.message}  `,
+          actions && actions(f), '\n'))]);
       box.replaceChildren(h('pre', { class: 'diff', tabindex: '0', role: 'region', 'aria-label': 'Diff' }, rows),
         r.truncated && h('p', { class: 'muted' }, 'Diff truncated.'));
     } catch (e) {
@@ -611,7 +612,19 @@ async function outboxDetail(id, reload) {
         full.body = r.body;
         if (r.body_regenerated) ta.value = r.body; else toast('Finding dismissed; the edited text was left as is', 'info');
         return off;
-      }), d.dismissed || []), compareView(id), diffView(id, d.findings || [])]
+      }), d.dismissed || []), compareView(id), diffView(id, d.findings || [], editable && ((f) => [
+        btn('Drop', async () => {
+          const r = await api('POST', `/api/outbox/${id}/findings`, { finding_id: f.finding_id, dismissed: true });
+          full.body = r.body; if (r.body_regenerated) ta.value = r.body;
+          toast('Finding dropped; reopen the review to refresh the table', 'info');
+        }, 'small'),
+        btn('Edit', async () => {
+          const m = prompt('Finding text', f.message);
+          if (m == null || !m.trim()) return;
+          const r = await api('POST', `/api/outbox/${id}/findings`, { finding_id: f.finding_id, message: m });
+          f.message = m; full.body = r.body; if (r.body_regenerated) ta.value = r.body;
+          toast('Finding updated', 'info');
+        }, 'small')]))]
     : [h('h3', null, 'Triage'),
       d.summary && h('p', { class: 'summary' }, d.summary),
       d.reasoning && h('details', null, h('summary', null, 'Reasoning'), h('p', { class: 'summary' }, d.reasoning)),

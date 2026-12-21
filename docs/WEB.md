@@ -448,3 +448,7 @@ Setting the policy `second_model` (another model name on the project's provider 
 ## Issue-to-PR links
 
 With `link_prs_to_issues`, a triaged issue gets a "Related pull requests" note (up to three) naming PRs this project has reviewed that say they close it ("fixes #N" in the title or description; listed first and marked) or whose wording is at least `duplicate_threshold` close to it. It is part of the issue comment, so it is also posted when nothing else would be said; the matches are in the item's detail as `related_prs`. Only PRs already in the review memory are searched. The other direction (a PR naming the issues it closes) is the existing "Closes" note.
+
+## Approving on the diff
+
+Under a pending PR review, each finding note in the Diff view has **Drop** (same as Dismiss in the table) and **Edit** (rewrites the finding text). An edit updates the review body (unless you edited it by hand) and the line comment that will be posted; the dismissal state is unchanged and the edit is audited as `finding_edit`. `POST /api/outbox/<id>/findings` takes `{"finding_id", "message"}` for an edit. The findings table is not refreshed after a Drop/Edit made on the diff; reopen the item to see it.
