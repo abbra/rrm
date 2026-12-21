@@ -237,3 +237,8 @@ td { vertical-align: middle; }
   h1 { font-size: 1.4rem; }
   td .btn { white-space: nowrap; }
 }
+.form-row { display: flex; flex-wrap: wrap; gap: 0 1rem; align-items: flex-start; }
+.form-row > .field { flex: 1 1 11rem; }
+.form-row > .field:last-child { flex: 0 0 auto; }
+h3 { font-size: .95rem; font-weight: 650; margin: 1.25rem 0 .6rem; }
+.form-row > .field.submit { padding-top: 1.45rem; }

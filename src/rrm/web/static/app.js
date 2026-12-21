@@ -1111,9 +1111,9 @@ async function confirmReplay(path, what, body = {}) {
 
 async function teamsPanel() {
   const d = await api('GET', '/api/teams');
-  const name = inp('text', '', { placeholder: 'team name', 'aria-label': 'Team name' });
-  const maxP = inp('number', '0', { 'aria-label': 'Project quota (0: unlimited)', min: '0' });
-  const tok = inp('number', '0', { 'aria-label': 'Daily token budget (0: none)', min: '0' });
+  const name = inp('text', '');
+  const maxP = inp('number', '0', { min: '0' });
+  const tok = inp('number', '0', { min: '0' });
   const num = (el) => parseInt(el.value || '0', 10);
   return h('section', { class: 'panel' }, h('h2', null, 'Teams'),
     h('p', { class: 'muted' }, 'A team owns projects (set on the project) and gives its members a role on all of them. Quotas: number of projects and LLM tokens per day across the team.'),
@@ -1137,10 +1137,13 @@ async function teamsPanel() {
           await api('DELETE', `/api/teams/${t.id}`);
           await route();
         }, 'danger small'))]), 'No teams.'),
-    h('div', { class: 'row' }, name, maxP, tok, btn('Add team', async () => {
-      await api('POST', '/api/teams', { name: name.value.trim(), max_projects: num(maxP), daily_llm_tokens: num(tok) });
-      await route();
-    }, 'small')));
+    h('h3', null, 'Add team'),
+    h('div', { class: 'form-row' },
+      field('Team name', name), field('Project quota', maxP, '0 means unlimited'), field('Daily token budget', tok, '0 means unlimited'),
+      h('div', { class: 'field submit' }, btn('Add team', async () => {
+        await api('POST', '/api/teams', { name: name.value.trim(), max_projects: num(maxP), daily_llm_tokens: num(tok) });
+        await route();
+      }, 'primary'))));
 }
 
 function membersPanel(id) {
