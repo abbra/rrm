@@ -17,7 +17,7 @@ import pytest
 from rrm.ingestors import parse_diff_submission
 from rrm.topics import TopicClassifier
 from rrm.web import worker as worker_mod
-from rrm.web.db import WebDB
+from rrm.web.db import WebDB, now_iso
 from rrm.web.policy import normalize_policy
 from rrm.web.server import App, make_server
 from rrm.web.worker import Worker
@@ -1871,3 +1871,29 @@ def test_threshold_endpoint_reports_samples_for_the_project(web: Harness) -> Non
     p = make_project(web)
     s, out = web.req("GET", f"/api/projects/{p['id']}/threshold")
     assert s == 200 and out["samples"] == 0 and out["suggested"] is None and out["current"] == p["policy"]["duplicate_threshold"]
+
+
+def test_daily_llm_call_budget_defers_jobs_without_burning_attempts(web: Harness) -> None:
+    p = make_project(web, daily_llm_calls=1)
+    web.hook(p, "pull_request", pr_payload(7), "b1")
+    web.drain()
+    assert web.db.usage_today(p["id"])["calls"] == 1
+    web.hook(p, "pull_request", pr_payload(8), "b2")
+    web.drain()
+    job = web.db.one("SELECT * FROM jobs WHERE ref='8'")
+    assert job["status"] == "queued" and "budget" in job["error"] and job["attempts"] == 0 and job["run_after"] > now_iso()
+    assert web.req("GET", "/api/outbox?status=pending")[1]["total"] == 1  # only the first review exists
+    web.req("PUT", f"/api/projects/{p['id']}", {"policy": {"daily_llm_calls": None}})
+    web.db.x("UPDATE jobs SET run_after=? WHERE ref='8'", (now_iso(),))
+    web.drain()
+    assert web.req("GET", "/api/outbox?status=pending")[1]["total"] == 2
+    s, use = web.req("GET", f"/api/projects/{p['id']}/usage")
+    assert s == 200 and use["today"]["calls"] == 2 and use["limits"]["daily_llm_calls"] is None
+
+
+def test_token_usage_is_read_from_each_providers_response_shape() -> None:
+    from rrm.web.budget import tokens_used
+    assert tokens_used({"usage": {"prompt_tokens": 5, "completion_tokens": 7}}) == (5, 7)
+    assert tokens_used({"usage": {"input_tokens": 3, "output_tokens": 4}}) == (3, 4)
+    assert tokens_used({"prompt_eval_count": 9, "eval_count": 1}) == (9, 1)
+    assert tokens_used({}) == (0, 0) and tokens_used(None) == (0, 0)
