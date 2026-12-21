@@ -1897,3 +1897,41 @@ def test_token_usage_is_read_from_each_providers_response_shape() -> None:
     assert tokens_used({"usage": {"input_tokens": 3, "output_tokens": 4}}) == (3, 4)
     assert tokens_used({"prompt_eval_count": 9, "eval_count": 1}) == (9, 1)
     assert tokens_used({}) == (0, 0) and tokens_used(None) == (0, 0)
+
+
+def test_project_roles_lift_a_user_on_that_project_only(web: Harness) -> None:
+    a = make_project(web)
+    b = web.req("POST", "/api/projects", {"slug": "other", "name": "Other", "forge": "github", "repo": "acme/other"})[1]
+    for proj, n, d in ((a, 7, "d1"), (b, 7, "d2")):
+        web.hook(proj, "pull_request", pr_payload(n), d)
+    web.drain()
+    items = {i["project_id"]: i["id"] for i in web.req("GET", "/api/outbox?status=pending")[1]["items"]}
+    web.db.create_user("carol", "correct horse", "viewer")
+    s, out = web.req("PUT", f"/api/projects/{a['id']}/members", {"username": "carol", "role": "approver"})
+    assert s == 200 and out["items"] == [{"username": "carol", "role": "approver"}]
+    admin_cookie = web.cookie
+    _login_as_existing(web, "carol")
+    assert web.req("GET", "/api/session")[1]["memberships"] == {str(a["id"]): "approver"}
+    assert web.req("POST", f"/api/outbox/{items[b['id']]}/approve")[0] == 403  # other project
+    assert web.req("POST", f"/api/outbox/{items[a['id']]}/approve")[0] == 200
+    assert web.req("PUT", f"/api/projects/{a['id']}", {"policy": {"dry_run": True}})[0] == 403  # approver, not admin
+    # bulk skips what she may not decide
+    assert web.req("POST", "/api/outbox/bulk", {"ids": [items[b["id"]]], "action": "drop"})[1] == {"updated": 0}
+    web.cookie = admin_cookie
+    web.req("PUT", f"/api/projects/{a['id']}/members", {"username": "carol", "role": "admin"})
+    _login_as_existing(web, "carol")
+    assert web.req("PUT", f"/api/projects/{a['id']}", {"policy": {"dry_run": True}})[0] == 200
+    assert web.req("GET", f"/api/projects/{a['id']}")[1]["webhook_secret"]  # revealed to the project admin
+    assert web.req("PUT", f"/api/projects/{b['id']}", {"policy": {"dry_run": True}})[0] == 403
+    assert web.req("DELETE", f"/api/projects/{a['id']}")[0] == 403  # deleting stays global
+    assert web.req("POST", "/api/projects", {"slug": "n", "name": "N", "forge": "github", "repo": "a/n"})[0] == 403
+    web.cookie = admin_cookie
+    assert web.req("DELETE", f"/api/projects/{a['id']}/members/carol")[0] == 200
+    assert web.req("DELETE", f"/api/projects/{a['id']}/members/carol")[0] == 404
+    assert web.req("PUT", f"/api/projects/{a['id']}/members", {"username": "nobody", "role": "viewer"})[0] == 404
+    assert web.req("PUT", f"/api/projects/{a['id']}/members", {"username": "carol", "role": "god"})[0] == 400
+
+
+def _login_as_existing(web: Harness, name: str) -> None:
+    web.cookie = ""
+    assert web.req("POST", "/api/login", {"username": name, "password": "correct horse"})[0] == 200
