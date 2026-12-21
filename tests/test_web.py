@@ -2208,3 +2208,27 @@ def test_trends_count_events_and_results_per_day(web: Harness) -> None:
     # another project's activity is excluded by the filter, a bad window is clamped
     assert web.req("GET", f"/api/stats/trends?days=7&project_id={p['id'] + 1}")[1]["series"]["reviews"] == [0] * 7
     assert len(web.req("GET", "/api/stats/trends?days=9999")[1]["days"]) == 365
+
+
+def test_ui_translation_catalogue_falls_back_to_english(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    if not shutil.which("node"):
+        pytest.skip("node not installed")
+    static = Path(__file__).parents[1] / "src" / "rrm" / "web" / "static"
+    script = tmp_path / "t.mjs"
+    script.write_text(
+        "const store = {'rrm-lang': 'de'}; globalThis.localStorage = {getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = v; }};\n"
+        "Object.defineProperty(globalThis, 'navigator', {value: {language: 'en-US'}, configurable: true});\n"
+        f"const {{ t, currentLang }} = await import({json.dumps((static / 'i18n.js').as_uri())});\n"
+        "console.log(JSON.stringify([currentLang(), t('Dashboard'), t('No such string'), t('constructor'), t(7)]));\n")
+    out = subprocess.run(["node", str(script)], capture_output=True, text=True, check=True).stdout
+    assert json.loads(out) == ["de", "Übersicht", "No such string", "constructor", 7]
+
+
+def test_i18n_module_is_served(web: Harness) -> None:
+    from urllib.request import urlopen
+
+    with urlopen(web.base + "/i18n.js") as r:
+        assert r.status == 200 and r.headers["Content-Type"].startswith("text/javascript") and b"CATALOGS" in r.read()
