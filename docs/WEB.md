@@ -164,3 +164,7 @@ If a new push arrives while a PR review is running (or retrying), the older revi
 ### Reviewer suggestions
 
 `suggest_reviewers: N` (0 = off, max 10) appends up to N past contributors to a PR review comment, ranked by overlap between their expertise topics (from the project's contributor memory) and the PR's topics, then by submission count. The PR author and `ignore_authors` are skipped; contributors with no shared topic are never named. The handle is their forge login alias when known, otherwise their stored display name.
+
+### PR memory
+
+With `pr_memory` (default on) a PR review comment also lists the issues the PR says it closes (`fixes #N`, `closes #N`, `resolves #N`) and up to three earlier PRs of the project whose title and description are at least `duplicate_threshold` similar (same lexical measure as issue duplicates). Both lists are also stored in the queue item's detail.

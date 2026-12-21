@@ -19,6 +19,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "ignore_authors": [],
     "ignore_labels": [],
     "suggest_reviewers": 0,  # 0: off; else name up to this many past contributors on matching topics in the review
+    "pr_memory": True,  # note linked issues ("fixes #N") and similar earlier PRs in the review
     "skip_paths": [],  # globs: a PR whose changed files ALL match is not reviewed (docs-only, generated code...)
     "manual_paths": [],  # globs: a PR touching ANY matching file is never auto-published
     "publish": {"pr_review": "manual", "issue_triage": "manual"},
@@ -42,7 +43,7 @@ DEFAULT_POLICY: dict[str, Any] = {
 }
 
 _BOOLS = ("review_prs", "review_on_update", "triage_issues", "skip_draft_prs", "triage_labels", "labels_from_history",
-          "comment_on_non_duplicates", "dry_run")
+          "comment_on_non_duplicates", "dry_run", "pr_memory")
 _ENUMS = {
     "review_mode": ("context", "tools", "hybrid"),
     "duplicate_action": ("comment", "comment_label", "comment_close"),

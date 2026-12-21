@@ -20,7 +20,7 @@ from ..topics import TopicClassifier
 from .db import MAX_ATTEMPTS, WebDB, now_iso
 from .metrics import TimedLLM, Timings
 from .notify import Notifier
-from .routing import reviewers_note, suggest_reviewers
+from .routing import linked_issues, memory_note, reviewers_note, similar_prs, suggest_reviewers
 from .policy import effective_verdict, matches_any, should_auto_publish
 from .triage import issue_to_forum_item, triage_comment, triage_issue
 
@@ -280,15 +280,17 @@ class Worker:
                 submission, mode=policy["review_mode"], window_days=policy["window_days"])
             suggested = (suggest_reviewers(bundle, submission, exclude=policy["ignore_authors"], limit=policy["suggest_reviewers"])
                          if policy["suggest_reviewers"] else [])
+            issues = linked_issues(submission) if policy["pr_memory"] else []
+            related = similar_prs(bundle, submission, threshold=policy["duplicate_threshold"]) if policy["pr_memory"] else []
         if self._superseded(job):  # the review is of an outdated head; the queued job will redo it
             raise JobSkipped("superseded by a newer push while reviewing")
         verdict = effective_verdict(policy, record.verdict)
         record = dataclasses.replace(record, verdict=verdict)
         self._queue(
-            project, job, "pr_review", job["ref"], verdict=verdict, body=format_review_markdown(record) + reviewers_note(suggested),
+            project, job, "pr_review", job["ref"], verdict=verdict, body=format_review_markdown(record) + memory_note(issues, related) + reviewers_note(suggested),
             title=submission.title, url=submission.url,
             detail={"review_id": record.review_id, "summary": record.summary,
-                    "findings": [dataclasses.asdict(f) for f in record.findings], "suggested_reviewers": suggested},
+                    "findings": [dataclasses.asdict(f) for f in record.findings], "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related},
             auto=should_auto_publish(policy, "pr_review", verdict=verdict, findings=len(record.findings), paths=files),
         )
         return ""

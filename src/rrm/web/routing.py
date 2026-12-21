@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import re
+from types import SimpleNamespace as NS
+
 from ..models import Submission
 from ..storage.sync import StoreBundle
+from .triage import similarity
 
 # A forge login is the best handle to @-mention; fall back to the display name the contributor was stored under.
 _LOGIN_ALIASES = ("github", "gitlab", "forgejo", "bitbucket")
@@ -32,3 +36,32 @@ def reviewers_note(suggestions: list[dict[str, object]]) -> str:
         return ""
     who = ", ".join(f"@{s['handle']} ({', '.join(s['topics'])})" for s in suggestions)  # type: ignore[arg-type]
     return f"\n\n**Suggested reviewers** (from past work on the same topics): {who}"
+
+
+_LINK = re.compile(r"\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?)\s*:?\s+#(\d+)", re.I)
+
+
+def linked_issues(sub: Submission) -> list[str]:
+    """Issue numbers the PR says it closes ("fixes #12"), in order of first mention."""
+    return list(dict.fromkeys(_LINK.findall(f"{sub.title}\n{sub.description}")))
+
+
+def similar_prs(bundle: StoreBundle, sub: Submission, *, threshold: float, limit: int = 3) -> list[dict[str, object]]:
+    """Earlier PRs of this project whose title and description resemble this one (same lexical measure as issues)."""
+    me = NS(title=sub.title, body=sub.description)
+    rows = bundle.reviews.conn.execute(
+        "SELECT submission_id, title, description, url FROM submissions WHERE submission_id != ? AND source_kind = ?",
+        (sub.submission_id, sub.source_kind)).fetchall()
+    scored = [(similarity(me, NS(title=r["title"], body=r["description"])), r) for r in rows]  # type: ignore[arg-type]
+    scored = sorted((x for x in scored if x[0] >= threshold), key=lambda x: -x[0])[:limit]
+    return [{"id": r["submission_id"], "title": r["title"], "url": r["url"], "score": s} for s, r in scored]
+
+
+def memory_note(issues: list[str], prs: list[dict[str, object]]) -> str:
+    parts = []
+    if issues:
+        parts.append("**Closes**: " + ", ".join(f"#{n}" for n in issues))
+    if prs:
+        parts.append("**Possibly related earlier PRs**: " + ", ".join(
+            f"[{p['title']}]({p['url']})" if p["url"] else str(p["title"]) for p in prs))
+    return "\n\n" + "\n\n".join(parts) if parts else ""
