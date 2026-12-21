@@ -46,6 +46,10 @@ class FakeAdapter:
 
     diff_text = BAD_DIFF
     commits: list[dict[str, str]] = []
+    ci: list[dict[str, str]] = []
+
+    def fetch_ci(self, pr_id: str) -> list[dict[str, str]]:
+        return self.ci
 
     def fetch_commits(self, pr_id: str) -> list[dict[str, str]]:
         return self.commits
@@ -2378,3 +2382,20 @@ def test_patch_hygiene_notes_commit_and_whitespace_problems(web: Harness) -> Non
                  "src/auth/session.py: 1 added line(s) with trailing whitespace"):
         assert want in joined
     assert "bbbbbbbb: missing" not in joined and "Patch hygiene" in d["notes"]
+
+
+def test_ci_context_lists_failing_checks_in_the_review_and_prompt(web: Harness) -> None:
+    p = make_project(web, ci_context=True)
+    web.adapter.ci = [{"name": "unit", "state": "failure"}, {"name": "lint", "state": "success"}, {"name": "e2e", "state": "pending"}]
+    seen: list[str] = []
+    from rrm.reviewer import ReviewEngine
+    orig = ReviewEngine.review
+    ReviewEngine.review = lambda self, sub, **kw: (seen.append(kw["guidelines"]), orig(self, sub, **kw))[1]  # type: ignore[method-assign]
+    try:
+        web.hook(p, "pull_request", pr_payload(7), "d1")
+        web.drain()
+    finally:
+        ReviewEngine.review = orig  # type: ignore[method-assign]
+    d = json.loads(web.db.q("SELECT detail_json FROM outbox ORDER BY id DESC LIMIT 1")[0]["detail_json"])
+    assert "**CI** failing: unit; pending: e2e" in d["notes"] and len(d["ci"]) == 3
+    assert "These CI checks fail on this PR: unit" in seen[0]

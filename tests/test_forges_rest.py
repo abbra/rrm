@@ -415,3 +415,22 @@ def test_every_forge_lists_pr_commits_oldest_first(mock: MockForge) -> None:
         ("GET", "/2.0/repositories/o/r/pullrequests/3/commits"): {"values": [{"hash": "s2", "message": "two"}, {"hash": "s1", "message": "one"}]}})
     for forge in ("github", "forgejo", "gitlab", "bitbucket"):
         assert adapter(forge, mock, "o/r").fetch_commits("3") == [{"sha": "s1", "message": "one"}, {"sha": "s2", "message": "two"}], forge
+
+
+def test_every_forge_reports_ci_state(mock: MockForge) -> None:
+    pr = {"head": {"sha": "abc"}}
+    mock.responses.update({
+        ("GET", "/api/v3/repos/o/r/pulls/3"): pr,
+        ("GET", "/api/v3/repos/o/r/commits/abc/check-runs"): {"check_runs": [
+            {"name": "a", "status": "completed", "conclusion": "failure"}, {"name": "b", "status": "queued"},
+            {"name": "c", "status": "completed", "conclusion": "success"}]},
+        ("GET", "/api/v1/repos/o/r/pulls/3"): pr,
+        ("GET", "/api/v1/repos/o/r/commits/abc/status"): {"statuses": [
+            {"context": "a", "status": "failure"}, {"context": "b", "status": "pending"}, {"context": "c", "status": "success"}]},
+        ("GET", "/api/v4/projects/o%2Fr/merge_requests/3/pipelines"): [{"status": "failed"}, {"status": "success"}],
+        ("GET", "/2.0/repositories/o/r/pullrequests/3/statuses"): {"values": [
+            {"name": "a", "state": "FAILED"}, {"name": "b", "state": "INPROGRESS"}, {"name": "c", "state": "SUCCESSFUL"}]}})
+    want = [("a", "failure"), ("b", "pending"), ("c", "success")]
+    for forge in ("github", "forgejo", "bitbucket"):
+        assert [(c["name"], c["state"]) for c in adapter(forge, mock, "o/r").fetch_ci("3")] == want, forge
+    assert adapter("gitlab", mock, "o/r").fetch_ci("3") == [{"name": "pipeline", "state": "failure"}]
