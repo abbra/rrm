@@ -159,3 +159,31 @@ def test_merge_preserves_contributor_stats(tmp_path: Path) -> None:
         assert prof.total_submissions == 3
         assert prof.total_findings == 6
         assert "storage" in prof.expertise_topics
+
+
+def test_fanout_search_includes_shared_dbs(tmp_path: Path) -> None:
+    cfg_shared = RRMConfig(data_dir=tmp_path / "shared", project_id="demo", origin_id="shared")
+    with StoreBundle(cfg_shared) as s:
+        s.git.upsert_many(
+            [
+                CommitRecord(
+                    sha="remote1",
+                    author_name="Eve",
+                    author_email="eve@example.com",
+                    authored_at="2026-12-01T10:00:00+00:00",
+                    subject="kerberos: renew tickets before expiry",
+                    topics=["auth"],
+                )
+            ]
+        )
+
+    cfg = RRMConfig(
+        data_dir=tmp_path / "local",
+        project_id="demo",
+        origin_id="local",
+        shared_dbs={"git": [str(cfg_shared.db_path("git")), str(tmp_path / "missing.db")]},
+    )
+    with StoreBundle(cfg) as bundle:
+        assert bundle.git.search("kerberos") == []
+        hits = bundle.fanout_search("git", "kerberos")
+        assert [h.sha for h in hits] == ["remote1"]
