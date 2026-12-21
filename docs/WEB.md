@@ -230,3 +230,7 @@ Per project: `review_guidelines` (up to 4000 characters, added to the reviewer p
 ## Dismissing findings
 
 On a pending or failed PR review, each finding has Dismiss/Restore. A dismissed finding is removed from the line comments and, unless you edited the text yourself, from the review body (which is regenerated; summary, memory and reviewer notes are kept). If you edited the text it is left as is and the UI says so. The finding is also marked `dismissed` in the project's review memory. API: `POST /api/outbox/<id>/findings {"finding_id", "dismissed": true|false}`.
+
+## Re-review on request
+
+A comment whose first line is `/rrm review` on a pull/merge request queues a fresh review (GitHub, GitLab, Forgejo/Gitea, Bitbucket; subscribe the webhook to comment events). On GitHub only owners, members and collaborators are honoured; other forges trust the signed delivery. A review already queued or running for that PR absorbs the command. Disable per project with `review_commands`. The queue's item view also has a **Re-review** button.

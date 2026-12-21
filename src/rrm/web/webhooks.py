@@ -19,7 +19,7 @@ class WebhookError(Exception):
 
 @dataclass
 class WebhookEvent:
-    kind: str  # pull_request | issue | ping | other
+    kind: str  # pull_request | issue | command | ping | other
     action: str  # opened | updated | reopened | closed | edited | other
     delivery_id: str
     ref: str = ""
@@ -125,7 +125,25 @@ def _parse_github_like(forge: str, h: dict[str, str], data: dict[str, Any], body
                 "labels": _labels(it.get("labels"), "name"),
             },
         )
+    if event == "issue_comment" and action == "created" and (data.get("issue") or {}).get("pull_request"):
+        c = data.get("comment") or {}
+        # GitHub tells us whether the commenter belongs to the repo; Forgejo does not, so it is trusted as signed
+        if forge == "github" and c.get("author_association") not in ("OWNER", "MEMBER", "COLLABORATOR"):
+            return WebhookEvent("other", "other", delivery, raw_event=event)
+        return _command(delivery, str((data.get("issue") or {}).get("number") or ""), c.get("body"),
+                        str((c.get("user") or {}).get("login") or ""), event)
     return WebhookEvent("other", "other", delivery, raw_event=event)
+
+
+COMMAND = "/rrm"
+
+
+def _command(delivery: str, ref: str, text: Any, author: str, raw_event: str) -> WebhookEvent:
+    """A comment whose first line is `/rrm review` asks for a fresh review of the PR."""
+    first = str(text or "").strip().splitlines()[:1]
+    if ref and first and first[0].split()[:2] == [COMMAND, "review"]:
+        return WebhookEvent("command", "review", delivery, ref=ref, author=author.lower(), raw_event=raw_event)
+    return WebhookEvent("other", "other", delivery, raw_event=raw_event)
 
 
 def _parse_gitlab(h: dict[str, str], data: dict[str, Any], body: bytes) -> WebhookEvent:
@@ -156,6 +174,8 @@ def _parse_gitlab(h: dict[str, str], data: dict[str, Any], body: bytes) -> Webho
                 "url": str(attrs.get("url") or ""), "body": str(attrs.get("description") or ""), "labels": labels,
             },
         )
+    if kind == "note" and attrs.get("noteable_type") == "MergeRequest" and attrs.get("action", "create") == "create":
+        return _command(delivery, str((data.get("merge_request") or {}).get("iid") or ""), attrs.get("note"), author, "Note Hook")
     return WebhookEvent("other", "other", delivery, raw_event=str(kind))
 
 
@@ -187,4 +207,8 @@ def _parse_bitbucket(h: dict[str, str], data: dict[str, Any], body: bytes) -> We
                 "body": str((it.get("content") or {}).get("raw") or ""), "labels": [],
             },
         )
+    if event == "pullrequest:comment_created":
+        c = data.get("comment") or {}
+        return _command(delivery, str(pr.get("id") or ""), (c.get("content") or {}).get("raw"),
+                        str((c.get("user") or {}).get("nickname") or ""), event)
     return WebhookEvent("other", "other", delivery, raw_event=event)

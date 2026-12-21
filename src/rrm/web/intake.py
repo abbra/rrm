@@ -35,6 +35,13 @@ def _decide(project: dict[str, Any], ev: WebhookEvent) -> tuple[str, str, str]:
             return "ignored", "draft pull request", ""
         reason = _skip_reason(project, ev)
         return ("ignored", reason, "") if reason else ("queued", "", "review_pr")
+    if ev.kind == "command":
+        if not policy["review_commands"]:
+            return "ignored", "/rrm commands are disabled", ""
+        if not policy["review_prs"]:
+            return "ignored", "PR review is disabled", ""
+        reason = _skip_reason(project, ev)
+        return ("ignored", reason, "") if reason else ("queued", "", "review_pr")
     if ev.kind == "issue":
         if ev.action == "opened" and policy["triage_issues"] and not _skip_reason(project, ev):
             return "queued", "", "triage_issue"
@@ -46,6 +53,10 @@ def _decide(project: dict[str, Any], ev: WebhookEvent) -> tuple[str, str, str]:
 
 def _process(db: WebDB, project: dict[str, Any], ev: WebhookEvent) -> dict[str, Any]:
     status, reason, job_kind = _decide(project, ev)
+    if job_kind == "review_pr" and ev.kind == "command" and db.one(
+            "SELECT 1 FROM jobs WHERE project_id=? AND kind='review_pr' AND ref=? AND status IN ('queued','running')",
+            (project["id"], ev.ref)):
+        status, reason, job_kind = "ignored", "a review of this PR is already queued", ""
     if not db.record_event(project["id"], ev.delivery_id, ev.kind, ev.action, ev.ref, status, reason):
         return {"status": "duplicate"}
     out: dict[str, Any] = {"status": status, "reason": reason}

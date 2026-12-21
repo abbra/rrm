@@ -519,6 +519,11 @@ async function outboxDetail(id, reload) {
     field('Body', ta, editable ? 'Markdown posted to the forge when approved.' : 'Read-only: only pending or failed items can be edited.'),
     field('Labels (comma-separated)', lab),
     close && checkField('Close issue', close, 'Close the issue when published.'),
+    full.kind === 'pr_review' && h('div', { class: 'row' },
+      btn('Re-review', async () => {
+        await api('POST', `/api/projects/${full.project_id}/enqueue`, { kind: 'review_pr', ref: full.target_ref });
+        toast('Review queued; the result will appear as a new item', 'ok');
+      }, 'small')),
     editable && h('div', { class: 'row' },
       btn('Save edits', async () => { toast((await save()) ? 'Saved' : 'No changes', 'ok'); }),
       full.status === 'pending' && btn('Approve & publish', async () => {
@@ -559,7 +564,7 @@ const DEFAULT_POLICY = {
   ignore_authors: [], ignore_labels: [],
   publish: { pr_review: 'manual', issue_triage: 'manual' },
   allowed_verdicts: [...VERDICTS], auto_publish_verdicts: ['approve'],
-  duplicate_threshold: 0.85, auto_publish_min_confidence: 0.8, auto_close_min_confidence: 0.97, skip_paths: [], manual_paths: [], suggest_reviewers: 0, pr_memory: true, inline_comments: true, review_guidelines: '', ignore_patterns: [], min_severity: 'info', chunk_large_diffs: true, auto_publish_max_findings: null,
+  duplicate_threshold: 0.85, auto_publish_min_confidence: 0.8, auto_close_min_confidence: 0.97, skip_paths: [], manual_paths: [], suggest_reviewers: 0, pr_memory: true, inline_comments: true, review_commands: true, review_guidelines: '', ignore_patterns: [], min_severity: 'info', chunk_large_diffs: true, auto_publish_max_findings: null,
   duplicate_action: 'comment', duplicate_label: 'duplicate',
   triage_labels: true, labels_from_history: false, comment_on_non_duplicates: false, dry_run: false,
   sync_hours: 0, stale_days: 0, stale_message: 'This issue has had no activity for {days} days. Is it still relevant?', stale_label: 'stale',
@@ -602,6 +607,7 @@ const POLICY_SECTIONS = [
     ['ignore_patterns', 'list', 'Ignored finding patterns', 'Comma-separated pattern keys (e.g. missing-tests) that are never reported.'],
     ['min_severity', 'enum:info,low,medium,high,critical', 'Minimum severity', 'Findings below this are dropped.'],
     ['chunk_large_diffs', 'bool', 'Chunk large diffs', 'Review diffs bigger than one prompt file by file instead of truncating them.'],
+    ['review_commands', 'bool', '/rrm review command', 'A comment starting with /rrm review on a PR queues a fresh review (GitHub: members and collaborators only).'],
     ['inline_comments', 'bool', 'Inline comments', 'Attach findings to the changed lines (GitHub, GitLab, Forgejo, Bitbucket). Findings outside the diff stay in the review text.'],
     ['pr_memory', 'bool', 'PR memory notes', 'Mention issues the PR closes ("fixes #N") and similar earlier PRs in the review.'],
     ['labels_from_history', 'bool', 'Label from author history', "When the issue text matches no topic, label it with the author's top topics from contributor memory."],
