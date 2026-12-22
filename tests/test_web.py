@@ -3813,6 +3813,18 @@ def test_bugzilla_unanswered_needinfo_gets_a_reminder_then_an_incomplete_close(w
         shown = web.req("GET", f"/api/needinfo/notes?items={p['id']}:5,{p['id']}:99")[1]
         assert [(n["ref"], n["actor"], n["note"]) for n in shown["items"]] == [("5", "admin", "customer on holiday")]
         assert web.req("GET", "/api/needinfo/notes?items=x")[0] == 400 and web.req("GET", "/api/needinfo/notes?items=9999:5")[0] == 400
+        def notes_csv(qs: str, cookie: str | None = None) -> tuple[int, str]:
+            try:
+                resp = urllib.request.urlopen(urllib.request.Request(web.base + "/api/needinfo/notes/export" + qs, headers={"Cookie": cookie or web.cookie}))
+            except urllib.error.HTTPError as e:
+                resp = e
+            return resp.status, resp.read().decode()
+
+        s, body = notes_csv(f"?items={p['id']}:5,{p['id']}:99")
+        rows = list(__import__("csv").reader(__import__("io").StringIO(body)))
+        assert s == 200 and rows[0] == ["project", "ref", "at", "actor", "note"] and [r[:2] + r[3:] for r in rows[1:]] == [["BZ", "5", "admin", "customer on holiday"]]
+        assert notes_csv("?items=x")[0] == 400
+        assert any(a["action"] == "needinfo_notes_export" for a in web.req("GET", "/api/audit")[1]["items"])
         web.db.audit("someone", "needinfo_note", "bz #50: other bug")  # a note of another bug stays
         assert web.req("POST", "/api/needinfo/notes/delete", {"items": []})[0] == 400
         assert web.req("POST", "/api/needinfo/notes/delete", {"items": [{"project_id": p["id"], "ref": "5"}, {"project_id": 9999, "ref": "5"}]})[1] == {"deleted": 1}
@@ -4000,6 +4012,7 @@ def test_admin_can_send_needinfo_close_proposals_now_for_selected_requests(web: 
         assert web.req("POST", "/api/needinfo/close", {"items": sel[:1]})[0] == 403
         assert web.req("POST", "/api/needinfo/note", {"items": sel[:1], "note": "x"})[0] == 403
         assert web.req("GET", f"/api/needinfo/notes?items={p['id']}:5")[0] == 403
+        assert web.req("GET", f"/api/needinfo/notes/export?items={p['id']}:5")[0] == 403
         assert web.req("POST", "/api/needinfo/notes/delete", {"items": [{"project_id": p["id"], "ref": "5"}]})[0] == 403
     finally:
         mock.srv.shutdown()
