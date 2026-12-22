@@ -4017,3 +4017,39 @@ def test_admin_can_reassign_needinfo_requests_to_another_person(web: Harness, mo
         assert web.req("POST", "/api/needinfo/reassign", {"items": sel[:1], "who": "x@y"})[0] == 403
     finally:
         mock.srv.shutdown()
+
+
+def test_admin_can_set_the_needinfo_reminder_message_of_selected_requests(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_forges_rest import MockForge
+
+    monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
+    mock = MockForge()
+    try:
+        bug = {"id": 5, "summary": "Crash when saving", "status": "NEW", "resolution": "", "creator": "bob@example.org", "keywords": [],
+               "whiteboard": "", "creation_time": "2026-01-01T00:00:00Z", "last_change_time": "2026-01-01T00:00:00Z"}
+        mock.responses.update({("GET", "/rest/bug/5"): {"bugs": [bug]},
+                               ("GET", "/rest/bug/5/comment"): {"bugs": {"5": {"comments": [{"count": 0, "text": "It crashed."}]}}},
+                               ("POST", "/rest/bug/5/comment"): {"id": 1}, ("PUT", "/rest/bug/5"): {"bugs": []}})
+        s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url, "token": "key",
+                                                  "policy": {"ask_missing_info": True, "needinfo_flag": True, "dry_run": False}})
+        assert s == 200, p
+        web.req("POST", "/hooks/bz", raw=json.dumps({"event": {"action": "create"}, "bug": {"id": 5, "summary": "Crash when saving", "product": "Fedora"}}).encode(),
+                csrf=False, headers={"X-Webhook-Token": p["webhook_secret"]})
+        web.drain()
+        web.req("POST", f"/api/outbox/{web.db.q('SELECT id FROM outbox')[0]['id']}/approve", {})
+        web.drain()
+        sel = [{"project_id": p["id"], "ref": "5"}, {"project_id": p["id"], "ref": "99"}]
+        post = lambda body: web.req("POST", "/api/needinfo/message", body)  # noqa: E731
+        assert post({"items": [], "message": "x"})[0] == 400 and post({"items": sel, "message": "x" * 4001})[0] == 400
+        assert post({"items": sel, "message": "  Hello {days}  "})[1] == {"updated": 1, "skipped": 1}
+        assert web.req("POST", "/api/needinfo/remind", {"items": sel[:1]})[1]["queued"] == 1
+        body = lambda: web.db.one("SELECT body FROM outbox WHERE verdict='needinfo_reminder'")["body"]  # noqa: E731
+        assert body() == "Hello 0"  # own text, {days} filled in
+        web.db.x("UPDATE outbox SET status='pending' WHERE verdict='needinfo_reminder'")  # a reminder not yet sent follows later changes
+        assert post({"items": sel[:1], "message": "Second try"})[1]["updated"] == 1 and body() == "Second try"
+        assert post({"items": sel[:1], "message": ""})[1]["updated"] == 1 and "still waiting" in body()  # back to the project's text
+        assert any(a["action"] == "needinfo_message" for a in web.req("GET", "/api/audit")[1]["items"])
+        _login_as(web, "view", "viewer")
+        assert post({"items": sel[:1], "message": "x"})[0] == 403
+    finally:
+        mock.srv.shutdown()
