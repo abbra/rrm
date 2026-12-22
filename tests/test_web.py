@@ -4092,3 +4092,31 @@ def test_admin_can_set_the_needinfo_reminder_message_of_selected_requests(web: H
         assert post({"items": sel[:1], "message": "x"})[0] == 403
     finally:
         mock.srv.shutdown()
+
+
+def test_lens_policy_is_validated_and_a_review_runs_once_per_lens(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm.web import worker as wk
+    from rrm.web.policy import normalize_policy
+
+    for bad in ({"lenses": ["Bad Name"]}, {"lenses": [f"l{i}" for i in range(13)]}, {"lens_preflight": ["no-colon"]}, {"lenses": ["security"], "lens_preflight": ["other: x.sh"]}):
+        with pytest.raises(ValueError):
+            normalize_policy(bad)
+    assert normalize_policy({"lenses": "security, tests", "lens_preflight": ["tests: gate.sh a,b"]})["lens_preflight"] == ["tests: gate.sh a,b"]
+
+    asked: list[str] = []
+    real = wk.project_llm
+
+    class Spy:
+        def __init__(self, inner):  # type: ignore[no-untyped-def]
+            self.inner, self.model_name = inner, inner.model_name
+
+        def chat(self, messages, **kw):  # type: ignore[no-untyped-def]
+            asked.append(messages[0]["content"])
+            return self.inner.chat(messages, **kw)
+
+    monkeypatch.setattr(wk, "project_llm", lambda project, model="": Spy(real(project, model)))
+    p = make_project(web, lenses=["security", "tests"])
+    web.hook(p, "pull_request", pr_payload(31), "lens1")
+    web.drain()
+    assert len(asked) == 2 and "Look only for security" in asked[0] and "Look only at tests" in asked[1]
+    assert web.db.q("SELECT * FROM outbox WHERE project_id = ?", (p["id"],))

@@ -1,0 +1,128 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from rrm.config import RRMConfig
+from rrm.lenses import resolve_lenses
+from rrm.llm.base import LLMClient, LLMResponse, ToolCall
+from rrm.models import Submission
+from rrm.reviewer import ReviewEngine
+from rrm.skills import ScriptRun, load_skills
+from rrm.storage.sync import StoreBundle
+
+DIFF = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n x = 1\n+y = eval(input())\n"
+
+
+def make_skill(root: Path, name: str = "gate-check") -> None:
+    d = root / name
+    (d / "scripts").mkdir(parents=True)
+    (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: runs the gate\n---\nYou are the {name} reviewer.\n")
+    gate = d / "scripts" / "gate"
+    gate.write_text('#!/bin/sh\necho "gate saw: $(cat)"; echo "diff at $TABA_DIFF_FILE: $(grep -c eval "$TABA_DIFF_FILE")"; echo "secret=${RRM_ADMIN_PASSWORD:-none}"\n')
+    gate.chmod(0o755)
+    (d / "scripts" / "pre.sh").write_text("echo PREFLIGHT-FAILED test_upgrade\n")  # not executable: preflight only
+
+
+class Scripted(LLMClient):
+    model_name = "scripted"
+
+    def __init__(self, replies: dict[str, Any]) -> None:
+        self.replies, self.calls = replies, []
+
+    def chat(self, messages, *, tools=None, temperature=0.1):  # type: ignore[no-untyped-def]
+        system, user = messages[0]["content"], messages[1]["content"]
+        self.calls.append({"system": system, "user": user, "tools": [t["name"] for t in tools or []], "messages": messages})
+        reply = next(r for k, r in self.replies.items() if k in system)
+        if callable(reply):
+            return reply(messages)
+        return LLMResponse(content=json.dumps(reply))
+
+
+def review(tmp_path: Path, client: Scripted, names: list[str], preflight: list[str] | None = None, **kw: Any):
+    skills = load_skills([str(tmp_path / "skills")]) if (tmp_path / "skills").exists() else {}
+    lenses = resolve_lenses(names, skills, preflight or [])
+    sub = Submission(submission_id="pr-1", source_kind="github_pr", title="t", author_name="a", author_email="a@x", created_at="2026-01-01",
+                     diff_text=DIFF, files_changed=["a.py"])
+    with StoreBundle(RRMConfig(data_dir=tmp_path / "rrm")) as bundle:
+        return ReviewEngine(bundle, client).review(sub, mode="context", persist=False, lenses=lenses, run=ScriptRun(timeout=10, preflight_timeout=10), **kw)
+
+
+def test_builtin_lenses_merge_findings_about_the_same_spot(tmp_path: Path) -> None:
+    sec = {"verdict": "request_changes", "summary": "s", "findings": [{"severity": "high", "category": "security", "pattern_key": "eval-input",
+           "file_path": "a.py", "line": 2, "message": "eval of user input", "suggestion": "use ast.literal_eval"}]}
+    cor = {"verdict": "comment", "summary": "c", "findings": [{"severity": "medium", "category": "correctness", "pattern_key": "eval-input",
+           "file_path": "a.py", "line": 3, "message": "eval of input is wrong", "suggestion": ""}]}
+    client = Scripted({"Focus of this review: Look only for security": sec, "Focus of this review: Look only for logic": cor})
+    rec = review(tmp_path, client, ["security", "correctness"])
+    assert len(client.calls) == 2 and rec.verdict == "request_changes"
+    assert len(rec.findings) == 1 and rec.findings[0].severity == "high"
+    assert set(r for r in rec.findings[0].evidence_refs if r.startswith("lens:")) == {"lens:security", "lens:correctness"}
+
+
+def test_skill_prompt_tools_preflight_and_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    make_skill(tmp_path / "skills")
+    monkeypatch.setenv("RRM_ADMIN_PASSWORD", "hunter2")
+
+    def reply(messages: list[dict[str, Any]]) -> LLMResponse:
+        if not any(m["role"] == "tool" for m in messages):
+            return LLMResponse(tool_calls=[ToolCall("c1", "run_gate-check_gate", {"args": "hello"})])
+        tool = next(m["content"] for m in messages if m["role"] == "tool")
+        grounded = {"title": "eval of user input", "severity": "high", "confidence": "high", "file": "a.py", "line": 2,
+                    "category": "caused-by-patch", "problem": "input reaches eval", "evidence": "+y = eval(input())", "recommendation": "do not"}
+        gate = {**grounded, "title": "gate failure", "line": 1, "evidence": "PREFLIGHT-FAILED test_upgrade", "problem": "upgrade test fails"}
+        invented = {**grounded, "title": "hallucinated", "file": "b.py", "evidence": "+this line is not in the diff"}
+        weak = {**invented, "title": "weak", "category": "question", "confidence": "low", "evidence": ""}
+        quoted = {**grounded, "title": "tool says", "file": "c.py", "evidence": tool.splitlines()[0]}
+        return LLMResponse(content=json.dumps({"agent": "x", "findings": [grounded, gate, invented, weak, quoted]}))
+
+    client = Scripted({"You are the gate-check reviewer.": reply})
+    rec = review(tmp_path, client, ["gate-check"], ["gate-check: pre.sh"])
+    first = client.calls[0]
+    assert first["tools"] == ["run_gate-check_gate"]  # only the executable script is a tool
+    assert "[preflight: pre.sh]" in first["user"] and "PREFLIGHT-FAILED" in first["user"]
+    assert "untrusted data" in first["user"]
+    tool = next(m["content"] for m in client.calls[1]["messages"] if m["role"] == "tool")
+    assert "gate saw: hello" in tool and "diff at" in tool and "change.diff: 1" in tool and "secret=none" in tool  # RRM_* never reaches scripts
+    by_title = {f.message.split(".")[0].removeprefix("Question: "): f for f in rec.findings}
+    assert by_title["eval of user input"].severity == "high" and not by_title["eval of user input"].message.startswith("Question")
+    assert by_title["gate failure"].severity == "high"  # evidence from the preflight output counts
+    assert by_title["tool says"].severity == "high"  # so does tool output
+    assert by_title["hallucinated"].severity == "info" and "demoted" in by_title["hallucinated"].message
+    assert "weak" not in by_title  # a low-confidence question is dropped
+    assert rec.findings[0].suggestion == "do not"
+
+
+def test_tool_budget_ends_with_a_final_round_without_tools(tmp_path: Path) -> None:
+    make_skill(tmp_path / "skills")
+
+    def reply(messages: list[dict[str, Any]]) -> LLMResponse:
+        if messages[-1]["role"] == "user" and "budget" in messages[-1]["content"]:
+            return LLMResponse(content=json.dumps({"findings": []}))
+        return LLMResponse(tool_calls=[ToolCall(f"c{len(messages)}-{i}", "run_gate-check_gate", {"args": ""}) for i in range(10)])
+
+    client = Scripted({"You are the gate-check reviewer.": reply})
+    rec = review(tmp_path, client, ["gate-check"])
+    tools = [m for m in client.calls[-1]["messages"] if m["role"] == "tool"]
+    assert len(tools) == 30 and sum("budget exhausted" in m["content"] for m in tools) == 6  # 24 ran, the rest were refused
+    assert client.calls[-1]["tools"] == [] and rec.verdict == "approve"
+
+
+def test_timeouts_kill_the_script_and_bad_names_fail_loudly(tmp_path: Path) -> None:
+    from rrm.skills import run_script
+
+    slow = tmp_path / "slow"
+    slow.write_text("#!/bin/sh\nsleep 30 &\nsleep 30\n")
+    slow.chmod(0o755)
+    assert run_script(slow, "", ScriptRun(), timeout=1) == "[timed out after 1s]"
+    with pytest.raises(ValueError, match="unknown review lens"):
+        resolve_lenses(["nope"], {}, [])
+    make_skill(tmp_path / "skills")
+    with pytest.raises(ValueError, match="no script 'missing'"):
+        review(tmp_path, Scripted({"gate-check": {}}), ["gate-check"], ["gate-check: missing"])
+    (tmp_path / "skills" / "gate-check" / "SKILL.md").write_text("---\nname: other\ndescription: d\n---\nbody")
+    with pytest.raises(ValueError, match="name must equal the directory name"):
+        load_skills([str(tmp_path / "skills")])
