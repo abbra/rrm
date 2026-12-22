@@ -8,6 +8,7 @@ import logging
 import threading
 import time
 import traceback
+import urllib.error
 from pathlib import Path
 from typing import Any
 
@@ -247,10 +248,11 @@ class Worker:
                 self.db.audit("system", "poll_failed", f"{project['slug']}: {exc}"[:300])
         return made
 
-    def poll_project(self, project: dict[str, Any]) -> int:
+    def poll_project(self, project: dict[str, Any], *, manual: bool = False) -> int:
         """List open PRs and issues and feed anything new through the same policy as a webhook.
 
-        The first poll of a project only records what is already open (no jobs), so enabling polling never floods the queue.
+        The first automatic poll of a project only records what is already open (no jobs), so enabling polling never floods the queue.
+        A manual poll ("Poll now") also queues already-open issues, at most `poll_batch` of them.
         A PR is re-reviewed when its head commit changes; one a webhook already handled is baselined, not reviewed twice."""
         policy, adapter, pid = project["policy"], project_adapter(project), project["id"]
         first = not self.db.one("SELECT 1 FROM events WHERE project_id=? AND delivery_id LIKE 'poll:%'", (pid,))
@@ -264,7 +266,15 @@ class Worker:
                 made += 1
 
         if policy["review_prs"]:
-            for pr in adapter.list_open_prs():
+            try:
+                prs = adapter.list_open_prs()
+            except urllib.error.HTTPError as exc:
+                if exc.code != 404:
+                    raise
+                # A repository with pull requests turned off answers 404 here; its issues must still be polled.
+                log.warning("project %s: no pull requests at %s (HTTP 404); polling issues only", project["slug"], project["repo"])
+                prs = []
+            for pr in prs:
                 polled = self.db.one("SELECT 1 FROM events WHERE project_id=? AND delivery_id LIKE ? ", (pid, f"poll:pr:{pr['ref']}:%"))
                 if polled and self.db.one("SELECT 1 FROM events WHERE project_id=? AND delivery_id=?", (pid, f"poll:pr:{pr['ref']}:{pr['version']}")):
                     continue
@@ -273,14 +283,24 @@ class Worker:
                                   title=pr["title"], author=pr["author"].lower(), labels=pr["labels"], draft=pr["draft"], raw_event="poll")
                 feed(ev, first or (handled and not polled))
         if policy["triage_issues"]:
-            for it in issue_adapter(project).fetch_issues(TopicClassifier(project_config(self.root, project).topic_rules), state="open", limit=100):
+            bz = issue_view(project)["forge"] == "bugzilla"
+            kw = {"statuses": policy["triage_statuses"], "assignees": policy["triage_assignees"]} if bz else {}
+            # Choosing statuses or assignees, or polling by hand, asks for the existing issues to be triaged, so they are not baselined.
+            baseline = first and not manual and not any(kw.values())
+            # shortcut: only the newest 200 matching issues are looked at per poll; narrow the filter if the backlog is larger.
+            limit, batch = (200 if any(kw.values()) else 100), policy["poll_batch"]
+            for it in issue_adapter(project).fetch_issues(TopicClassifier(project_config(self.root, project).topic_rules), state="open", limit=limit, **kw):
                 if self.db.one("SELECT 1 FROM events WHERE project_id=? AND kind='issue' AND ref=?", (pid, it.external_id)):
                     continue
+                if not baseline and batch <= 0:
+                    break
                 ev = WebhookEvent("issue", "opened", f"poll:issue:{it.external_id}", ref=it.external_id, title=it.title, author=it.author.lower(),
                                   labels=list(it.labels), raw_event="poll", issue={
                                       "external_id": it.external_id, "title": it.title, "author": it.author, "status": "open",
                                       "created_at": it.created_at, "updated_at": it.updated_at, "url": it.url, "body": it.body, "labels": list(it.labels)})
-                feed(ev, first)
+                before = made
+                feed(ev, baseline)
+                batch -= made - before
         if policy["needinfo_flag"]:  # webhooks may be missing (Bugzilla has none built in): look again at every open request
             for r in needinfo_mod.open_requests(self.db, project):
                 self.db.enqueue_job(pid, "ingest_issue", r["target_ref"])
@@ -605,7 +625,8 @@ class Worker:
         trace.current.set((job["payload"] or {}).get("trace") or trace.new())  # the webhook's request id when there is one
         log.info("started %s %s (attempt %s)", job["kind"], job["ref"], job["attempts"])
         handler = {"review_pr": self._review_pr, "triage_issue": self._triage_issue,
-                   "ingest_issue": self._ingest_issue, "comment_reply": self._comment_reply, "sync_issues": self._sync_issues}.get(job["kind"])
+                   "ingest_issue": self._ingest_issue, "comment_reply": self._comment_reply, "sync_issues": self._sync_issues,
+                   "poll_project": self._poll_project}.get(job["kind"])
         try:
             if not project or not handler:
                 raise JobSkipped("project deleted or unknown job kind")
@@ -623,7 +644,8 @@ class Worker:
             self.db.x("UPDATE jobs SET error=? WHERE id=?", (str(exc), job["id"]))
         except Exception as exc:
             outcome = "failed"
-            log.warning("job %s (%s) failed: %s", job["id"], job["kind"], exc, exc_info=True)
+            # Adapters raise RuntimeError with a user-facing message (bad key, unreachable host); a trace only helps for real bugs.
+            log.warning("job %s (%s) failed: %s", job["id"], job["kind"], exc, exc_info=not isinstance(exc, RuntimeError))
             retry = 30 * job["attempts"] if job["attempts"] < MAX_ATTEMPTS else None
             self.db.finish_job(job["id"], f"{type(exc).__name__}: {exc}", retry_in=retry)
             if retry is None and project:
@@ -916,12 +938,15 @@ class Worker:
         self.db.audit("webhook", f"reply_{outcome}", f"{project['slug']} #{job['ref']} {len(ids)} findings")
         return ""
 
+    def _poll_project(self, project: dict[str, Any], job: dict[str, Any]) -> str:
+        return f"queued {self.poll_project(project, manual=True)} for review"
+
     def _sync_issues(self, project: dict[str, Any], job: dict[str, Any]) -> str:
         cfg = project_config(self.root, project)
         items = issue_adapter(project).fetch_issues(TopicClassifier(cfg.topic_rules), state="all", limit=200)
         with StoreBundle(cfg) as bundle:
             n = bundle.forums.upsert_many(items)
-        return f"synced {n} issues"
+        return f"synced {n} issues into memory only; use Poll now to queue open ones for review"
 
     # ---- publishing -----------------------------------------------------------------
     def _publish(self, item: dict[str, Any]) -> None:

@@ -105,7 +105,8 @@ class FakeAdapter:
     def list_open_prs(self, limit=100):
         return self.open_prs
 
-    def fetch_issues(self, classifier, *, state="all", limit=50):
+    def fetch_issues(self, classifier, *, state="all", limit=50, **filters):
+        self.issue_filters = filters
         return self.open_issues
 
 
@@ -1330,14 +1331,24 @@ def test_job_detail_has_log_lines_and_failure_traceback(web: Harness) -> None:
     assert any(m.startswith("fetched PR 7") for m in msgs)
 
     def boom(*a: Any, **k: Any):
-        raise RuntimeError("forge down")
+        raise ValueError("forge bug")
 
     web.adapter.fetch_submission = boom  # type: ignore[attr-defined]
     web.hook(p, "pull_request", pr_payload(8), "d2")
     web.drain()
     bad = web.db.one("SELECT id FROM jobs WHERE ref='8'")["id"]
     logs = web.req("GET", f"/api/jobs/{bad}")[1]["logs"]
-    assert any("forge down" in l["msg"] and "Traceback" in l["msg"] and l["level"] == "WARNING" for l in logs)
+    assert any("forge bug" in l["msg"] and "Traceback" in l["msg"] and l["level"] == "WARNING" for l in logs)
+
+    def down(*a: Any, **k: Any):
+        raise RuntimeError("forge down")
+
+    web.adapter.fetch_submission = down  # type: ignore[attr-defined]
+    web.hook(p, "pull_request", pr_payload(9), "d3")
+    web.drain()
+    down_id = web.db.one("SELECT id FROM jobs WHERE ref='9'")["id"]
+    logs = web.req("GET", f"/api/jobs/{down_id}")[1]["logs"]
+    assert any("forge down" in l["msg"] and "Traceback" not in l["msg"] for l in logs)
     assert web.req("GET", "/api/jobs/999999")[0] == 404
     # logs go with their job when old jobs are purged
     web.db.x("UPDATE jobs SET finished_at='2000-01-01T00:00:00+00:00' WHERE id=?", (jid,))
@@ -2365,6 +2376,51 @@ def test_polling_baselines_then_reviews_new_and_updated_prs_and_new_issues(web: 
     assert web.worker.poll_project(project) == 0
     jobs = web.db.q("SELECT kind, ref FROM jobs ORDER BY id")
     assert [(j["kind"], j["ref"]) for j in jobs] == [("review_pr", "2"), ("triage_issue", "51"), ("review_pr", "1")]
+
+
+def test_bugzilla_polling_triages_existing_matches_in_batches_without_a_baseline(web: Harness) -> None:
+    from rrm.models import ForumItem
+    status, p = web.req("POST", "/api/projects", {
+        "slug": "bz", "name": "Bz", "forge": "bugzilla", "repo": "Samba 4.1 and newer", "host": "https://bugzilla.example.org",
+        "policy": {"poll_minutes": 5, "poll_batch": 2, "triage_statuses": ["new", "unconfirmed"], "triage_assignees": ["qa@example.org"]}})
+    assert status == 200, p
+    assert p["policy"]["triage_statuses"] == ["NEW", "UNCONFIRMED"]
+    project = web.db.get_project(p["id"])
+    web.adapter.open_issues = [ForumItem("bugzilla_issue", str(n), f"Bug {n}", "bob", "open", "2026-12-01", "2026-12-01") for n in (13, 12, 11)]
+    assert web.worker.poll_project(project) == 2  # a filter asks for the backlog: no baseline, capped by poll_batch
+    assert web.adapter.issue_filters == {"statuses": ["NEW", "UNCONFIRMED"], "assignees": ["qa@example.org"]}
+    assert web.worker.poll_project(project) == 1  # the remaining match, nothing twice
+    assert web.worker.poll_project(project) == 0
+    assert [j["ref"] for j in web.db.q("SELECT ref FROM jobs WHERE kind='triage_issue' ORDER BY id")] == ["13", "12", "11"]
+    job = web.db.enqueue_job(p["id"], "poll_project")
+    web.drain()
+    assert web.db.one("SELECT status, error FROM jobs WHERE id=?", (job,))["error"] == "queued 0 for review"
+
+
+def test_poll_still_triages_issues_when_the_forge_has_pull_requests_disabled(web: Harness) -> None:
+    import urllib.error
+    from rrm.models import ForumItem
+    p = make_project(web)
+
+    def no_pulls(limit=100):
+        raise urllib.error.HTTPError("https://forge/pulls", 404, "Not Found", None, None)
+
+    web.adapter.list_open_prs = no_pulls
+    web.adapter.open_issues = [ForumItem("github_issue", "7", "Bug 7", "bob", "open", "2026-12-01", "2026-12-01")]
+    assert web.worker.poll_project(web.db.get_project(p["id"]), manual=True) == 1
+
+
+def test_poll_now_triages_issues_that_were_already_open_up_to_the_batch(web: Harness) -> None:
+    from rrm.models import ForumItem
+    p = make_project(web, poll_batch=2)
+    web.adapter.open_issues = [ForumItem("github_issue", str(n), f"Bug {n}", "bob", "open", "2026-12-01", "2026-12-01") for n in (3, 2, 1)]
+    web.req("POST", f"/api/projects/{p['id']}/poll")
+    web.drain()
+    assert [j["ref"] for j in web.db.q("SELECT ref FROM jobs WHERE kind='triage_issue' ORDER BY id")] == ["3", "2"]
+    assert web.db.one("SELECT error FROM jobs WHERE kind='poll_project'")["error"] == "queued 2 for review"
+    project = web.db.get_project(p["id"])
+    assert web.worker.poll_project(project) == 1  # the next poll is not a baseline: it takes the one left over
+    assert web.worker.poll_project(project) == 0
 
 
 def test_polling_does_not_review_a_pr_a_webhook_already_handled(web: Harness) -> None:
@@ -3567,6 +3623,88 @@ def test_workflow_shows_stage_counts_and_what_needs_the_user(web: Harness) -> No
     assert len(needs) == 2 and needs[0]["why"][-1] == "overdue" and needs[1]["why"] == ["unassigned"]  # urgent first
 
 
+def test_project_reports_live_workers(web: Harness) -> None:
+    url = f"/api/projects/{make_project(web)['id']}"
+    assert web.req("GET", url)[1]["worker_running"] is False
+    web.worker._threads.append(threading.current_thread())
+    assert web.req("GET", url)[1]["worker_running"] is True
+
+
+def test_bugzilla_products_and_connection_use_only_the_selected_server_key(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from urllib.parse import parse_qs, urlsplit
+
+    from test_forges_rest import MockForge
+
+    monkeypatch.setenv("BUGZILLA_API_KEY", "not-for-web")
+    mock = MockForge()
+    try:
+        url = "/api/bugzilla/products"
+        name = "Samba 4.1 and newer"
+        for base in ("/rest", "/other/rest"):
+            mock.responses.update({("GET", base + "/version"): {"version": "5.2"},
+                                   ("GET", base + "/parameters"): {"parameters": {"defaultpriority": "P3"}},
+                                   ("GET", base + "/product"): {"products": [{"name": name}]},
+                                   ("GET", base + "/bug"): {"bugs": []}})
+        body = {"host": mock.url}
+        assert web.req("POST", url, body) == (200, {"products": [name]})
+        assert "X-Bugzilla-Api-Key" not in mock.requests[-1]["headers"]
+        slot = {"host": mock.url, "repo": name, "forge": "bugzilla"}
+        _, p = web.req("POST", "/api/projects", {**slot, "slug": "bz", "token": "primary-key"})
+        project = f"/api/projects/{p['id']}"
+        body["project_id"] = p["id"]
+        for fields, key in (({"host": mock.url + "/"}, "primary-key"), ({"token": "entered-key"}, "entered-key"),
+                            ({"tracker": True}, None), ({"host": mock.url + "/other"}, None)):
+            assert web.req("POST", url, {**body, **fields}) == (200, {"products": [name]})
+            assert mock.requests[-1]["headers"].get("X-Bugzilla-Api-Key") == key
+        assert web.req("POST", project + "/test")[1]["ok"] is True
+        assert parse_qs(urlsplit(mock.requests[-1]["path"]).query)["product"] == [name]
+        assert web.req("PUT", project, {"repo": "wrong"})[1]["has_token"]
+        result = web.req("POST", project + "/test")[1]
+        assert result["ok"] is False and "wrong" in result["message"]
+        assert not web.req("PUT", project, {"host": mock.url + "/other"})[1]["has_token"]
+
+        monkeypatch.setenv("RRM_TRACKER_KEY", "tracker-key")
+        _, split = web.req("POST", "/api/projects", {"slug": "split", "forge": "github", "repo": "a/b", "host": mock.url,
+                                                      "token": "github-key", "tracker": {**slot, "token": "env:RRM_TRACKER_KEY"}})
+        body["project_id"] = split["id"]
+        project = f"/api/projects/{split['id']}"
+        assert web.req("POST", url, body)[0] == 200 and "X-Bugzilla-Api-Key" not in mock.requests[-1]["headers"]
+        assert web.req("POST", url, {**body, "tracker": True})[0] == 200
+        assert mock.requests[-1]["headers"]["X-Bugzilla-Api-Key"] == "tracker-key"
+        web.req("PUT", project, {"name": "Split"})
+        monkeypatch.setenv("RRM_TRACKER_KEY", "rotated-key")
+        assert web.req("POST", project + "/test")[1]["ok"] is True
+        assert mock.requests[-1]["headers"]["X-Bugzilla-Api-Key"] == "rotated-key"
+        mock.responses["GET", "/rest/product"] = {"error": True, "code": 306, "message": "invalid key rotated-key"}
+        status, err = web.req("POST", url, {**body, "tracker": True})
+        assert status == 502 and "rotated-key" not in err["error"]
+        result = web.req("POST", project + "/test")[1]
+        assert result["ok"] is False and "rotated-key" not in result["message"]
+        assert not web.req("PUT", project, {"tracker": {**slot, "host": mock.url + "/other"}})[1]["tracker"]["has_token"]
+    finally:
+        mock.srv.shutdown()
+
+
+def test_bugzilla_product_discovery_rejects_bad_urls_and_requires_project_admin(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm.forges import BugzillaForgeAdapter
+
+    url = "/api/bugzilla/products"
+    body = {"host": "https://bugs.example.org"}
+    monkeypatch.setattr(BugzillaForgeAdapter, "bugzilla_products", lambda self: ["Fedora"])
+    for host in ("", "file:///etc/passwd", "http://169.254.169.254/", "https://user:secret@example.org", "https://x/?key=secret"):
+        status, err = web.req("POST", url, {"host": host})
+        assert status == 400 and "secret" not in err["error"]
+    for fields in ({"project_id": True}, {"tracker": "false"}, {"token": "env:BUGZILLA_API_KEY"}):
+        assert web.req("POST", url, {**body, **fields})[0] == 400
+    p = make_project(web)
+    web.db.create_user("carol", "correct horse", "viewer")
+    assert web.req("PUT", f"/api/projects/{p['id']}/members", {"username": "carol", "role": "admin"})[0] == 200
+    _login_as_existing(web, "carol")
+    assert web.req("POST", url, body)[0] == 403
+    assert web.req("POST", url, {**body, "project_id": p["id"] + 1})[0] == 403
+    assert web.req("POST", url, {**body, "project_id": p["id"]}) == (200, {"products": ["Fedora"]})
+    assert web.req("PUT", f"/api/projects/{p['id']}", {"token": "env:BUGZILLA_API_KEY"})[0] == 403
+
 def test_bugzilla_project_validation_and_webhook(web: Harness) -> None:
     body = {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": "https://bugzilla.example.org"}
     assert web.req("POST", "/api/projects", {**body, "host": ""})[0] == 400  # the server URL is required
@@ -3621,6 +3759,26 @@ def test_bugzilla_bug_is_triaged_over_rest_and_published_as_a_comment(web: Harne
         assert ("POST", "/rest/bug/12/comment") in [(m, path.split("?")[0]) for m, path, _ in mock.sent()]
     finally:
         mock.srv.shutdown()
+
+
+def test_moving_the_project_home_to_the_tracker_slot_keeps_its_token_and_only_for_the_same_server(web: Harness) -> None:
+    # Issues and PRs on one forge (Codeberg), then PRs move to GitHub: the Codeberg token follows the project's home.
+    s, p = web.req("POST", "/api/projects", {"slug": "ipa", "name": "IPA", "forge": "forgejo", "host": "https://codeberg.org",
+                                             "repo": "freeipa/freeipa", "token": "codeberg-key"})
+    assert s == 200, p
+    home = {"forge": "forgejo", "host": "https://codeberg.org", "repo": "freeipa/freeipa", "token": ""}
+    s, p = web.req("PUT", f"/api/projects/{p['id']}", {"forge": "github", "host": "", "repo": "freeipa/freeipa", "tracker": home})
+    assert s == 200, p
+    row = web.db.get_project(p["id"])
+    assert (row["forge"], row["token"]) == ("github", "") and row["tracker"]["token"] == "codeberg-key"
+    # and back: the tracker's token returns to the project's own slot
+    s, p = web.req("PUT", f"/api/projects/{p['id']}", {**home, "tracker": None})
+    row = web.db.get_project(p["id"])
+    assert s == 200 and row["token"] == "codeberg-key" and row["tracker"] is None
+    # a different server never inherits it
+    s, p = web.req("PUT", f"/api/projects/{p['id']}", {"forge": "github", "host": "", "repo": "freeipa/freeipa",
+                                                       "tracker": {**home, "host": "https://git.example.org"}})
+    assert s == 200 and web.db.get_project(p["id"])["tracker"]["token"] == ""
 
 
 def test_split_project_reads_issues_from_the_tracker_and_keeps_prs_on_the_pr_forge(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:

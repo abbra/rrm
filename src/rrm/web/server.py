@@ -25,12 +25,12 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from ..storage.sync import StoreBundle
 from . import mail, needinfo, openapi, releasenotes, sarif, workflow
-from ..forges import ForgeUnsupported, format_review_markdown
+from ..forges import BugzillaForgeAdapter, ForgeUnsupported, format_review_markdown
 from ..models import ReviewFinding, ReviewRecord
 from ..topics import TopicClassifier
 from . import totp, webauthn
 from .budget import cost as budget_cost, priced as budget_priced
-from .db import OUTBOX_STATUSES, ROLES, WebDB, now_iso
+from .db import OUTBOX_STATUSES, ROLES, WebDB, now_iso, same_forge, validate_bugzilla_host
 from . import scim
 from .ldapauth import LDAP, LDAPDenied, LDAPError
 from .oidc import OIDC, OIDCError, STATE_TTL
@@ -267,15 +267,17 @@ class App:
         r("POST", "/api/needinfo/notes/delete", self.needinfo_notes_delete)
         r("GET", "/api/projects", lambda c: {"items": [self.project_public(p, reveal=self._can(c, p["id"], "admin")) for p in self.db.list_projects()]})
         r("POST", "/api/projects", self.project_create)
+        r("POST", "/api/bugzilla/products", self.bugzilla_products)
         r("POST", "/api/projects/import", self.project_import)
         r("GET", r"/api/projects/(\d+)/export", self.project_export)
         r("POST", r"/api/projects/(\d+)/erase", self.project_erase)
         r("POST", r"/api/projects/(\d+)/webhook", self.project_register_webhook)
-        r("GET", r"/api/projects/(\d+)", lambda c, pid: self.project_public(self._project(pid), reveal=self._can(c, int(pid), "admin")))
+        r("GET", r"/api/projects/(\d+)", self.project_get)
         r("PUT", r"/api/projects/(\d+)", self.project_update)
         r("DELETE", r"/api/projects/(\d+)", self.project_delete)
         r("POST", r"/api/projects/(\d+)/test", self.project_test)
         r("POST", r"/api/projects/(\d+)/sync", self.project_sync)
+        r("POST", r"/api/projects/(\d+)/poll", self.project_poll)
         r("POST", r"/api/projects/(\d+)/enqueue", self.project_enqueue)
         r("POST", r"/api/projects/(\d+)/redeliver-selected", self.redeliver_selected)
         r("POST", r"/api/projects/(\d+)/redeliver-all", self.redeliver_all)
@@ -1201,9 +1203,19 @@ class App:
         return {"removed": counts}
 
     # ---- projects ---------------------------------------------------------------------
+    def project_get(self, c: "Request", pid: str) -> dict[str, Any]:
+        out = self.project_public(self._project(pid), reveal=self._can(c, int(pid), "admin"))
+        out["worker_running"] = self.worker is not None and any(t.is_alive() for t in self.worker._threads)
+        return out
+
     def _write_project(self, c: "Request", pid: int | None) -> dict[str, Any]:
+        data = c.json()
+        if not _is_admin(c):
+            for slot in (data, data.get("tracker") or {}):
+                if str(slot.get("token", "")).startswith(("env:", "file:")):
+                    raise ApiError(403, "only a global admin can set a server-side token reference")
         try:
-            new_id = self.db.save_project(c.json(), pid)
+            new_id = self.db.save_project(data, pid)
         except ValueError as exc:
             raise ApiError(400, str(exc)) from None
         p = self.db.get_project(new_id)
@@ -1286,6 +1298,25 @@ class App:
         self.db.audit(c.user["username"], "project_delete", p["slug"])
         return {"ok": True}
 
+    def bugzilla_products(self, c: "Request") -> dict[str, Any]:
+        b = c.json()
+        host, token = b.get("host", ""), b.get("token", "")
+        pid, tracker = b.get("project_id"), b.get("tracker", False)
+        if not isinstance(host, str) or not isinstance(token, str) or not isinstance(tracker, bool):
+            raise ApiError(400, "expected a Bugzilla URL, an optional API key and a boolean tracker flag")
+        host, token = host.strip(), token.strip()
+        if token.startswith(("env:", "file:")):
+            raise ApiError(400, "save the token reference before loading products")
+        if pid is not None:
+            if not isinstance(pid, int) or isinstance(pid, bool) or not 0 < pid < 2**63:
+                raise ApiError(400, "project_id must be a positive integer")
+            p = self._project(str(pid))
+            slot = p["tracker"] if tracker else p
+            if not token and slot and same_forge(slot, "bugzilla", host):
+                token = slot["token"]
+        adapter = BugzillaForgeAdapter(host=host, token=token, use_cli=False)
+        return {"products": _bugzilla_products(adapter)}
+
     def project_test(self, c: "Request", pid: str) -> dict[str, Any]:
         p = self._project(pid)
         tv = issue_view(p)
@@ -1293,10 +1324,20 @@ class App:
             if p["forge"] in ("gerrit", "azure") and not p["tracker"]:  # review-only forges: check the change/PR listing instead
                 n = len(project_adapter(p).list_open_prs(1))
                 return {"ok": True, "message": f"Connected to {p['forge']}:{p['repo']} ({n} sample open review fetched)"}
-            items = issue_adapter(p).fetch_issues(TopicClassifier(), state="open", limit=1)
+            if tv["forge"] == "bugzilla":
+                bz = BugzillaForgeAdapter(host=tv["host"], repo=tv["repo"], token=tv["token"], use_cli=False)
+                if tv["repo"] not in _bugzilla_products(bz):
+                    return {"ok": False, "message": f"Bugzilla product '{tv['repo']}' is not available. Choose a product from the server."}
+                items = bz.fetch_issues(TopicClassifier(), state="open", limit=1)
+            else:
+                items = issue_adapter(p).fetch_issues(TopicClassifier(), state="open", limit=1)
+        except ApiError as exc:
+            return {"ok": False, "message": exc.message}
         except ForgeUnsupported as exc:  # reachable and authenticated; only the issue API is gone
             return {"ok": True, "message": f"Connected to {tv['forge']}:{tv['repo']}, but {exc}"}
-        except Exception as exc:  # report any connectivity/auth problem to the admin verbatim
+        except Exception as exc:
+            if tv["forge"] == "bugzilla":
+                return {"ok": False, "message": "Could not read bugs from Bugzilla. Check the server URL and API key."}
             return {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
         return {"ok": True, "message": f"Connected to {tv['forge']}:{tv['repo']} ({len(items)} sample issue fetched)"}
 
@@ -1304,6 +1345,11 @@ class App:
         p = self._project(pid)
         self.db.audit(c.user["username"], "project_sync", p["slug"])
         return {"job_id": self.db.enqueue_job(p["id"], "sync_issues")}
+
+    def project_poll(self, c: "Request", pid: str) -> dict[str, Any]:
+        p = self._project(pid)
+        self.db.audit(c.user["username"], "project_poll", p["slug"])
+        return {"job_id": self.db.enqueue_job(p["id"], "poll_project")}
 
     def project_enqueue(self, c: "Request", pid: str) -> dict[str, Any]:
         p, b = self._project(pid), c.json()
@@ -1435,6 +1481,9 @@ class App:
         """A project role can lift the global one, except for deleting a project and creating one."""
         if c.method == "DELETE" and re.fullmatch(r"/api/projects/\d+", c.path):
             return False
+        if c.path == "/api/bugzilla/products":
+            pid = c.json().get("project_id")
+            return isinstance(pid, int) and not isinstance(pid, bool) and self._can(c, pid, need)
         if c.path == "/api/outbox/bulk":  # each item is checked in the handler
             return any(ROLES.index(r) >= ROLES.index(need) for r in self.db.member_roles(c.user["id"]).values())
         pid = self.path_project(c.path)
@@ -1484,7 +1533,10 @@ class App:
     def project_memory(self, c: "Request", pid: str) -> dict[str, Any]:
         p = self._project(pid)
         with StoreBundle(project_config(self.root, p)) as bundle:
+            issues = bundle.forums.search(c.query.get("q", ""), limit=_int(c.query.get("limit"), 50, 1, 200))
             return {"stats": bundle.summary_stats(),
+                    "issues": [{"id": i.external_id, "title": i.title, "status": i.status, "author": i.author,
+                                "updated_at": i.updated_at, "url": i.url, "labels": i.labels} for i in issues],
                     "contributors": [{"name": x.display_name, "email": x.primary_email,
                                       "total_submissions": x.total_submissions, "total_findings": x.total_findings,
                                       "expertise": x.expertise_topics} for x in bundle.contributors.list_contributors()]}
@@ -1964,6 +2016,17 @@ class App:
         self.db.audit(c.user["username"], "webhook_redeliver_selected",
                       f"{p['slug']}: " + ", ".join(f"{k}={v}" for k, v in out.items()))
         return out
+
+
+def _bugzilla_products(adapter: BugzillaForgeAdapter) -> list[str]:
+    try:
+        validate_bugzilla_host(adapter.host)
+    except ValueError as exc:
+        raise ApiError(400, str(exc)) from None
+    try:
+        return adapter.bugzilla_products()
+    except RuntimeError as exc:
+        raise ApiError(502, str(exc)) from None
 
 
 def _dry(c: "Request") -> bool:
