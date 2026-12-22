@@ -1,0 +1,152 @@
+#!/bin/sh
+# Install rrm on a FreeIPA-enrolled host and wire it to the realm:
+#   - LDAP sign-in against the IPA server (ldaps, the realm's CA), roles from IPA groups rrm-admins / rrm-approvers / rrm-viewers
+#   - a certificate for the web server from the IPA CA, requested and renewed by certmonger
+#   - a systemd unit (rrm-web.service) running as the `rrm` user, HTTPS on --port
+# Run as root on an enrolled host, with an admin ticket (`kinit admin`) unless --skip-ipa. Safe to run again.
+# --dry-run prints what would change; --root DIR puts every file under DIR (tests, staging); nothing here installs packages.
+set -eu
+
+usage() {
+  cat <<USAGE
+Usage: rrm-ipa-install [options]
+  --source DIR        pip-install rrm from DIR into /opt/rrm (default: use --rrm-bin as is)
+  --rrm-bin PATH      rrm executable (default /opt/rrm/bin/rrm, or /usr/local/bin/rrm)
+  --fqdn NAME         name of this host and of the web service (default: hostname -f)
+  --port N            HTTPS port (default 8443)
+  --admin-user UID    IPA user to add to rrm-admins (repeatable)
+  --group-prefix P    IPA group names are <P>admins, <P>approvers, <P>viewers (default rrm-)
+  --firewall          open the port in firewalld
+  --skip-ipa          no ipa/ipa-getcert calls (groups, service and certificate are done by someone else; --tls-cert/--tls-key needed)
+  --tls-cert F --tls-key F   use this certificate instead of requesting one
+  --extra-args "..."  more options for 'rrm web serve'
+  --dry-run  --root DIR  -h
+USAGE
+}
+DRY=0 ROOT="" SRC="" BIN="" FQDN="" PORT=8443 ADMINS="" PFX=rrm- FW=0 SKIPIPA=0 CERT="" KEY="" EXTRA=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --source) SRC=$2; shift 2;; --rrm-bin) BIN=$2; shift 2;; --fqdn) FQDN=$2; shift 2;; --port) PORT=$2; shift 2;;
+    --admin-user) ADMINS="$ADMINS $2"; shift 2;; --group-prefix) PFX=$2; shift 2;; 
+    --firewall) FW=1; shift;; --skip-ipa) SKIPIPA=1; shift;; --tls-cert) CERT=$2; shift 2;; --tls-key) KEY=$2; shift 2;;
+    --extra-args) EXTRA=$2; shift 2;; --dry-run) DRY=1; shift;; --root) ROOT=$2; shift 2;; -h|--help) usage; exit 0;;
+    *) echo "unknown option: $1" >&2; usage >&2; exit 2;;
+  esac
+done
+die() { echo "rrm-ipa-install: $*" >&2; exit 1; }
+say() { echo "==> $*"; }
+run() { if [ $DRY = 1 ]; then echo "+ $*"; else "$@"; fi; }
+case $PORT in ''|*[!0-9]*) die "--port must be a number";; esac
+[ "$SKIPIPA" = 0 ] || { [ -n "$CERT" ] && [ -n "$KEY" ]; } || die "--skip-ipa needs --tls-cert and --tls-key"
+[ -z "$CERT$KEY" ] || { [ -n "$CERT" ] && [ -n "$KEY" ]; } || die "--tls-cert and --tls-key go together"
+[ $DRY = 1 ] || [ -n "$ROOT" ] || [ "$(id -u)" = 0 ] || die "run as root (or use --dry-run)"
+
+# ---- what the realm says (the client's own config; nothing is guessed) -------------------------
+IPACONF=$ROOT/etc/ipa/default.conf
+[ -r "$IPACONF" ] || die "$IPACONF not found: enrol this host first (ipa-client-install)"
+conf() { sed -n "s/^$1[[:space:]]*=[[:space:]]*//p" "$IPACONF" | head -1; }
+REALM=$(conf realm); BASEDN=$(conf basedn); SERVER=$(conf host)
+[ -n "$REALM" ] && [ -n "$BASEDN" ] && [ -n "$SERVER" ] || die "realm, basedn or IPA server missing in $IPACONF"
+[ -n "$FQDN" ] || FQDN=$(hostname -f)
+CA=/etc/ipa/ca.crt
+[ -r "$ROOT$CA" ] || die "$CA not found"
+if [ -z "$BIN" ]; then
+  if [ -n "$SRC" ]; then BIN=/opt/rrm/bin/rrm; else BIN=$(command -v rrm || echo /usr/local/bin/rrm); fi
+fi
+say "realm $REALM, IPA server $SERVER, base DN $BASEDN, this host $FQDN"
+
+# ---- software and account ----------------------------------------------------------------------
+if [ -n "$SRC" ]; then
+  say "installing rrm from $SRC into /opt/rrm"
+  run python3 -m venv "$ROOT/opt/rrm"
+  run "$ROOT/opt/rrm/bin/pip" install --quiet --upgrade "$SRC"
+fi
+if ! getent passwd rrm >/dev/null 2>&1; then
+  say "creating the rrm user"
+  run useradd --system --home-dir /var/lib/rrm --shell /sbin/nologin rrm
+fi
+
+# ---- IPA: groups, service, certificate ---------------------------------------------------------
+if [ $SKIPIPA = 0 ]; then
+  [ $DRY = 1 ] || klist -s 2>/dev/null || die "no Kerberos ticket: run 'kinit admin' first (or --skip-ipa)"
+  for g in admins approvers viewers; do
+    name=$PFX$g
+    if [ $DRY = 0 ] && ipa group-show "$name" >/dev/null 2>&1; then say "group $name exists"; else
+      say "creating group $name"; run ipa group-add "$name" --desc "rrm $g"; fi
+  done
+  for u in $ADMINS; do
+    say "adding $u to ${PFX}admins"
+    # a user that is already a member is reported as an error by ipa; that is fine
+    if [ $DRY = 1 ]; then echo "+ ipa group-add-member ${PFX}admins --users=$u"; else ipa group-add-member "${PFX}admins" --users="$u" >/dev/null || true; fi
+  done
+  if [ -z "$CERT" ]; then
+    if [ $DRY = 0 ] && ipa service-show "HTTP/$FQDN" >/dev/null 2>&1; then say "service HTTP/$FQDN exists"; else
+      say "creating service HTTP/$FQDN"; run ipa service-add "HTTP/$FQDN"; fi
+    CERT=/etc/rrm/tls/server.crt KEY=/etc/rrm/tls/server.key
+    run mkdir -p "$ROOT/etc/rrm/tls"
+    run chmod 0750 "$ROOT/etc/rrm/tls"
+    run chgrp rrm "$ROOT/etc/rrm/tls"
+    if [ $DRY = 0 ] && getcert list -f "$CERT" >/dev/null 2>&1; then say "certmonger already tracks $CERT"; else
+      say "requesting the certificate from the IPA CA"
+      run ipa-getcert request -f "$CERT" -k "$KEY" -K "HTTP/$FQDN" -N "CN=$FQDN" -D "$FQDN" -o rrm -O rrm -m 0600 -M 0644 \
+        -C "systemctl try-restart rrm-web.service" -w
+    fi
+  fi
+fi
+
+# ---- configuration -----------------------------------------------------------------------------
+ENVF=$ROOT/etc/rrm/rrm.env
+UNIT=$ROOT/etc/systemd/system/rrm-web.service
+GRP=cn=groups,cn=accounts,$BASEDN
+ROLEMAP="cn=${PFX}admins,$GRP=admin;cn=${PFX}approvers,$GRP=approver;cn=${PFX}viewers,$GRP=viewer"
+say "writing $ENVF and $UNIT"
+if [ $DRY = 1 ]; then
+  echo "+ write $ENVF (break-glass admin password, mode 0600)"
+else
+  mkdir -p "$ROOT/etc/rrm" "$ROOT/etc/systemd/system"
+  if [ ! -e "$ENVF" ]; then
+    ( umask 077; printf 'RRM_ADMIN_PASSWORD=%s\n' "$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')" > "$ENVF" )
+    echo "    break-glass local admin 'rrm-admin' created; its password is in $ENVF (used on first start only)"
+  fi
+fi
+# IPA users in none of the groups sign in as viewers (rrm's --ldap-default-role default)
+UNITTXT="[Unit]
+Description=rrm web admin and webhook backend (FreeIPA realm $REALM)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=rrm
+EnvironmentFile=$ENVF
+ExecStart=$BIN --data-dir /var/lib/rrm web serve --host 0.0.0.0 --port $PORT --tls-cert $CERT --tls-key $KEY \\
+  --public-url https://$FQDN:$PORT --admin-user rrm-admin \\
+  --ldap-url ldaps://$SERVER --ldap-user-dn uid={user},cn=users,cn=accounts,$BASEDN --ldap-ca-file $CA \\
+  --ldap-role-map '$ROLEMAP' $EXTRA
+StateDirectory=rrm
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+"
+if [ $DRY = 1 ]; then echo "+ write $UNIT:"; printf '%s' "$UNITTXT" | sed 's/^/    /'; else printf '%s' "$UNITTXT" > "$UNIT"; fi
+
+if [ $FW = 1 ]; then
+  say "opening $PORT/tcp"
+  run firewall-cmd --permanent --add-port="$PORT/tcp"
+  run firewall-cmd --reload
+fi
+run systemctl daemon-reload
+run systemctl enable --now rrm-web.service
+
+cat <<DONE
+
+Done. Next:
+  1. Sign in at https://$FQDN:$PORT/ with an IPA user in the group ${PFX}admins (add one: ipa group-add-member ${PFX}admins --users=NAME).
+  2. Create projects: rrm web provision --help (needs an admin API token). Forge setup: docs/WEB.md.
+  3. Webhooks from your forge must reach https://$FQDN:$PORT/hooks/<slug>; the certificate is signed by the IPA CA, so a forge
+     outside the realm will not trust it: put a proxy with a public certificate in front, or use polling (policy poll_minutes).
+DONE

@@ -311,6 +311,19 @@ rrm web provision --forge gitlab --org infra --host https://gitlab.example.org -
 
 The permission lists follow the forges' documentation and the calls rrm makes; they were not checked against live forges, and listing and creating were tested against a mock forge only.
 
+## Running with FreeIPA
+
+`deploy/freeipa/rrm-ipa-install` sets rrm up on a host enrolled in a FreeIPA realm (`ipa-client-install` done, `kinit admin` valid). It reads realm, base DN and IPA server from `/etc/ipa/default.conf` and then:
+
+- creates the IPA groups `rrm-admins`, `rrm-approvers`, `rrm-viewers` (`--group-prefix` changes the names; `--admin-user UID`, repeatable, adds members to the first);
+- creates the service `HTTP/<fqdn>` and asks the IPA CA, through certmonger (`ipa-getcert`), for the web server's certificate; certmonger renews it and restarts `rrm-web` (`--tls-cert/--tls-key` use your own instead; `--skip-ipa` makes no IPA calls at all);
+- creates the `rrm` user, optionally installs rrm from a source tree into `/opt/rrm` (`--source DIR`), and writes `/etc/systemd/system/rrm-web.service` with HTTPS on `--port` (8443), `--public-url`, and LDAP sign-in: `ldaps://<ipa server>`, user DN `uid={user},cn=users,cn=accounts,<basedn>`, CA `/etc/ipa/ca.crt`, and a role map from the three groups (users in none of them sign in as viewers);
+- writes `/etc/rrm/rrm.env` (mode 0600) with a random password for a local break-glass admin `rrm-admin`, created on first start, and enables the service (`--firewall` also opens the port).
+
+`--dry-run` prints every command and file instead; `--root DIR` puts the files under DIR. Running it again keeps what exists (groups, service, certificate, the password).
+
+Limits: it installs no packages, and it does not create or change IPA users. The certificate is signed by the realm's CA, so a forge outside the realm will not trust the webhook endpoint; put a proxy with a public certificate in front, or use polling. The tests run it against fake `ipa`/`ipa-getcert`/`systemctl` and check that `rrm web serve` parses the generated command line; it has not been run against a real realm unless noted otherwise here.
+
 ## Single sign-on (OpenID Connect)
 
 ```
