@@ -2931,6 +2931,22 @@ def test_sla_breach_alerts_once_and_process_stats_measure_decisions(web: Harness
     assert f'rrm_outbox_sla_breached{{project="{p["slug"]}"}} 1' in render(web.db, web.app.webhook_counts)
 
 
+def test_queue_link_and_counts_respect_project_and_search_across_pages(web: Harness) -> None:
+    pid = make_project(web)["id"]
+    first = web.db.add_outbox(pid, None, "issue_triage", "0", body="older item")
+    web.db.x("UPDATE outbox SET id=1000 WHERE id=?", (first,))
+    ids = [web.db.add_outbox(pid, None, "issue_triage", str(i), title="match", body="text") for i in range(5)]
+    web.db.add_outbox(pid, None, "issue_triage", "6", title="other", body="text")
+    web.req("POST", f"/api/outbox/{ids[1]}/assign", {"assignee": "admin"})
+    web.req("POST", f"/api/outbox/{ids[-1]}/drop")
+    path = f"/api/outbox?project_id={pid}&q=match&counts=1&status=pending&limit=2"
+    page = web.req("GET", f"{path}&item={ids[1]}")[1]
+    assert page["offset"] == 2 and [r["id"] for r in page["items"]] == [ids[1], ids[0]]
+    assert page["counts"] == {"pending": 4, "mine": 1, "failed": 0, "total": 5}
+    assert web.req("GET", f"{path}&assignee=me")[1]["counts"] == page["counts"]
+    assert web.req("GET", "/api/dashboard")[1]["mine"] == 1
+
+
 def test_saved_queue_filters_are_private_validated_and_upserted(web: Harness) -> None:
     f = {"status": "pending", "project": "3", "q": "auth", "assignee": "me"}
     assert web.req("POST", "/api/me/filters", {"name": "auth", "filter": f})[0] == 200
