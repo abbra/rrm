@@ -3773,6 +3773,11 @@ def test_bugzilla_unanswered_needinfo_gets_a_reminder_then_an_incomplete_close(w
 
         stages = lambda: [(i["ref"], i["who"], i["stage"]) for i in web.req("GET", "/api/needinfo")[1]["items"]]  # noqa: E731
         assert stages() == [("5", "bob@example.org", "waiting")]
+        api = lambda qs: web.req("GET", "/api/needinfo" + qs)  # noqa: E731
+        assert api(f"?project_id={p['id']}&who=BOB")[1]["total"] == 1 and api("?who=alice")[1]["total"] == 0
+        assert api(f"?project_id={p['id'] + 1}")[1]["total"] == 0 and api("?stage=reminded")[1]["items"] == []
+        assert api("?stage=reminded")[1]["counts"] == {"waiting": 1}  # counts ignore the state filter, so it can be changed
+        assert api("?project_id=x")[0] == 400
         assert web.worker.remind_needinfo() == 0  # too early
         web.db.x("UPDATE outbox SET published_at=? WHERE id=?", (ago(8), asked))
         assert web.worker.remind_needinfo() == 1 and web.worker.remind_needinfo() == 0  # one reminder per request

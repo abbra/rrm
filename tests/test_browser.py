@@ -396,3 +396,18 @@ def test_wizard_asks_for_escalation_quorum_and_stale_reminders(web: Harness, chr
     pol = web.req("GET", f"/api/projects/{made['id']}")[1]["policy"]
     assert (pol["escalate_to"], pol["escalate_after_hours"], pol["approvals_required"], pol["close_approvals_required"]) == (["eve"], 4, 2, 3)
     assert (pol["stale_days"], pol["stale_close_days"]) == (30, 14)
+
+
+def test_needinfo_dashboard_has_project_reporter_and_state_filters(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": "https://bugzilla.example.org"})
+    chrome.call("Page.navigate", url=f"{web.base}/#/needinfo?who=zed")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('.filters') !== null")
+    assert chrome.eval("[...document.querySelectorAll('.filters label')].map((l) => l.firstChild.textContent).join()") == "Project,State,Reporter"
+    assert chrome.eval("document.querySelector('.filters input[type=search]').value") == "zed"
+    assert "BZ" in chrome.eval("document.querySelector('.filters select').innerText")
+    assert "No open needinfo requests" in chrome.eval("document.querySelector('main, #main').innerText")
