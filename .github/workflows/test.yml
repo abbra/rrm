@@ -14,3 +14,16 @@ jobs:
       - run: pip install pytest .
       - run: node --check src/rrm/web/static/app.js
       - run: python -m pytest tests -q  # tests/test_browser.py runs on the runner's Chrome
+  # Builds each image and runs deploy/smoke.sh against it with the runner's podman. Containerfile.fedora is the Fedora base image;
+  # podman inside a Fedora container does not work here (nested overlay mounts fail), so the runner itself is Ubuntu.
+  container:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        containerfile: [deploy/Containerfile, deploy/Containerfile.fedora]
+    steps:
+      - uses: actions/checkout@v4
+      - run: podman --version
+      - run: ./deploy/smoke.sh
+        env:
+          CONTAINERFILE: ${{ matrix.containerfile }}

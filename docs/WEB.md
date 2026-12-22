@@ -325,7 +325,7 @@ For a server the forge cannot reach (no public webhook URL), set the policy `pol
 
 ## Container smoke test
 
-`deploy/smoke.sh` builds `deploy/Containerfile` (or the file named in `CONTAINERFILE`, e.g. `deploy/Containerfile.fedora`) with podman or docker, starts it, and checks `/healthz`, the admin login, project creation, a signed webhook and that `openssl` (needed for GitHub App signing) is in the image. It needs a container runtime and network for the base image, so it is not part of the pytest suite. When podman's Quadlet generator is installed it also checks that `deploy/quadlet/` generates `rrm.service`.
+`deploy/smoke.sh` builds `deploy/Containerfile` (or the file named in `CONTAINERFILE`, e.g. `deploy/Containerfile.fedora`) with podman or docker, starts it, and checks `/healthz`, the admin login, project creation, a signed webhook and that `openssl` (needed for GitHub App signing) is in the image. It needs a container runtime and network for the base image, so it is not part of the pytest suite. When podman's Quadlet generator is installed it also checks that `deploy/quadlet/` generates `rrm.service`. The GitHub workflow runs it for both Containerfiles on an Ubuntu runner (its podman has no Quadlet generator at that path, so the Quadlet check is skipped there; Fedora is covered by the Fedora base image only).
 
 ## Incremental re-review
 
