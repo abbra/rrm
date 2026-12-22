@@ -345,6 +345,15 @@ async function viewNeedinfo(q) {
     toast(`${r.queued} close(s) approved for publishing${r.skipped ? `, ${r.skipped} skipped` : ''}`, 'ok');
     await route();
   }, 'small');
+  const reassign = btn('Reassign selected…', async () => {
+    const items = picked(() => true);
+    if (!items.length) throw new Error('Select at least one request');
+    const who = (prompt(`Ask whom instead? Bugzilla login (e-mail) for ${items.length} bug(s):`) || '').trim();
+    if (!who) return;
+    const r = await api('POST', '/api/needinfo/reassign', { items, who });
+    toast(`${r.reassigned} reassigned${r.skipped ? `, ${r.skipped} skipped` : ''}${r.errors.length ? `, ${r.errors.length} refused: ${r.errors[0]}` : ''}`, r.errors.length ? 'error' : 'ok');
+    await route();
+  }, 'small');
   const drop = btn('Drop pending reminders', async () => {
     const items = picked((i) => i.stage !== 'waiting');
     if (!items.length) throw new Error('Select at least one request with a pending reminder or close proposal');
@@ -363,7 +372,7 @@ async function viewNeedinfo(q) {
     h('p', { class: 'muted' }, 'Bugzilla bugs where rrm asked the reporter for information and the flag is still set, oldest request first. A request disappears when the reporter answers or the bug is closed.'),
     filters,
     chipsOf.length > 0 && h('p', null, ...chipsOf.map((t) => h('span', { class: 'chip' }, t))),
-    admin && h('p', null, h('label', null, allBox, 'Select all'), ' ', remind, ' ', close, ' ', drop),
+    admin && h('p', null, h('label', null, allBox, 'Select all'), ' ', remind, ' ', close, ' ', reassign, ' ', drop),
     table([...(admin ? ['Select'] : []), 'Project', 'Bug', 'Reporter', 'Waiting', 'State', ''], d.items.map((i) => [
       ...(admin ? [pick(i)] : []),
       h('a', { href: `#/projects/${i.project_id}` }, i.project),

@@ -454,6 +454,19 @@ class Worker:
         self.db.audit(actor, "needinfo_close", f"{project['slug']} #{r['target_ref']}")
         return oid
 
+    def reassign_now(self, project: dict[str, Any], ref: str, who: str, actor: str) -> bool:
+        """Move the open needinfo flag of one bug to `who` and remember it as the requestee; False when there is no such request or it is already theirs."""
+        for r in needinfo_mod.open_requests(self.db, project, ref):
+            if r["who"] == who:
+                return False
+            issue_adapter(project).reassign_info(ref, r["who"], who)
+            detail = json.loads(r["detail_json"] or "{}")
+            detail["needinfo"], detail["reassigned_from"] = who, [*detail.get("reassigned_from", []), r["who"]]
+            self.db.x("UPDATE outbox SET detail_json=? WHERE id=?", (json.dumps(detail), r["id"]))
+            self.db.audit(actor, "needinfo_reassign", f"{project['slug']} #{ref} {r['who']} -> {who}")
+            return True
+        return False
+
     def close_now(self, project: dict[str, Any], ref: str, actor: str) -> int | None:
         """Queue a close proposal for one open request regardless of the schedule; None when a close or an unpublished reminder is still around."""
         for r in needinfo_mod.open_requests(self.db, project, ref):

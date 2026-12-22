@@ -258,6 +258,7 @@ class App:
         r("POST", "/api/needinfo/remind", self.needinfo_remind)
         r("POST", "/api/needinfo/drop", self.needinfo_drop)
         r("POST", "/api/needinfo/close", self.needinfo_close)
+        r("POST", "/api/needinfo/reassign", self.needinfo_reassign)
         r("GET", "/api/projects", lambda c: {"items": [self.project_public(p, reveal=self._can(c, p["id"], "admin")) for p in self.db.list_projects()]})
         r("POST", "/api/projects", self.project_create)
         r("POST", "/api/projects/import", self.project_import)
@@ -991,6 +992,29 @@ class App:
             self._decide(c, oid, "approve")
             queued += 1
         return {"queued": queued, "skipped": skipped}
+
+    def needinfo_reassign(self, c: "Request") -> dict[str, Any]:
+        """Hand the needinfo flag of the selected open requests to another person (a Bugzilla login) on the tracker."""
+        b = c.json()
+        items, who = b.get("items"), str(b.get("who", "")).strip()
+        if not isinstance(items, list) or not items or not all(isinstance(i, dict) and isinstance(i.get("project_id"), int) and isinstance(i.get("ref"), str) for i in items):
+            raise ApiError(400, "items must be a non-empty list of {project_id, ref}")
+        if not who or len(who) > 254 or any(ch.isspace() for ch in who):
+            raise ApiError(400, "who must be the login of the new requestee (no spaces)")
+        if not self.worker:
+            raise ApiError(409, "background worker is not running")
+        moved = skipped = 0
+        errors: list[str] = []
+        for i in items[:200]:
+            project = self.db.get_project(i["project_id"])
+            try:
+                ok = bool(project) and self.worker.reassign_now(project, i["ref"], who, c.user["username"])
+            except Exception as exc:  # the tracker refused (unknown login, no permission): report it, keep going
+                errors.append(f"#{i['ref']}: {type(exc).__name__}: {exc}")
+                continue
+            moved += ok
+            skipped += not ok
+        return {"reassigned": moved, "skipped": skipped, "errors": errors[:10]}
 
     def needinfo_drop(self, c: "Request") -> dict[str, Any]:
         """Drop the pending reminders and close proposals of the selected requests (the request goes back to waiting)."""
@@ -1777,7 +1801,7 @@ def required_role(method: str, path: str) -> str:
     """Least role allowed to call this endpoint: viewers read, approvers also decide on the outbox, admins do the rest."""
     if path in ("/api/session", "/api/password", "/api/logout") or path.startswith("/api/me/"):
         return "viewer"  # everyone manages their own account
-    if path.startswith(("/api/audit", "/api/channels", "/api/needinfo/export", "/api/needinfo/remind", "/api/needinfo/drop", "/api/needinfo/close")):
+    if path.startswith(("/api/audit", "/api/channels", "/api/needinfo/export", "/api/needinfo/remind", "/api/needinfo/drop", "/api/needinfo/close", "/api/needinfo/reassign")):
         return "admin"
     if method in ("GET", "HEAD"):
         return "viewer"

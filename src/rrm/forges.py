@@ -238,6 +238,9 @@ class ForgeAdapter:
         """Ask `who` for more information through the tracker's own mechanism (Bugzilla: a needinfo flag)."""
         raise ForgeUnsupported(f"{type(self).__name__} has no needinfo flag")
 
+    def reassign_info(self, issue_id: str, old: str, new: str) -> dict[str, Any]:
+        raise ForgeUnsupported(f"{type(self).__name__} has no needinfo flag")
+
     info_answered = clear_info = request_info
 
     # Webhook registration (REST only). Subclasses give the endpoint, the request body and the update verb.
@@ -1252,6 +1255,17 @@ class BugzillaForgeAdapter(ForgeAdapter):
         _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT",
                    payload={"flags": [{"name": "needinfo", "status": "?", "requestee": who, "new": True}]})
         return {"forge": "bugzilla", "via": "rest", "issue_id": issue_id, "needinfo": who}
+
+    def reassign_info(self, issue_id: str, old: str, new: str) -> dict[str, Any]:
+        """Move the open needinfo request of `old` to `new` in one update (no new flag when `new` already has one)."""
+        bugs = _http_json(self._issue_api(issue_id) + "?include_fields=flags", self._api_headers()).get("bugs") or []
+        flags = [f for f in (bugs[0].get("flags") or [] if bugs else []) if f.get("name") == "needinfo" and f.get("status") == "?"]
+        change = [{"id": f["id"], "status": "X"} for f in flags if f.get("requestee") == old]
+        if not any(f.get("requestee") == new for f in flags):
+            change.append({"name": "needinfo", "status": "?", "requestee": new, "new": True})
+        if change:
+            _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"flags": change})
+        return {"forge": "bugzilla", "issue_id": issue_id, "needinfo": new, "from": old}
 
     def info_answered(self, issue_id: str, who: str, since: str) -> bool:
         """True when `who` commented on the bug after the ISO time `since`."""
