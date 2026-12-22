@@ -1155,7 +1155,7 @@ function presetsPanel() {
     const c = { name: inp('text', p.name, { maxlength: 60 }), desc: inp('text', p.description, { maxlength: 200 }), provider: sel(PROVIDERS, p.llm.provider),
       model: inp('text', p.llm.model), baseUrl: inp('text', p.llm.base_url, { placeholder: 'provider default' }) };
     return h('div', { class: 'panel' }, h('h3', null, p.id ? `Edit preset ${p.name}` : 'New preset'),
-      h('div', { class: 'fields' }, field('Name', c.name, 'Renaming does not change projects that used the preset.'), field('Description', c.desc),
+      h('div', { class: 'fields' }, field('Name', c.name, p.id ? 'Renaming does not change projects that used the preset.' : ''), field('Description', c.desc),
         field('Provider', c.provider), field('Model', c.model), field('Base URL', c.baseUrl)),
       pe.model,
       h('div', { class: 'row' },
