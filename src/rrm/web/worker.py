@@ -49,6 +49,12 @@ def _utc(ts: str) -> datetime:
     return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
 
+def _remind_text(project: dict[str, Any], request: dict[str, Any], days: int) -> str:
+    """The reminder text of one needinfo request: its own message when an admin set one, else the project's."""
+    msg = json.loads(request["detail_json"] or "{}").get("remind_message") or project["policy"]["needinfo_remind_message"]
+    return msg.replace("{days}", str(days))
+
+
 class JobSkipped(Exception):
     """Job finished without producing output; the message is kept as a note."""
 
@@ -441,8 +447,7 @@ class Worker:
     def _queue_reminder(self, project: dict[str, Any], r: dict[str, Any], meta: dict[str, Any], actor: str) -> int:
         days = int((datetime.now(timezone.utc) - datetime.fromisoformat(r["published_at"])).total_seconds() / 86400)
         oid = self.db.add_outbox(project["id"], None, "issue_triage", r["target_ref"], title=meta["target_title"], url=meta["target_url"], verdict="needinfo_reminder",
-                                 body=project["policy"]["needinfo_remind_message"].replace("{days}", str(days)),
-                                 detail={"request": r["id"], "summary": f"No answer to the needinfo request for {days} days"})
+                                 body=_remind_text(project, r, days), detail={"request": r["id"], "summary": f"No answer to the needinfo request for {days} days"})
         self.db.audit(actor, "needinfo_reminder", f"{project['slug']} #{r['target_ref']}")
         return oid
 
@@ -453,6 +458,22 @@ class Worker:
                                  detail={"request": r["id"], "resolution": "INCOMPLETE", "summary": f"No answer {days} days after the reminder"})
         self.db.audit(actor, "needinfo_close", f"{project['slug']} #{r['target_ref']}")
         return oid
+
+    def set_remind_message(self, project: dict[str, Any], ref: str, message: str, actor: str) -> bool:
+        """Use `message` (empty: the project's) for the reminder of one open request, also in a reminder that is still pending."""
+        for r in needinfo_mod.open_requests(self.db, project, ref):
+            detail = json.loads(r["detail_json"] or "{}")
+            if message:
+                detail["remind_message"] = message
+            else:
+                detail.pop("remind_message", None)
+            self.db.x("UPDATE outbox SET detail_json=? WHERE id=?", (json.dumps(detail), r["id"]))
+            days = int((datetime.now(timezone.utc) - datetime.fromisoformat(r["published_at"])).total_seconds() / 86400)
+            self.db.x("UPDATE outbox SET body=?, edited=1 WHERE project_id=? AND kind='issue_triage' AND target_ref=? AND status='pending' AND verdict='needinfo_reminder' "
+                      "AND json_extract(detail_json, '$.request')=?", (_remind_text(project, {**r, "detail_json": json.dumps(detail)}, days), project["id"], ref, r["id"]))
+            self.db.audit(actor, "needinfo_message", f"{project['slug']} #{ref}")
+            return True
+        return False
 
     def reassign_now(self, project: dict[str, Any], ref: str, who: str, actor: str) -> bool:
         """Move the open needinfo flag of one bug to `who` and remember it as the requestee; False when there is no such request or it is already theirs."""

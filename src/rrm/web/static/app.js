@@ -354,6 +354,15 @@ async function viewNeedinfo(q) {
     toast(`${r.reassigned} reassigned${r.skipped ? `, ${r.skipped} skipped` : ''}${r.errors.length ? `, ${r.errors.length} refused: ${r.errors[0]}` : ''}`, r.errors.length ? 'error' : 'ok');
     await route();
   }, 'small');
+  const message = btn('Set reminder message…', async () => {
+    const items = picked(() => true);
+    if (!items.length) throw new Error('Select at least one request');
+    const text = prompt(`Reminder text for ${items.length} bug(s) ({days} = days waited). Leave empty to use the project's message again:`);
+    if (text === null) return;
+    const r = await api('POST', '/api/needinfo/message', { items, message: text });
+    toast(`${r.updated} updated${r.skipped ? `, ${r.skipped} skipped` : ''}`, 'ok');
+    await route();
+  }, 'small');
   const drop = btn('Drop pending reminders', async () => {
     const items = picked((i) => i.stage !== 'waiting');
     if (!items.length) throw new Error('Select at least one request with a pending reminder or close proposal');
@@ -372,7 +381,7 @@ async function viewNeedinfo(q) {
     h('p', { class: 'muted' }, 'Bugzilla bugs where rrm asked the reporter for information and the flag is still set, oldest request first. A request disappears when the reporter answers or the bug is closed.'),
     filters,
     chipsOf.length > 0 && h('p', null, ...chipsOf.map((t) => h('span', { class: 'chip' }, t))),
-    admin && h('p', null, h('label', null, allBox, 'Select all'), ' ', remind, ' ', close, ' ', reassign, ' ', drop),
+    admin && h('p', null, h('label', null, allBox, 'Select all'), ' ', remind, ' ', close, ' ', reassign, ' ', message, ' ', drop),
     table([...(admin ? ['Select'] : []), 'Project', 'Bug', 'Reporter', 'Waiting', 'State', ''], d.items.map((i) => [
       ...(admin ? [pick(i)] : []),
       h('a', { href: `#/projects/${i.project_id}` }, i.project),
