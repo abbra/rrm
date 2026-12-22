@@ -3813,6 +3813,14 @@ def test_bugzilla_unanswered_needinfo_gets_a_reminder_then_an_incomplete_close(w
         shown = web.req("GET", f"/api/needinfo/notes?items={p['id']}:5,{p['id']}:99")[1]
         assert [(n["ref"], n["actor"], n["note"]) for n in shown["items"]] == [("5", "admin", "customer on holiday")]
         assert web.req("GET", "/api/needinfo/notes?items=x")[0] == 400 and web.req("GET", "/api/needinfo/notes?items=9999:5")[0] == 400
+        web.db.audit("someone", "needinfo_note", "bz #50: other bug")  # a note of another bug stays
+        assert web.req("POST", "/api/needinfo/notes/delete", {"items": []})[0] == 400
+        assert web.req("POST", "/api/needinfo/notes/delete", {"items": [{"project_id": p["id"], "ref": "5"}, {"project_id": 9999, "ref": "5"}]})[1] == {"deleted": 1}
+        assert web.req("GET", f"/api/needinfo/notes?items={p['id']}:5")[1]["items"] == []
+        assert [a["detail"] for a in web.req("GET", "/api/audit?q=other+bug")[1]["items"]] == ["bz #50: other bug"]
+        gone = web.req("GET", "/api/audit?q=needinfo_notes_deleted")[1]["items"]
+        assert len(gone) == 1 and gone[0]["actor"] == "admin" and "1 note(s) removed: customer on holiday" in gone[0]["detail"]
+        assert web.req("POST", "/api/needinfo/notes/delete", {"items": [{"project_id": p["id"], "ref": "5"}]})[1] == {"deleted": 0}
         reminder = web.db.q("SELECT id, status FROM outbox WHERE verdict='needinfo_reminder'")[0]
         assert reminder["status"] == "pending"
         assert stages() == [("5", "bob@example.org", "reminder queued")]
@@ -3992,6 +4000,7 @@ def test_admin_can_send_needinfo_close_proposals_now_for_selected_requests(web: 
         assert web.req("POST", "/api/needinfo/close", {"items": sel[:1]})[0] == 403
         assert web.req("POST", "/api/needinfo/note", {"items": sel[:1], "note": "x"})[0] == 403
         assert web.req("GET", f"/api/needinfo/notes?items={p['id']}:5")[0] == 403
+        assert web.req("POST", "/api/needinfo/notes/delete", {"items": [{"project_id": p["id"], "ref": "5"}]})[0] == 403
     finally:
         mock.srv.shutdown()
 
