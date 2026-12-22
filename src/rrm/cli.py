@@ -308,6 +308,30 @@ def build_parser() -> argparse.ArgumentParser:
             p_wc.add_argument("--status", default="pending", help="pending|approved|published|dropped|failed (default pending)")
         else:
             p_wc.add_argument("id", type=int)
+    p_wp = web_sub.add_parser("provision", help="Create projects for the repositories of a forge organisation and print the forge-side setup "
+                              "(dry run unless --apply; API token in $RRM_TOKEN, server in $RRM_URL)")
+    p_wp.add_argument("--url", default="", help="Server URL (default $RRM_URL or http://127.0.0.1:8080)")
+    p_wp.add_argument("--token", default="", help="API token (default $RRM_TOKEN)")
+    p_wp.add_argument("--forge", required=True, choices=["github", "gitlab", "forgejo", "bitbucket"])
+    p_wp.add_argument("--org", required=True, help="GitHub/Forgejo organisation (or GitHub user), GitLab group (subgroups included), Bitbucket workspace")
+    p_wp.add_argument("--host", default="", help="Forge server for self-hosted instances (default: the public one)")
+    p_wp.add_argument("--source-token-env", default="", help="Environment variable holding a token that may list the organisation (default: the forge's usual $GITHUB_TOKEN, $GITLAB_TOKEN, ...)")
+    p_wp.add_argument("--include", action="append", default=[], help="Only repositories whose name matches this glob (repeatable; e.g. 'lib-*')")
+    p_wp.add_argument("--exclude", action="append", default=[], help="Skip repositories whose name matches this glob (repeatable)")
+    p_wp.add_argument("--topic", action="append", default=[], help="Only repositories with this topic (repeatable; GitHub and GitLab)")
+    p_wp.add_argument("--visibility", choices=["all", "public", "private"], default="all")
+    p_wp.add_argument("--archived", action="store_true", help="Include archived repositories (skipped by default)")
+    p_wp.add_argument("--forks", action="store_true", help="Include forks (skipped by default)")
+    p_wp.add_argument("--limit", type=int, default=0, help="At most this many repositories (0 = all)")
+    p_wp.add_argument("--slug-prefix", default="", help="Prepend to every project slug")
+    p_wp.add_argument("--preset", default="", help="Model preset (by name, from the server) whose LLM choice and policy every project starts with")
+    p_wp.add_argument("--policy-json", default="", help="JSON file of policy keys applied over the preset")
+    p_wp.add_argument("--llm-key-env", default="", help="Environment variable with the LLM API key to store on every project")
+    p_wp.add_argument("--project-token-env", default="", help="Environment variable with the forge token to store on every project (never printed)")
+    p_wp.add_argument("--bot-login", default="", help="Username of the bot account, so rrm ignores its own comments")
+    p_wp.add_argument("--disabled", action="store_true", help="Create the projects disabled; enable them when the forge side is ready")
+    p_wp.add_argument("--register-webhooks", action="store_true", help="Also create the forge webhook of every new project (needs --project-token-env and the server's --public-url)")
+    p_wp.add_argument("--apply", action="store_true", help="Create the projects (default: only show the plan)")
     p_wb = web_sub.add_parser("backup", help="Write a consistent .tar.gz of the data dir (includes secret.key; keep it private)")
     p_wb.add_argument("out", help="Archive to create (must not exist)")
     p_wv = web_sub.add_parser("verify-backup", help="Check a backup archive (members, web.db, SQLite integrity) without restoring it")
@@ -353,6 +377,16 @@ def _run(args: argparse.Namespace) -> int:
         from .web import client  # noqa: PLC0415
 
         print(client.run(args))
+        return 0
+
+    if args.command == "web" and args.web_cmd == "provision":
+        from .web import provision  # noqa: PLC0415
+
+        try:
+            print(provision.run(args))
+        except ValueError as exc:
+            print(f"rrm: {exc}", file=sys.stderr)
+            return 1
         return 0
 
     if args.command == "web" and args.web_cmd == "eval":

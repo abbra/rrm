@@ -292,6 +292,25 @@ Project page → "Export settings" downloads `<slug>.rrm.json` (`GET /api/projec
 
 Project page → "Register webhook on forge" (`POST /api/projects/<id>/webhook`) creates the repository webhook pointing at `<public-url>/hooks/<slug>` with the project's secret and the events rrm handles (pull requests, issues, comments), or updates the one that already points there. It needs the server's `--public-url` and a forge token with webhook-admin rights (GitHub: `admin:repo_hook`; GitLab: `api` with Maintainer; Forgejo: repository write+admin; Bitbucket: webhook scope). A forge refusal is shown verbatim.
 
+## Provisioning projects from an organisation
+
+`rrm web provision` creates one project per repository of a GitHub or Forgejo organisation, a GitLab group (subgroups included) or a Bitbucket workspace, and prints what an admin has to set up on the forge. It talks to the running server with an admin API token (`$RRM_TOKEN`, server `$RRM_URL`, like `web queue`) and **only shows the plan unless you add `--apply`**.
+
+```
+export RRM_TOKEN=...            # Users → API tokens (admin)
+export GITHUB_TOKEN=...         # may list the organisation (private repositories need it)
+rrm web provision --forge github --org acme --include 'lib-*' --exclude 'lib-legacy' --topic python
+rrm web provision --forge gitlab --org infra --host https://gitlab.example.org --preset Careful --disabled --apply
+```
+
+- **Filters:** `--include` / `--exclude` (globs on the name below the organisation, repeatable, case-insensitive), `--topic` (GitHub, GitLab), `--visibility public|private`, `--limit N`. Archived repositories and forks are skipped unless `--archived` / `--forks`. Listing is capped at 5000 repositories.
+- **What each project starts with:** `--preset NAME` (a model preset of the server: LLM choice and policy), then `--policy-json FILE` over it, `--llm-key-env VAR`, `--project-token-env VAR` (forge token stored sealed on every project), `--bot-login`, `--slug-prefix`, and `--disabled` to create them switched off until the forge side is ready. Secrets are read from the environment and never printed.
+- **Slugs** come from the path below the organisation (`a-z`, `0-9`, `-`, at most 40 characters, numbered when taken). Repositories that already have a project (same forge, repository and host) are listed as `exists` and left alone, so the command can be run again when the organisation grows.
+- **`--register-webhooks`** also creates the webhook of every new project (it needs `--project-token-env` with a token that may administer hooks, and the server's `--public-url`). A failure is reported per project and does not stop the others; the exit text counts them.
+- **The report** ends with the forge-side setup for the chosen forge: the bot account and its access, the token scopes, the webhook (URL `<public-url>/hooks/<slug>`, events, secret), the server's `--public-url`, and what is optional. Every project has its own webhook secret, so organisation-wide webhooks do not fit; register per project (page button or `--register-webhooks`).
+
+The permission lists follow the forges' documentation and the calls rrm makes; they were not checked against live forges, and listing and creating were tested against a mock forge only.
+
 ## Single sign-on (OpenID Connect)
 
 ```
