@@ -3794,3 +3794,78 @@ def test_bugzilla_unanswered_needinfo_gets_a_reminder_then_an_incomplete_close(w
         assert verdicts().count("needinfo_reminder") == 1
     finally:
         mock.srv.shutdown()
+
+
+def test_queued_stale_nudges_are_dropped_when_the_issue_becomes_active_or_closes(web: Harness) -> None:
+    from rrm.storage.sync import StoreBundle
+    from rrm.web.worker import project_config
+
+    p = make_project(web, stale_days=30)
+    for n in (1, 2, 3):
+        web.hook(p, "issues", issue_payload(n, f"Old unloved issue {n}", "nobody cares", "2026-01-01T10:00:00+00:00"), f"i{n}")
+    web.drain()
+    for oid in [o["id"] for o in web.req("GET", "/api/outbox?status=all")[1]["items"]]:
+        web.req("POST", f"/api/outbox/{oid}/drop")
+    with StoreBundle(project_config(web.worker.root, web.db.get_project(p["id"]))) as b:
+        b.forums.conn.execute("UPDATE forum_items SET updated_at = '2026-01-01T10:00:00'")
+        b.forums.conn.commit()
+    assert web.worker.nudge_stale() == 3
+
+    edited = issue_payload(1, "Old unloved issue 1", "now with a new detail", "2026-01-01T10:00:00+00:00")
+    edited["action"], edited["issue"]["updated_at"] = "edited", _ago(0)
+    closed = issue_payload(2, "Old unloved issue 2", "nobody cares", "2026-01-01T10:00:00+00:00")
+    closed["action"], closed["issue"]["state"], closed["issue"]["updated_at"] = "closed", "closed", "2026-01-01T10:00:00+00:00"
+    web.hook(p, "issues", edited, "e1")
+    web.hook(p, "issues", closed, "c2")
+    web.drain()
+    pending = [i["target_ref"] for i in web.req("GET", "/api/outbox?status=pending")[1]["items"] if i["verdict"] == "stale"]
+    assert pending == ["3"]  # #1 had activity, #2 closed; #3 is still idle
+    gone = web.req("GET", "/api/outbox?status=dropped")[1]["items"]
+    assert {i["target_ref"] for i in gone if i["decided_by"] == "system (issue changed)"} == {"1", "2"}
+    assert [a["action"] for a in web.req("GET", "/api/audit")[1]["items"]].count("followup_retired") == 2
+
+
+def test_escalation_and_quorum_are_visible_in_the_audit_log_and_queue_list(web: Harness) -> None:
+    p = make_project(web, escalate_to=["eve"], escalate_after_hours=2, approvals_required=2)
+    web.hook(p, "pull_request", pr_payload(7), "d1")
+    web.drain()
+    item = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
+    assert item["approvals"] == [0, 2]
+    web.req("POST", f"/api/outbox/{item['id']}/approve")
+    assert web.req("GET", "/api/outbox?status=pending")[1]["items"][0]["approvals"] == [1, 2]
+    web.db.x("UPDATE outbox SET created_at = '2026-01-01T00:00:00+00:00'")
+    web.worker.escalate()
+    actions = [a["action"] for a in web.req("GET", "/api/audit")[1]["items"]]
+    assert "escalated" in actions
+
+
+def test_one_broken_project_does_not_stop_escalation_of_the_others(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    pol = {"escalate_to": ["eve"], "escalate_after_hours": 1}
+    a, b = (web.req("POST", "/api/projects", {"slug": s, "name": s, "forge": "github", "repo": f"acme/{s}", "policy": pol})[1] for s in ("a", "b"))
+    for p, n in ((a, 1), (b, 2)):
+        web.hook(p, "pull_request", pr_payload(n), f"d{n}")
+    web.drain()
+    web.db.x("UPDATE outbox SET created_at = '2026-01-01T00:00:00+00:00'")
+    real = web.worker._least_loaded
+    calls: list[int] = []
+
+    def flaky(users: list[str]) -> str:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("boom")
+        return real(users)
+
+    monkeypatch.setattr(web.worker, "_least_loaded", flaky)
+    assert web.worker.escalate() == 1  # the first project failed, the second was still handled
+
+
+def test_queued_needinfo_reminders_are_dropped_once_there_is_nothing_left_to_wait_for(web: Harness) -> None:
+    from types import SimpleNamespace
+
+    p = make_project(web)
+    project = web.db.get_project(p["id"])
+    for ref in ("5", "6"):
+        web.db.add_outbox(p["id"], None, "issue_triage", ref, title="t", url="", verdict="needinfo_reminder", body="still waiting", detail={"request": 1})
+    web.worker._retire_followups(project, SimpleNamespace(external_id="5", status="open", updated_at="2026-12-01T00:00:00"))  # no open request left
+    web.worker._retire_followups(project, SimpleNamespace(external_id="6", status="closed", updated_at="2026-12-01T00:00:00"))
+    assert web.req("GET", "/api/outbox?status=pending")[1]["items"] == []

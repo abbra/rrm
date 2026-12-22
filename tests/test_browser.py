@@ -360,3 +360,39 @@ def test_edit_wizard_shows_the_needinfo_step_for_bugzilla_projects(web: Harness,
             break
         time.sleep(0.1)
     assert web.req("GET", f"/api/projects/{bz['id']}")[1]["policy"]["needinfo_flag"]
+
+
+def test_wizard_asks_for_escalation_quorum_and_stale_reminders(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/projects/new")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('form.wizard') !== null")
+    submit = "document.querySelector('form.wizard button[type=submit]').click()"
+    fill = lambda sel, v: chrome.eval(f"(() => {{ const e = document.querySelector({json.dumps(sel)}); e.value = {json.dumps(v)}; "  # noqa: E731
+                                      "e.dispatchEvent(new Event('input', {bubbles: true})); })()")
+    by_label = lambda text, v: chrome.eval(  # noqa: E731
+        "(() => { const l = [...document.querySelectorAll('.wizard-step:not([hidden]) label')].find((x) => x.textContent.startsWith(" + json.dumps(text) + ")); "
+        f"const e = document.getElementById(l.htmlFor) || l.querySelector('input'); e.value = {json.dumps(v)}; e.dispatchEvent(new Event('input', {{bubbles: true}})); }})()")
+    visible = lambda text: chrome.eval(  # noqa: E731
+        "[...document.querySelectorAll('.wizard-step:not([hidden]) label')].some((x) => x.textContent.startsWith(" + json.dumps(text) + ") && !x.closest('[hidden]'))")
+    fill("input[placeholder='owner/name, group/project or Bugzilla product']", "acme/Gadgets")
+    chrome.eval(submit)
+    chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'What it does'")
+    assert not visible("Escalate after") and not visible("Propose closing after")  # only asked once there is someone / something to act on
+    by_label("Escalate to", "eve")
+    by_label("Escalate after", "4")
+    by_label("Approvals needed", "2")
+    by_label("Approvals to close", "3")
+    by_label("Remind about idle issues", "30")
+    assert visible("Propose closing after")
+    by_label("Propose closing after", "14")
+    for _ in range(3):
+        chrome.eval(submit)
+    chrome.wait_for("location.hash.startsWith('#/projects/') && location.hash !== '#/projects/new'")
+    made = next(x for x in web.req("GET", "/api/projects")[1]["items"] if x["slug"] == "gadgets")
+    pol = web.req("GET", f"/api/projects/{made['id']}")[1]["policy"]
+    assert (pol["escalate_to"], pol["escalate_after_hours"], pol["approvals_required"], pol["close_approvals_required"]) == (["eve"], 4, 2, 3)
+    assert (pol["stale_days"], pol["stale_close_days"]) == (30, 14)
