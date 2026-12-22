@@ -172,8 +172,8 @@ async function api(method, path, body) {
   return data;
 }
 
-const searchBox = (value, submit) => h('label', null, 'Search', inp('search', value, {
-  placeholder: 'text…', 'aria-label': 'Search',
+const searchBox = (value, submit, label = 'Search') => h('label', null, label, inp('search', value, {
+  placeholder: 'text…', 'aria-label': label,
   onkeydown: (e) => { if (e.key === 'Enter') submit(e.target.value.trim()); },
 }));
 const qs = (o) => {
@@ -314,11 +314,21 @@ async function route(silent = false) {
 
 // ---------------------------------------------------------------- needinfo
 const NEEDINFO_CLS = { waiting: 'info', 'reminder queued': 'warn', reminded: 'warn', 'close proposed': 'bad', 'reminder failed': 'bad', 'close failed': 'bad', closed: '' };
-async function viewNeedinfo() {
-  const d = await api('GET', '/api/needinfo');
+const NEEDINFO_STAGES = ['waiting', 'reminder queued', 'reminded', 'close proposed', 'reminder failed', 'close failed', 'closed'];
+async function viewNeedinfo(q) {
+  const project = q.get('project') || '';
+  const who = q.get('who') || '';
+  const stage = q.get('stage') || '';
+  const [d, projects] = await Promise.all([api('GET', `/api/needinfo${qs({ project_id: project, who, stage })}`), api('GET', '/api/projects')]);
+  const go2 = (o) => go('needinfo', { project, who, stage, ...o });
   const chipsOf = Object.entries(d.counts).map(([k, n]) => `${n} ${k}`);
+  const filters = h('div', { class: 'filters' },
+    h('label', null, 'Project', sel([['', 'All'], ...projects.items.map((p) => [p.id, p.name || p.slug])], project, { onchange: (e) => go2({ project: e.target.value }) })),
+    h('label', null, 'State', sel([['', 'All'], ...NEEDINFO_STAGES.map((s) => [s, `${s}${d.counts[s] ? ` (${d.counts[s]})` : ''}`])], stage, { onchange: (e) => go2({ stage: e.target.value }) })),
+    searchBox(who, (v) => go2({ who: v }), 'Reporter'));
   return h('div', null, h('h1', null, 'Needinfo'),
     h('p', { class: 'muted' }, 'Bugzilla bugs where rrm asked the reporter for information and the flag is still set, oldest request first. A request disappears when the reporter answers or the bug is closed.'),
+    filters,
     chipsOf.length > 0 && h('p', null, ...chipsOf.map((t) => h('span', { class: 'chip' }, t))),
     table(['Project', 'Bug', 'Reporter', 'Waiting', 'State', ''], d.items.map((i) => [
       h('a', { href: `#/projects/${i.project_id}` }, i.project),

@@ -244,7 +244,7 @@ class App:
         r("POST", "/api/logout", self.logout)
         r("GET", "/api/dashboard", self.dashboard)
         r("GET", "/api/workflow", lambda c: workflow.build(self.db, c.user))
-        r("GET", "/api/needinfo", lambda c: needinfo.build(self.db))
+        r("GET", "/api/needinfo", self.needinfo_list)
         r("GET", "/api/projects", lambda c: {"items": [self.project_public(p, reveal=self._can(c, p["id"], "admin")) for p in self.db.list_projects()]})
         r("POST", "/api/projects", self.project_create)
         r("POST", "/api/projects/import", self.project_import)
@@ -936,6 +936,12 @@ class App:
     def audit_list(self, c: "Request") -> dict[str, Any]:
         where, params = _search(c.query.get("q", ""), ("x.actor", "x.action", "x.detail"))
         return self._page("audit", where, params, c, "x.*", "x.id DESC")
+
+    def needinfo_list(self, c: "Request") -> dict[str, Any]:
+        pid = c.query.get("project_id", "")
+        if pid and not pid.isdigit():
+            raise ApiError(400, "project_id must be a number")
+        return needinfo.build(self.db, int(pid) if pid else None, c.query.get("who", "").strip(), c.query.get("stage", ""))
 
     def event_feed(self, c: "Request") -> dict[str, Any]:
         """Cursor feed of the audit log for other systems: oldest first, resume with `next` as `after`."""

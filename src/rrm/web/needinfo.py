@@ -21,10 +21,11 @@ def open_requests(db: WebDB, project: dict[str, Any], ref: str = "") -> list[dic
     return out
 
 
-def build(db: WebDB) -> dict[str, Any]:
+def build(db: WebDB, project_id: int | None = None, who: str = "", state: str = "") -> dict[str, Any]:
+    """Open requests, optionally of one project or reporter (substring); `counts` ignore the stage filter so it can be changed."""
     now = datetime.now(timezone.utc)
     items: list[dict[str, Any]] = []
-    for p in db.q("SELECT id FROM projects ORDER BY name"):
+    for p in db.q("SELECT id FROM projects" + (" WHERE id=?" if project_id else "") + " ORDER BY name", (project_id,) if project_id else ()):
         project = db.get_project(p["id"])
         reqs = open_requests(db, project)
         if not reqs:
@@ -40,12 +41,14 @@ def build(db: WebDB) -> dict[str, Any]:
             stage = ("close proposed" if f["status"] == "pending" else "close failed" if f["status"] == "failed" else "closed") if f and f["verdict"] == "needinfo_close" \
                 else ("reminder queued" if f["status"] == "pending" else "reminder failed" if f["status"] == "failed" else "reminded") if f else "waiting"
             days = (now - datetime.fromisoformat(r["published_at"])).total_seconds() / 86400
+            if who and who.lower() not in r["who"].lower():
+                continue
             items.append({"project_id": project["id"], "project": project["name"] or project["slug"], "ref": r["target_ref"], "title": meta.get("target_title", ""),
                           "url": meta.get("target_url", ""), "who": r["who"], "requested_at": r["published_at"], "days": int(days), "stage": stage,
                           "reminds_in": max(0, pol["needinfo_remind_days"] - int(days)) if stage == "waiting" and pol["needinfo_remind_days"] else None,
                           "auto": bool(pol["needinfo_remind_days"] or pol["needinfo_close_days"])})
-    items.sort(key=lambda i: -i["days"])
     counts: dict[str, int] = {}
     for i in items:
         counts[i["stage"]] = counts.get(i["stage"], 0) + 1
+    items = sorted((i for i in items if not state or i["stage"] == state), key=lambda i: -i["days"])
     return {"items": items[:500], "total": len(items), "counts": counts}
