@@ -532,7 +532,7 @@ class App:
             raise ApiError(403, "manage your account in the web UI, not with an API token")
 
     # ---- saved review-queue filters, private to the user ----
-    FILTER_KEYS = ("status", "project", "q")
+    FILTER_KEYS = ("status", "project", "q", "assignee")
 
     def filter_list(self, c: "Request") -> dict[str, Any]:
         return {"items": [{"id": r["id"], "name": r["name"], "filter": json.loads(r["filter_json"])}

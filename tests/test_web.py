@@ -2932,10 +2932,11 @@ def test_sla_breach_alerts_once_and_process_stats_measure_decisions(web: Harness
 
 
 def test_saved_queue_filters_are_private_validated_and_upserted(web: Harness) -> None:
-    f = {"status": "pending", "project": "3", "q": "auth"}
+    f = {"status": "pending", "project": "3", "q": "auth", "assignee": "me"}
     assert web.req("POST", "/api/me/filters", {"name": "auth", "filter": f})[0] == 200
     out = web.req("POST", "/api/me/filters", {"name": "auth", "filter": {**f, "q": "login"}})[1]  # same name replaces
     assert [(i["name"], i["filter"]["q"]) for i in out["items"]] == [("auth", "login")]
+    assert out["items"][0]["filter"]["assignee"] == "me"
     assert web.req("POST", "/api/me/filters", {"name": "x", "filter": {"sql": "1"}})[0] == 400
     assert web.req("POST", "/api/me/filters", {"name": "x", "filter": {"q": 5}})[0] == 400
     assert web.req("POST", "/api/me/filters", {"name": "", "filter": f})[0] == 400
