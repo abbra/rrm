@@ -3744,3 +3744,48 @@ def test_bugzilla_needinfo_is_cleared_when_the_bug_is_closed_and_found_by_pollin
         assert {"flags": [{"id": 9, "status": "X"}]} in [r["json"] for r in mock.requests if r["method"] == "PUT"]
     finally:
         mock.srv.shutdown()
+
+
+def test_bugzilla_unanswered_needinfo_gets_a_reminder_then_an_incomplete_close(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from test_forges_rest import MockForge
+
+    monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
+    mock = MockForge()
+    try:
+        bug = {"id": 5, "summary": "Crash when saving", "status": "NEW", "resolution": "", "creator": "bob@example.org", "keywords": [],
+               "whiteboard": "", "creation_time": "2026-01-01T00:00:00Z", "last_change_time": "2026-01-01T00:00:00Z"}
+        mock.responses.update({("GET", "/rest/bug/5"): {"bugs": [bug]},
+                               ("GET", "/rest/bug/5/comment"): {"bugs": {"5": {"comments": [{"count": 0, "text": "It crashed."}]}}},
+                               ("POST", "/rest/bug/5/comment"): {"id": 1}, ("PUT", "/rest/bug/5"): {"bugs": []}})
+        s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url, "token": "key",
+                                                  "policy": {"ask_missing_info": True, "needinfo_flag": True, "needinfo_remind_days": 7, "needinfo_close_days": 5}})
+        assert s == 200, p
+        web.req("POST", "/hooks/bz", raw=json.dumps({"event": {"action": "create"}, "bug": {"id": 5, "summary": "Crash when saving", "product": "Fedora"}}).encode(),
+                csrf=False, headers={"X-Webhook-Token": p["webhook_secret"]})
+        web.drain()
+        asked = web.db.q("SELECT id FROM outbox")[0]["id"]
+        web.req("POST", f"/api/outbox/{asked}/approve", {})
+        web.drain()
+        verdicts = lambda: [r["verdict"] for r in web.db.q("SELECT verdict FROM outbox ORDER BY id")]  # noqa: E731
+        ago = lambda days: (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()  # noqa: E731
+
+        assert web.worker.remind_needinfo() == 0  # too early
+        web.db.x("UPDATE outbox SET published_at=? WHERE id=?", (ago(8), asked))
+        assert web.worker.remind_needinfo() == 1 and web.worker.remind_needinfo() == 0  # one reminder per request
+        reminder = web.db.q("SELECT id, status FROM outbox WHERE verdict='needinfo_reminder'")[0]
+        assert reminder["status"] == "pending"
+        assert web.worker.remind_needinfo() == 0  # no close before the reminder went out
+        web.req("POST", f"/api/outbox/{reminder['id']}/approve", {})
+        web.drain()
+        assert web.worker.remind_needinfo() == 0  # the reminder is fresh
+        web.db.x("UPDATE outbox SET published_at=? WHERE id=?", (ago(6), reminder["id"]))
+        assert web.worker.remind_needinfo() == 1 and web.worker.remind_needinfo() == 0
+        close = web.db.q("SELECT id FROM outbox WHERE verdict='needinfo_close'")[0]["id"]
+        web.req("POST", f"/api/outbox/{close}/approve", {})
+        web.drain()
+        assert {"status": "RESOLVED", "resolution": "INCOMPLETE"} in [r["json"] for r in mock.requests if r["method"] == "PUT"]
+        assert verdicts().count("needinfo_reminder") == 1
+    finally:
+        mock.srv.shutdown()
