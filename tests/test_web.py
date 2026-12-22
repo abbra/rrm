@@ -3891,3 +3891,37 @@ def test_queued_needinfo_reminders_are_dropped_once_there_is_nothing_left_to_wai
     web.worker._retire_followups(project, SimpleNamespace(external_id="5", status="open", updated_at="2026-12-01T00:00:00"))  # no open request left
     web.worker._retire_followups(project, SimpleNamespace(external_id="6", status="closed", updated_at="2026-12-01T00:00:00"))
     assert web.req("GET", "/api/outbox?status=pending")[1]["items"] == []
+
+
+def test_admin_can_send_needinfo_reminders_now_for_selected_requests(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_forges_rest import MockForge
+
+    monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
+    mock = MockForge()
+    try:
+        bug = {"id": 5, "summary": "Crash when saving", "status": "NEW", "resolution": "", "creator": "bob@example.org", "keywords": [],
+               "whiteboard": "", "creation_time": "2026-01-01T00:00:00Z", "last_change_time": "2026-01-01T00:00:00Z"}
+        mock.responses.update({("GET", "/rest/bug/5"): {"bugs": [bug]},
+                               ("GET", "/rest/bug/5/comment"): {"bugs": {"5": {"comments": [{"count": 0, "text": "It crashed."}]}}},
+                               ("POST", "/rest/bug/5/comment"): {"id": 1}, ("PUT", "/rest/bug/5"): {"bugs": []}})
+        s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url, "token": "key",
+                                                  "policy": {"ask_missing_info": True, "needinfo_flag": True}})  # no schedule: only a manual reminder is possible
+        assert s == 200, p
+        web.req("POST", "/hooks/bz", raw=json.dumps({"event": {"action": "create"}, "bug": {"id": 5, "summary": "Crash when saving", "product": "Fedora"}}).encode(),
+                csrf=False, headers={"X-Webhook-Token": p["webhook_secret"]})
+        web.drain()
+        web.req("POST", f"/api/outbox/{web.db.q('SELECT id FROM outbox')[0]['id']}/approve", {})
+        web.drain()
+        sel = [{"project_id": p["id"], "ref": "5"}, {"project_id": p["id"], "ref": "99"}, {"project_id": 9999, "ref": "5"}]
+        assert web.req("POST", "/api/needinfo/remind", {"items": []})[0] == 400
+        assert web.req("POST", "/api/needinfo/remind", {"items": sel})[1] == {"queued": 1, "skipped": 2}  # unknown bug and unknown project
+        assert web.req("POST", "/api/needinfo/remind", {"items": sel[:1]})[1] == {"queued": 0, "skipped": 1}  # one reminder per request
+        web.drain()
+        rem = web.db.q("SELECT status, body, decided_by FROM outbox WHERE verdict='needinfo_reminder'")
+        assert [(r["status"], r["decided_by"]) for r in rem] == [("published", "admin")] and "still waiting" in rem[0]["body"]
+        assert [i["stage"] for i in web.req("GET", "/api/needinfo")[1]["items"]] == ["reminded"]
+        assert any(a["action"] == "needinfo_reminder" for a in web.req("GET", "/api/audit")[1]["items"])
+        _login_as(web, "view", "viewer")
+        assert web.req("POST", "/api/needinfo/remind", {"items": sel[:1]})[0] == 403
+    finally:
+        mock.srv.shutdown()
