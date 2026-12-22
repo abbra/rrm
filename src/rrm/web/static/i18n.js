@@ -4,6 +4,11 @@
 const CATALOGS = {
   de: {
     'Workflow': 'Ablauf',
+    'Workspace': 'Arbeitsbereich', 'Management': 'Verwaltung', 'Overview': 'Übersicht', 'Needs you': 'Ihre Aufgaben',
+    'Mine': 'Meine', 'Failed': 'Fehlgeschlagen', 'All': 'Alle', 'Filters': 'Filter', 'All projects': 'Alle Projekte',
+    'Findings': 'Befunde', 'Draft': 'Entwurf', 'History': 'Verlauf', 'View in diff': 'Im Diff zeigen', 'List': 'Liste',
+    'Save draft': 'Entwurf speichern', 'Unsaved changes': 'Ungespeicherte Änderungen', 'Search reviews…': 'Prüfungen suchen…',
+    'Assigned to you': 'Ihnen zugewiesen', 'Awaiting approval': 'Wartet auf Freigabe', 'Publishing failures': 'Veröffentlichungsfehler',
     'Dashboard': 'Übersicht', 'Review queue': 'Prüfwarteschlange', 'Projects': 'Projekte', 'Jobs & events': 'Aufträge & Ereignisse',
     'Notifications': 'Benachrichtigungen', 'Users': 'Benutzer', 'Audit log': 'Protokoll', 'Logout': 'Abmelden', 'Menu': 'Menü',
     'Skip to content': 'Zum Inhalt springen', 'Loading…': 'Lädt…', 'Colour theme': 'Farbschema',
@@ -38,6 +43,11 @@ const CATALOGS = {
   },
   fr: {
     'Workflow': 'Flux de travail',
+    'Workspace': 'Espace de travail', 'Management': 'Gestion', 'Overview': 'Vue d’ensemble', 'Needs you': 'À traiter',
+    'Mine': 'Mes tâches', 'Failed': 'Échecs', 'All': 'Tout', 'Filters': 'Filtres', 'All projects': 'Tous les projets',
+    'Findings': 'Constats', 'Draft': 'Brouillon', 'History': 'Historique', 'View in diff': 'Voir le diff', 'List': 'Liste',
+    'Save draft': 'Enregistrer le brouillon', 'Unsaved changes': 'Modifications non enregistrées', 'Search reviews…': 'Rechercher…',
+    'Assigned to you': 'Pour vous', 'Awaiting approval': 'En attente de validation', 'Publishing failures': 'Échecs de publication',
     'Dashboard': 'Tableau de bord', 'Review queue': 'File de relecture', 'Projects': 'Projets', 'Jobs & events': 'Tâches et événements',
     'Notifications': 'Notifications', 'Users': 'Utilisateurs', 'Audit log': 'Journal d\'audit', 'Logout': 'Déconnexion',
     'Menu': 'Menu', 'Skip to content': 'Aller au contenu', 'Loading…': 'Chargement…', 'Colour theme': 'Thème de couleurs',
@@ -72,6 +82,11 @@ const CATALOGS = {
   },
   es: {
     'Workflow': 'Flujo de trabajo',
+    'Workspace': 'Espacio de trabajo', 'Management': 'Gestión', 'Overview': 'Resumen', 'Needs you': 'Requiere atención',
+    'Mine': 'Mías', 'Failed': 'Fallidas', 'All': 'Todas', 'Filters': 'Filtros', 'All projects': 'Todos los proyectos',
+    'Findings': 'Hallazgos', 'Draft': 'Borrador', 'History': 'Historial', 'View in diff': 'Ver en diff', 'List': 'Lista',
+    'Save draft': 'Guardar borrador', 'Unsaved changes': 'Cambios sin guardar', 'Search reviews…': 'Buscar revisiones…',
+    'Assigned to you': 'Asignadas a ti', 'Awaiting approval': 'Pendientes de aprobación', 'Publishing failures': 'Errores de publicación',
     'Dashboard': 'Panel', 'Review queue': 'Cola de revisión', 'Projects': 'Proyectos', 'Jobs & events': 'Tareas y eventos',
     'Notifications': 'Notificaciones', 'Users': 'Usuarios', 'Audit log': 'Registro de auditoría', 'Logout': 'Salir',
     'Menu': 'Menú', 'Skip to content': 'Saltar al contenido', 'Loading…': 'Cargando…', 'Colour theme': 'Tema de color',
@@ -126,7 +141,7 @@ export function setLang(lang) {
 // Static markup in index.html: translate text and aria-labels once at load.
 export function translatePage(root = document) {
   document.documentElement.lang = currentLang();
-  for (const el of root.querySelectorAll('[data-t], a, button, #main > p, .skip')) {
+  for (const el of root.querySelectorAll('[data-t], a, #nav a span, button, #main > p, .skip')) {
     if (el.children.length === 0 && el.textContent.trim()) el.textContent = t(el.textContent.trim());
   }
   for (const el of root.querySelectorAll('[aria-label]')) el.setAttribute('aria-label', t(el.getAttribute('aria-label')));
