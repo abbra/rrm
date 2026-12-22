@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from dataclasses import asdict
@@ -50,6 +51,8 @@ def _resolve_forge_adapter(args: argparse.Namespace, cfg: RRMConfig, *, role: st
     cwd_arg = getattr(args, "repo", "")
     cwd = cwd_arg if cwd_arg and cwd_arg != "." else None
     token = getattr(args, "forge_token", "") or getattr(args, "github_token", "") or ""
+    if forge_name.strip().lower() == "bugzilla" and not token:
+        token = os.environ.get("BUGZILLA_API_KEY", "")
     return create_forge_adapter(
         forge_name,
         repo=repo,
