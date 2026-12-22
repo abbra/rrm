@@ -11,7 +11,7 @@ usage() {
   cat <<USAGE
 Usage: rrm-ipa-install [options]
   --source DIR        pip-install rrm from DIR into /opt/rrm (default: use --rrm-bin as is)
-  --rrm-bin PATH      rrm executable (default /opt/rrm/bin/rrm, or /usr/local/bin/rrm)
+  --rrm-bin PATH      rrm executable (default /opt/rrm/bin/rrm if present, else rrm from PATH)
   --fqdn NAME         name of this host and of the web service (default: hostname -f)
   --port N            HTTPS port (default 9443; 8443 is Dogtag on an IPA server)
   --admin-user UID    IPA user to add to rrm-admins (repeatable)
@@ -51,7 +51,7 @@ REALM=$(conf realm); BASEDN=$(conf basedn); SERVER=$(conf host)
 CA=/etc/ipa/ca.crt
 [ -r "$ROOT$CA" ] || die "$CA not found"
 if [ -z "$BIN" ]; then
-  if [ -n "$SRC" ]; then BIN=/opt/rrm/bin/rrm; else BIN=$(command -v rrm || echo /usr/local/bin/rrm); fi
+  if [ -n "$SRC" ] || [ -x "$ROOT/opt/rrm/bin/rrm" ]; then BIN=/opt/rrm/bin/rrm; else BIN=$(command -v rrm || echo /usr/local/bin/rrm); fi
 fi
 say "realm $REALM, IPA server $SERVER, base DN $BASEDN, this host $FQDN"
 
@@ -140,7 +140,9 @@ if [ $FW = 1 ]; then
   run firewall-cmd --reload
 fi
 run systemctl daemon-reload
-run systemctl enable --now rrm-web.service
+run systemctl enable rrm-web.service
+run systemctl reset-failed rrm-web.service
+run systemctl restart rrm-web.service  # also on a rerun: the unit or the certificate may have changed
 
 cat <<DONE
 

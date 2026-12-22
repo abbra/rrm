@@ -322,7 +322,7 @@ The permission lists follow the forges' documentation and the calls rrm makes; t
 
 `--dry-run` prints every command and file instead; `--root DIR` puts the files under DIR. Running it again keeps what exists (groups, service, certificate, the password).
 
-Limits: it installs no packages, and it does not create or change IPA users. The certificate is signed by the realm's CA, so a forge outside the realm will not trust the webhook endpoint; put a proxy with a public certificate in front, or use polling. The tests run it against fake `ipa`/`ipa-getcert`/`systemctl` and check that `rrm web serve` parses the generated command line; it has not been run against a real realm unless noted otherwise here.
+Limits: it installs no packages, and it does not create or change IPA users. The certificate is signed by the realm's CA, so a forge outside the realm will not trust the webhook endpoint; put a proxy with a public certificate in front, or use polling. The tests run it against fake `ipa`/`ipa-getcert`/`systemctl` and check that `rrm web serve` parses the generated command line; it was also run once on an IPA master in a ci-freeipa container (Fedora 45): the service started with a certificate from the IPA CA, an IPA user signed in over LDAP, and `rrm-admins` / `rrm-approvers` membership gave the admin / approver role. Not tried: a separate IPA client host, replicas, `--firewall`, certificate renewal, SELinux enforcing.
 
 ## Single sign-on (OpenID Connect)
 
