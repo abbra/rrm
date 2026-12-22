@@ -118,7 +118,7 @@ class Harness:
         self.worker = Worker(self.db, tmp)
         self.app = App(self.db, tmp, worker=self.worker)
         self.srv = make_server(self.app, "127.0.0.1", 0)
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
         self.cookie = ""
 
@@ -909,7 +909,7 @@ def test_native_tls_serves_https(tmp_path: Path) -> None:
                     "-days", "1", "-subj", "/CN=localhost"], check=True, capture_output=True)
     db = WebDB(tmp_path / "web.db")
     srv = make_server(App(db, tmp_path), "127.0.0.1", 0, tls=(str(cert), str(key)))
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         ctx = ssl.create_default_context(cafile=str(cert))
         ctx.check_hostname = False
@@ -1177,7 +1177,7 @@ class SlackSink(http.server.BaseHTTPRequestHandler):
 def _sink() -> tuple[http.server.ThreadingHTTPServer, str]:
     SlackSink.bodies, SlackSink.status = [], 200
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlackSink)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     return srv, f"http://127.0.0.1:{srv.server_address[1]}/hook/SECRET"
 
 
@@ -1230,7 +1230,7 @@ def test_outbound_webhook_is_signed_and_needs_a_secret(web: Harness) -> None:
             pass
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hook)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     url = f"http://127.0.0.1:{srv.server_address[1]}/in"
     try:
         p = make_project(web)
@@ -3015,7 +3015,7 @@ def test_outbound_urls_refuse_other_schemes_metadata_addresses_and_unsafe_redire
             pass
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         with pytest.raises(urllib.error.URLError, match="redirect refused"):
             urlguard.urlopen(f"http://127.0.0.1:{srv.server_port}/")
