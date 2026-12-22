@@ -21,7 +21,7 @@ LOOKUP = 'case "$(basename "$0") $1" in *-show|"getent "*|"getcert "*) [ -e "$FA
 def env(tmp_path):
     root, bin_, log = tmp_path / "root", tmp_path / "bin", tmp_path / "calls.log"
     (root / "etc/ipa").mkdir(parents=True)
-    (root / "etc/ipa/default.conf").write_text("[global]\nhost = ipa1.example.test\nbasedn = dc=example,dc=test\nrealm = EXAMPLE.TEST\n")
+    (root / "etc/ipa/default.conf").write_text("[global]\nhost = rrm.example.test\nserver = ipa1.example.test\nbasedn = dc=example,dc=test\nrealm = EXAMPLE.TEST\n")
     (root / "etc/ipa/ca.crt").write_text("x")
     bin_.mkdir()
     for n in ("ipa", "ipa-getcert", "systemctl", "useradd", "firewall-cmd", "chgrp", "klist", "getent", "getcert", "hostname"):
