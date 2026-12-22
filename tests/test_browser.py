@@ -272,7 +272,7 @@ def test_team_and_project_edit_wizards(web: Harness, chrome: CDP) -> None:  # no
     before = web.req("GET", f"/api/projects/{p['id']}")[1]
     go(f"projects/{p['id']}", "document.querySelector('form.wizard') !== null")
     assert chrome.eval("[...document.querySelectorAll('.stepper li')].map((l) => l.innerText).join()") == "Repository,Access,Issues,Behaviour,Model,Webhook"
-    assert chrome.eval("document.querySelectorAll('.stepper a').length") == 4  # all but the current step are links
+    assert chrome.eval("document.querySelectorAll('.stepper a').length") == 5  # all but the current step are links
     set_("form.wizard input[type=text]", "Renamed")
     chrome.eval(f"{submit}.click()")
     chrome.wait_for("document.querySelector('main h1').textContent === 'Renamed'")
