@@ -223,7 +223,11 @@ A PR review item has a collapsible "Diff" section showing the diff the review wa
 
 ### Queue shortcuts and bulk labels
 
-On the queue page: `j`/`k` move between items, `x` selects, `Enter` opens details, `a`/`d` approve/drop the selection (approve still asks for confirmation). Shortcuts are ignored while typing in a field. "Add labels" appends labels to every selected pending item (marking them edited); bulk actions are capped at 200 items.
+**Overview** shows assigned, pending and failed results. Select a row under **Needs you** to open that review directly. Expand **Activity & analytics** for trends, process metrics, webhook history and feedback.
+
+The **Review queue** shows the inbox beside the selected review. On phones, tap a review to open it and **List** to go back. Choose **View in diff** to jump to a finding, **Draft** to edit the outgoing message, or **History** to compare earlier reviews. Unsaved changes stay in this tab while you move between reviews; **Save draft** writes them to the server. When the queue changes in the background, refresh from the inbox without losing the selection or draft.
+
+`j`/`k` move between items, `x` selects, `Enter` opens the draft, `/` focuses search, and `a`/`d` approve/drop the selection after confirmation. Shortcuts are ignored while typing in a field. "Add labels" appends labels to every selected pending item (marking them edited); bulk actions are capped at 200 items.
 
 ### Browser test
 
@@ -449,7 +453,7 @@ The dashboard's "Review process" table shows, per project over 30 days, the medi
 
 ## Saved queue filters
 
-On the review queue, "Save this filter" stores the current status, project and search under a name; the "Saved filters" menu applies one and the second menu deletes one. Filters are private to the signed-in user (`GET/POST /api/me/filters`, `DELETE /api/me/filters/<id>`; saving a name again replaces it; 50 per user).
+In **Review queue → Filters**, "Save this filter" stores the current status, project, assignee and search under a name; the "Saved filters" menu applies one and the second menu deletes one. Filters are private to the signed-in user (`GET/POST /api/me/filters`, `DELETE /api/me/filters/<id>`; saving a name again replaces it; 50 per user).
 
 ## Browser notifications
 
