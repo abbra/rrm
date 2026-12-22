@@ -4,6 +4,11 @@ import { LANGS, currentLang, setLang, t, translatePage } from './i18n.js';
 
 const LIMIT = 25;
 const state = { session: { authenticated: false }, refresh: null };
+const drafts = new Map();
+const queueLink = document.querySelector('#nav [data-r="queue"]');
+window.addEventListener('beforeunload', (e) => {
+  if (drafts.size) { e.preventDefault(); e.returnValue = true; }
+});
 let renderToken = 0;
 let uid = 0;
 const main = document.getElementById('main');
@@ -192,6 +197,11 @@ const go = (route, params) => {
 // ---------------------------------------------------------------- shell: auth + router
 function showAuth() {
   ++renderToken;
+  drafts.clear();
+  state.queueKey = null;
+  main.removeAttribute('aria-busy');
+  delete queueLink.dataset.count;
+  stopLive();
   state.refresh = null;
   nav.hidden = true;
   userbox.hidden = true;
@@ -269,7 +279,10 @@ function startLive() {
   const busy = () => main.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
   live.onmessage = () => {
     clearTimeout(timer);
-    timer = setTimeout(() => { notifyPending().catch(() => {}); if (!busy()) state.refresh?.().catch(() => {}); }, 500);
+    timer = setTimeout(() => {
+      notifyPending().catch(() => {});
+      if (!document.hidden && (state.queueKey || !busy())) state.refresh?.().catch(() => {});
+    }, 500);
   };
 }
 function stopLive() { live?.close(); live = null; }
@@ -296,11 +309,12 @@ async function route(silent = false) {
   const key = Object.hasOwn(ROUTES, name) ? name : 'dashboard';
   const token = ++renderToken;
   state.refresh = null;
+  state.queueKey = null;
   for (const a of nav.querySelectorAll('a')) {
     if (a.dataset.r === (key === 'job' ? 'jobs' : key)) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
   }
-  if (!silent) main.replaceChildren(h('p', { class: 'muted' }, 'Loading…'));
+  main.setAttribute('aria-busy', 'true');
   try {
     const node = await ROUTES[key](new URLSearchParams(query), args);
     if (token !== renderToken) return;
@@ -309,6 +323,8 @@ async function route(silent = false) {
     if (!silent) main.focus({ preventScroll: true });  // screen readers announce the new page
   } catch (e) {
     if (token === renderToken) main.replaceChildren(h('p', { class: 'error' }, `Failed to load: ${e.message}`));
+  } finally {
+    if (token === renderToken) main.removeAttribute('aria-busy');
   }
 }
 
@@ -451,15 +467,7 @@ async function viewWorkflow() {
       h('ul', { class: 'rules' }, ...st.rules.map((r) => h('li', null, r))),
       !last && h('span', { class: 'arrow', 'aria-hidden': 'true' }, '→'));
   };
-  const needs = d.needs.length
-    ? h('div', { class: 'needs' }, ...d.needs.map((n) => h('a', { class: 'need', href: `#/queue?status=${n.why.includes('publishing failed') ? 'failed' : 'pending'}&project=${n.project_id}` },
-      h('span', { class: 'who' }, n.project, ' ', badge(n.kind === 'pr_review' ? 'PR review' : 'Issue triage', 'kind')),
-      h('span', { class: 'what' }, n.title),
-      h('span', { class: 'why' }, ...n.why.map((w) => badge(w, WHY_CLS[w] || 'warn')), ' ', when(n.created_at)))))
-    : h('p', { class: 'muted empty' }, 'Nothing needs you right now.');
-  return h('div', null, h('h1', null, 'Workflow'),
-    h('section', { class: 'panel' }, h('h2', null, `Needs you (${d.needs_total})`),
-      h('p', { class: 'muted' }, 'Results assigned to you, escalated, overdue, waiting for your approval or failed to publish. Most urgent first.'), needs),
+  return h('div', null, h('h1', null, 'Workflow'), needsPanel(d),
     ...d.projects.map((p) => h('section', { class: `panel flow${p.enabled ? '' : ' off'}` },
       h('h2', null, h('a', { href: `#/projects/${p.id}` }, p.name || p.slug), !p.enabled && badge('disabled', '')),
       h('div', { class: 'pipeline' }, ...p.stages.map((st, i) => stage(st, i === p.stages.length - 1))),
@@ -471,6 +479,18 @@ async function viewWorkflow() {
 }
 
 // ---------------------------------------------------------------- dashboard
+function needsPanel(d) {
+  return h('section', { class: 'panel attention' },
+    h('h2', null, `${t('Needs you')} (${d.needs_total})`),
+    d.needs.length ? h('div', { class: 'needs' }, d.needs.map((n) => h('a', {
+      class: 'need', href: `#/queue?status=${n.why.includes('publishing failed') ? 'failed' : 'pending'}&project=${n.project_id}&item=${n.id}`,
+    }, h('span', { class: 'who' }, n.project, badge(KIND_LABEL[n.kind] || n.kind, 'kind')),
+    h('span', { class: 'what' }, n.title),
+    h('span', { class: 'why' }, n.why.map((w) => badge(w, WHY_CLS[w] || 'warn')), when(n.created_at)))))
+      : h('p', { class: 'muted' }, 'Nothing needs you right now.'),
+    h('a', { href: '#/queue' }, 'Review queue'));
+}
+
 const eventRows = (items, full) => table(
   full ? ['Received', 'Project', 'Kind', 'Action', 'Ref', 'Status', 'Reason', 'Delivery'] : ['Received', 'Project', 'Event', 'Ref', 'Status', 'Reason'],
   items.map((e) => (full
@@ -493,20 +513,23 @@ function trendChart(label, days, values) {
 }
 
 async function viewDashboard() {
+  const overview = h('div');
   const body = h('div');
-  const paint = async () => {
-    const [d, fb, tr, pr] = await Promise.all([api('GET', '/api/dashboard'), api('GET', '/api/stats/feedback'), api('GET', '/api/stats/trends?days=30'), api('GET', '/api/stats/process?days=30')]);
+  const analytics = h('details', { class: 'panel analytics' }, h('summary', null, 'Activity & analytics'), body);
+  const stat = (n, label, href, bad) => h('a', { class: `stat${bad && n > 0 ? ' attn' : ''}`, href },
+    h('span', { class: 'num' }, n), h('span', { class: 'lbl' }, label));
+  let dashboard;
+  const paintAnalytics = async () => {
+    const d = dashboard;
+    const [fb, tr, pr] = await Promise.all([api('GET', '/api/stats/feedback'), api('GET', '/api/stats/trends?days=30'), api('GET', '/api/stats/process?days=30')]);
+    if (dashboard !== d) return;
     const hours = (x) => (x == null ? '-' : x < 1 ? `${Math.round(x * 60)} min` : x < 48 ? `${x.toFixed(1)} h` : `${(x / 24).toFixed(1)} d`);
     const rate = (n, of) => (of ? pct(n / of) : '-');
-    const stat = (n, label, href, bad) => h('a', { class: `stat${bad && n > 0 ? ' attn' : ''}`, href },
-      h('span', { class: 'num' }, n), h('span', { class: 'lbl' }, label));
     body.replaceChildren(
       h('div', { class: 'stats' },
         stat(d.projects, 'Projects', '#/projects'),
-        stat(d.outbox_pending, 'Pending in outbox', '#/queue?status=pending'),
         stat(d.jobs_queued, 'Queued jobs', '#/jobs?status=queued'),
         stat(d.jobs_failed, 'Failed jobs', '#/jobs?status=failed', true),
-        stat(d.outbox_failed, 'Failed outbox', '#/queue?status=failed', true),
         stat(d.published_7d, 'Published (7 days)', '#/queue?status=published')),
       h('h2', null, 'Last 30 days'),
       h('div', { class: 'trends' }, ...TRENDS.map(([k, label]) => trendChart(label, tr.days, tr.series[k]))),
@@ -521,9 +544,23 @@ async function viewDashboard() {
           `${r.dropped} (${rate(r.dropped, r.approved + r.dropped + r.auto)})`, r.auto, r.pending]), 'No results yet.'),
       table(['Verdict / kind', 'Results', 'Kept', 'Dropped'], fb.verdicts.map((r) => [r.key, r.total, r.approved, r.dropped])));
   };
+  const paint = async () => {
+    const [d, flow] = await Promise.all([api('GET', '/api/dashboard'), api('GET', '/api/workflow')]);
+    dashboard = d;
+    if (token === renderToken) queueLink.dataset.count = d.outbox_pending;
+    overview.replaceChildren(h('div', { class: 'stats' },
+      stat(d.mine, 'Assigned to you', '#/queue?assignee=me'),
+      stat(d.outbox_pending, 'Awaiting approval', '#/queue'),
+      stat(d.outbox_failed, 'Publishing failures', '#/queue?status=failed', true)), needsPanel(flow));
+    if (analytics.open) await paintAnalytics();
+  };
+  analytics.addEventListener('toggle', () => {
+    if (analytics.open) paintAnalytics().catch((e) => body.replaceChildren(h('p', { class: 'error' }, e.message)));
+  });
+  const token = renderToken;
   await paint();
-  state.refresh = paint;
-  return h('div', null, h('h1', null, 'Dashboard'), body);
+  if (token === renderToken) state.refresh = paint;
+  return h('div', { class: 'overview' }, h('h1', null, 'Overview'), overview, analytics);
 }
 
 // ---------------------------------------------------------------- review queue
@@ -2199,6 +2236,7 @@ async function viewAudit(q) {
 
 // ---------------------------------------------------------------- boot
 document.getElementById('logout').addEventListener('click', guard(async () => {
+  if (drafts.size && !confirm('Sign out and discard unsaved drafts?')) return;
   await api('POST', '/api/logout');
   stopLive();
   state.session = { authenticated: false, setup_required: false };
@@ -2240,7 +2278,9 @@ nav.addEventListener('click', (e) => {
 
 window.addEventListener('hashchange', () => route());
 document.addEventListener('visibilitychange', () => { if (!document.hidden) state.refresh?.().catch(() => {}); });
-setInterval(() => { if (!document.hidden) state.refresh?.().catch(() => {}); }, 15000);
+setInterval(() => {
+  if (!document.hidden && (!state.queueKey || live?.readyState !== 1)) state.refresh?.().catch(() => {});
+}, 15000);
 
 (async () => {
   try {
