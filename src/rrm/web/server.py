@@ -290,7 +290,8 @@ class App:
         r("GET", r"/api/projects/(\d+)/members", lambda c, pid: {"items": self.db.members(self._project(pid)["id"]), "roles": list(ROLES)})
         r("PUT", r"/api/projects/(\d+)/members", self.member_set)
         r("GET", "/api/presets", lambda c: {"items": self.db.list_presets()})
-        r("POST", "/api/presets", self.preset_save)
+        r("POST", "/api/presets", lambda c: self.preset_save(c, None))
+        r("PUT", r"/api/presets/(\d+)", lambda c, pid: self.preset_save(c, int(pid)))
         r("DELETE", r"/api/presets/(\d+)", self.preset_delete)
         r("GET", "/api/teams", lambda c: {"items": self.db.list_teams(), "roles": list(ROLES)})
         r("POST", "/api/teams", lambda c: self._team_write(c, None))
@@ -1323,12 +1324,15 @@ class App:
         row = self.db.one(f"SELECT project_id FROM {m.group(1)} WHERE id = ?", (int(m.group(2)),)) if m else None
         return row["project_id"] if row else None
 
-    def preset_save(self, c: "Request") -> dict[str, Any]:
+    def preset_save(self, c: "Request", pid: int | None) -> dict[str, Any]:
+        old = next((p["name"] for p in self.db.list_presets() if p["id"] == pid), None)
         try:
-            saved = self.db.save_preset(c.json())
+            saved = self.db.save_preset(c.json(), pid)
+        except LookupError:
+            raise ApiError(404, "no such preset") from None
         except ValueError as exc:
             raise ApiError(400, str(exc)) from None
-        self.db.audit(c.user["username"], "preset_save", saved["name"])
+        self.db.audit(c.user["username"], "preset_save", saved["name"] if old in (None, saved["name"]) else f"{old} -> {saved['name']}")
         return saved
 
     def preset_delete(self, c: "Request", pid: str) -> dict[str, Any]:

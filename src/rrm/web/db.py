@@ -888,9 +888,19 @@ class WebDB:
             out.append({**{k: r[k] for k in ("id", "name", "description", "updated_at")}, **json.loads(r["config_json"])})
         return out
 
-    def save_preset(self, raw: Any) -> dict[str, Any]:
-        """Create the preset, or replace the one with the same name."""
+    def save_preset(self, raw: Any, preset_id: int | None = None) -> dict[str, Any]:
+        """Create the preset, or replace the one with the same name; with `preset_id`, change that preset (a rename must not take
+        another preset's name). Raises LookupError for an unknown id."""
         p = normalize_preset(raw)
+        if preset_id is not None:
+            try:
+                n = self.x("UPDATE model_presets SET name=?, description=?, config_json=?, updated_at=? WHERE id=?",
+                           (p["name"], p["description"], json.dumps({"llm": p["llm"], "policy": p["policy"]}), now_iso(), preset_id)).rowcount
+            except sqlite3.IntegrityError:
+                raise ValueError(f"a preset named {p['name']!r} already exists") from None
+            if not n:
+                raise LookupError("no such preset")
+            return next(x for x in self.list_presets() if x["id"] == preset_id)
         self.x("INSERT INTO model_presets(name, description, config_json, updated_at) VALUES (?,?,?,?) "
                "ON CONFLICT(name) DO UPDATE SET description=excluded.description, config_json=excluded.config_json, updated_at=excluded.updated_at",
                (p["name"], p["description"], json.dumps({"llm": p["llm"], "policy": p["policy"]}), now_iso()))

@@ -1148,11 +1148,31 @@ async function viewProjects(q, args) {
 // Reusable model setups: a project's Model step can start from one and save its own as one.
 function presetsPanel() {
   const out = h('div');
+  const admin = state.session.role === 'admin';
+  const editForm = (p) => {
+    const pe = policyEditor({ ...DEFAULT_POLICY, ...p.policy });
+    const c = { name: inp('text', p.name, { maxlength: 60 }), desc: inp('text', p.description, { maxlength: 200 }), provider: sel(PROVIDERS, p.llm.provider),
+      model: inp('text', p.llm.model), baseUrl: inp('text', p.llm.base_url, { placeholder: 'provider default' }) };
+    return h('div', { class: 'panel' }, h('h3', null, `Edit preset ${p.name}`),
+      h('div', { class: 'fields' }, field('Name', c.name, 'Renaming does not change projects that used the preset.'), field('Description', c.desc),
+        field('Provider', c.provider), field('Model', c.model), field('Base URL', c.baseUrl)),
+      pe.model,
+      h('div', { class: 'row' },
+        btn('Save preset', async () => {
+          const pol = pe.read();
+          await api('PUT', `/api/presets/${p.id}`, { name: c.name.value.trim(), description: c.desc.value.trim(),
+            llm: { provider: c.provider.value, model: c.model.value.trim(), base_url: c.baseUrl.value.trim() }, policy: Object.fromEntries(MODEL_FIELDS.map(([k]) => [k, pol[k]])) });
+          toast('Preset saved', 'ok');
+          await paint();
+        }, 'primary'),
+        btn('Cancel', () => paint())));
+  };
   const paint = async () => {
     const items = (await api('GET', '/api/presets')).items;
     out.replaceChildren(table(['Name', 'Model', 'Lenses', 'Description', ''], items.map((p) => [
       p.name, p.llm.provider + (p.llm.model ? ` (${p.llm.model})` : ''), p.policy.lenses?.join(', ') || '', p.description,
-      state.session.role === 'admin' && btn('Delete', async () => { if (!confirm(`Delete preset ${p.name}? Projects that used it keep their settings.`)) return; await api('DELETE', `/api/presets/${p.id}`); toast('Preset deleted', 'ok'); await paint(); }, 'small danger'),
+      admin && h('span', { class: 'row' }, btn('Edit', () => out.replaceChildren(editForm(p)), 'small'),
+        btn('Delete', async () => { if (!confirm(`Delete preset ${p.name}? Projects that used it keep their settings.`)) return; await api('DELETE', `/api/presets/${p.id}`); toast('Preset deleted', 'ok'); await paint(); }, 'small danger')),
     ]), 'No presets yet. Save one from a project\'s Model step.'));
   };
   paint().catch(() => out.replaceChildren(h('p', { class: 'error' }, 'Could not load presets.')));
