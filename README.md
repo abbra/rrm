@@ -77,4 +77,4 @@ rrm mcp-serve
 
 ## Web admin UI and webhook backend
 
-`rrm web serve` runs an admin UI, webhook endpoints and a worker that queues PR reviews and issue triage (duplicate detection) for approval before anything is posted to the forge. See [docs/WEB.md](docs/WEB.md).
+`rrm web serve` runs an admin UI, webhook endpoints and a worker that queues PR reviews and issue triage (duplicate detection) for approval before anything is posted to the forge. See [docs/WEB.md](docs/WEB.md). New workflows must meet [docs/WORKFLOWS.md](docs/WORKFLOWS.md).
