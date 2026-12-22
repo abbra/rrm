@@ -21,7 +21,7 @@ def open_requests(db: WebDB, project: dict[str, Any], ref: str = "") -> list[dic
     return out
 
 
-def build(db: WebDB, project_id: int | None = None, who: str = "", state: str = "") -> dict[str, Any]:
+def build(db: WebDB, project_id: int | None = None, who: str = "", state: str = "", limit: int = 500) -> dict[str, Any]:
     """Open requests, optionally of one project or reporter (substring); `counts` ignore the stage filter so it can be changed."""
     now = datetime.now(timezone.utc)
     items: list[dict[str, Any]] = []
@@ -51,4 +51,4 @@ def build(db: WebDB, project_id: int | None = None, who: str = "", state: str = 
     for i in items:
         counts[i["stage"]] = counts.get(i["stage"], 0) + 1
     items = sorted((i for i in items if not state or i["stage"] == state), key=lambda i: -i["days"])
-    return {"items": items[:500], "total": len(items), "counts": counts}
+    return {"items": items[:limit], "total": len(items), "counts": counts}

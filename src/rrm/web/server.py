@@ -68,6 +68,15 @@ class Redirect:
         self.url, self.cookies = url, cookies or []
 
 
+def _csv_text(header: list[str], rows: list[list[Any]], filename: str) -> "Text":
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(header)
+    for r in rows:  # a leading = + - @ would be run as a formula by spreadsheets
+        w.writerow([f"'{v}" if isinstance(v, str) and v[:1] in "=+-@\t\r" else v for v in r])
+    return Text(out.getvalue(), "text/csv; charset=utf-8", filename)
+
+
 class Text:
     """Non-JSON response body; `filename` makes browsers download it."""
 
@@ -245,6 +254,7 @@ class App:
         r("GET", "/api/dashboard", self.dashboard)
         r("GET", "/api/workflow", lambda c: workflow.build(self.db, c.user))
         r("GET", "/api/needinfo", self.needinfo_list)
+        r("GET", "/api/needinfo/export", self.needinfo_export)
         r("GET", "/api/projects", lambda c: {"items": [self.project_public(p, reveal=self._can(c, p["id"], "admin")) for p in self.db.list_projects()]})
         r("POST", "/api/projects", self.project_create)
         r("POST", "/api/projects/import", self.project_import)
@@ -943,6 +953,16 @@ class App:
             raise ApiError(400, "project_id must be a number")
         return needinfo.build(self.db, int(pid) if pid else None, c.query.get("who", "").strip(), c.query.get("stage", ""))
 
+    def needinfo_export(self, c: "Request") -> Text:
+        """The (filtered) open needinfo requests as CSV; reporter addresses are personal data, so admins only."""
+        pid = c.query.get("project_id", "")
+        if pid and not pid.isdigit():
+            raise ApiError(400, "project_id must be a number")
+        d = needinfo.build(self.db, int(pid) if pid else None, c.query.get("who", "").strip(), c.query.get("stage", ""), self.EXPORT_MAX)
+        self.db.audit(c.user["username"], "needinfo_export", f"{len(d['items'])} rows")
+        cols = ["project", "ref", "title", "url", "who", "requested_at", "days", "stage"]
+        return _csv_text(cols, [[i[k] for k in cols] for i in d["items"]], "needinfo.csv")
+
     def event_feed(self, c: "Request") -> dict[str, Any]:
         """Cursor feed of the audit log for other systems: oldest first, resume with `next` as `after`."""
         try:
@@ -974,12 +994,7 @@ class App:
         self.db.audit(c.user["username"], "audit_export", f"{len(rows)} rows as {fmt}")
         if fmt == "json":
             return Text(json.dumps(rows, indent=1), "application/json", "audit.json")
-        out = io.StringIO()
-        w = csv.writer(out)
-        w.writerow(["id", "at", "actor", "action", "detail"])
-        for r in rows:  # a leading = + - @ would be run as a formula by spreadsheets
-            w.writerow([f"'{v}" if isinstance(v, str) and v[:1] in "=+-@\t\r" else v for v in r.values()])
-        return Text(out.getvalue(), "text/csv; charset=utf-8", "audit.csv")
+        return _csv_text(["id", "at", "actor", "action", "detail"], [list(r.values()) for r in rows], "audit.csv")
 
     def cleanup_now(self, c: "Request") -> dict[str, Any]:
         if not self.worker:
@@ -1704,7 +1719,7 @@ def required_role(method: str, path: str) -> str:
     """Least role allowed to call this endpoint: viewers read, approvers also decide on the outbox, admins do the rest."""
     if path in ("/api/session", "/api/password", "/api/logout") or path.startswith("/api/me/"):
         return "viewer"  # everyone manages their own account
-    if path.startswith(("/api/audit", "/api/channels")):
+    if path.startswith(("/api/audit", "/api/channels", "/api/needinfo/export")):
         return "admin"
     if method in ("GET", "HEAD"):
         return "viewer"

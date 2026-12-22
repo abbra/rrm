@@ -325,7 +325,8 @@ async function viewNeedinfo(q) {
   const filters = h('div', { class: 'filters' },
     h('label', null, 'Project', sel([['', 'All'], ...projects.items.map((p) => [p.id, p.name || p.slug])], project, { onchange: (e) => go2({ project: e.target.value }) })),
     h('label', null, 'State', sel([['', 'All'], ...NEEDINFO_STAGES.map((s) => [s, `${s}${d.counts[s] ? ` (${d.counts[s]})` : ''}`])], stage, { onchange: (e) => go2({ stage: e.target.value }) })),
-    searchBox(who, (v) => go2({ who: v }), 'Reporter'));
+    searchBox(who, (v) => go2({ who: v }), 'Reporter'),
+    state.session.role === 'admin' && h('a', { class: 'btn small', href: `/api/needinfo/export${qs({ project_id: project, who, stage })}`, download: '' }, 'Export CSV'));
   return h('div', null, h('h1', null, 'Needinfo'),
     h('p', { class: 'muted' }, 'Bugzilla bugs where rrm asked the reporter for information and the flag is still set, oldest request first. A request disappears when the reporter answers or the bug is closed.'),
     filters,
