@@ -63,6 +63,8 @@ DEFAULT_POLICY: dict[str, Any] = {
     "second_model": "",  # model name (same provider and key) that reviews again; only findings both agree on are kept
     "lenses": [],  # built-in lenses (correctness, security, tests, api-compat, performance, maintainability) or installed skills; each reviews the PR from its angle
     "lens_preflight": [],  # "skill: script [args]": a script of that skill runs before the lens's first model round and its output is given to the model as fact
+    "lens_models": [],  # "lens: model": that lens runs on this model (same provider and key) instead of the project's
+    "synthesis_model": "",  # model for the dedup and synthesis passes; empty: the project's
     "lens_synthesis": True,  # with lenses: also merge duplicate findings and write the summary with the model (two more calls)
     "suggested_changes": False,  # ask for one-click ```suggestion fixes on line comments (GitHub, GitLab; Forgejo shows them as code)
     "repo_context": False,  # also show the model the changed files as they are at the PR head (and likely test files)
@@ -161,13 +163,21 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:
             raise ValueError(f"policy.{key} must be a number between 0 and 1")
         out[key] = float(v)
-    for key in ("ignore_authors", "ignore_labels", "skip_paths", "manual_paths", "ignore_patterns", "cross_project_duplicates", "mail_reply_cc", "priority_rules", "pr_label_rules", "allowed_verdicts", "auto_publish_verdicts", "label_vocabulary", "lenses", "lens_preflight"):
+    for key in ("ignore_authors", "ignore_labels", "skip_paths", "manual_paths", "ignore_patterns", "cross_project_duplicates", "mail_reply_cc", "priority_rules", "pr_label_rules", "allowed_verdicts", "auto_publish_verdicts", "label_vocabulary", "lenses", "lens_preflight", "lens_models"):
         out[key] = _str_list(out[key], key)
     out["lenses"] = list(dict.fromkeys(out["lenses"]))
     if len(out["lenses"]) > 12 or not all(re.fullmatch(r"[a-z0-9-]{1,64}", n) for n in out["lenses"]):
         raise ValueError("policy.lenses must be at most 12 names of lowercase letters, digits and dashes")
     if len(out["lens_preflight"]) > 20 or not all(len(e) <= 500 and re.fullmatch(r"[a-z0-9-]{1,64}: *\S.*", e) for e in out["lens_preflight"]):
         raise ValueError("policy.lens_preflight must be at most 20 entries of the form `skill: script [args]`")
+    if len(out["lens_models"]) > 12 or not all(len(e) <= 200 and re.fullmatch(r"[a-z0-9-]{1,64}: *\S+", e) for e in out["lens_models"]):
+        raise ValueError("policy.lens_models must be entries of the form `lens: model`")
+    out["lens_models"] = [f"{e.split(':', 1)[0]}: {e.split(':', 1)[1].strip()}" for e in out["lens_models"]]
+    if any(e.split(":")[0] not in out["lenses"] for e in out["lens_models"]):
+        raise ValueError("policy.lens_models may only name lenses listed in policy.lenses")
+    if not isinstance(out["synthesis_model"], str) or len(out["synthesis_model"]) > 100:
+        raise ValueError("policy.synthesis_model must be a model name of at most 100 characters (empty for none)")
+    out["synthesis_model"] = out["synthesis_model"].strip()
     if any(e.split(":")[0] not in out["lenses"] for e in out["lens_preflight"]):
         raise ValueError("policy.lens_preflight may only name skills listed in policy.lenses")
     for key in ("allowed_verdicts", "auto_publish_verdicts"):

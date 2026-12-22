@@ -727,6 +727,8 @@ class Worker:
             record = ReviewEngine(bundle, self._llm(project)).review(
                 submission, mode=policy["review_mode"], window_days=policy["window_days"],
                 guidelines=guidelines, chunk=policy["chunk_large_diffs"], context=context, lenses=lenses, run=run,
+                lens_clients={e.split(":", 1)[0]: self._llm(project, e.split(":", 1)[1].strip()) for e in policy["lens_models"]},
+                synthesis_client=self._llm(project, policy["synthesis_model"]) if policy["synthesis_model"] else None,
                 concurrency=self.lens_concurrency, synthesis=policy["lens_synthesis"],
                 thread_init=lambda: setattr(self._job_log.local, "job_id", job["id"]))
             unconfirmed: list[ReviewFinding] = []

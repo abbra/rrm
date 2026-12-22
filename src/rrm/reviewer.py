@@ -123,7 +123,7 @@ class ReviewEngine:
 
     def _ask(self, submission: Submission, diff_text: str, *, mode: str, window_days: int, max_tool_rounds: int,
              guidelines: str, context: str = "", lens: Lens | None = None, run: ScriptRun | None = None,
-             preflight: str = "", grounds: list[str] | None = None) -> tuple[dict[str, Any], str]:
+             preflight: str = "", grounds: list[str] | None = None, client: LLMClient | None = None) -> tuple[dict[str, Any], str]:
         """`lens`: review from one angle; a skill lens brings its own prompt and script tools. `grounds` collects every
         text the model was shown or got back from a tool, for checking quoted evidence."""
         skill = lens.skill if lens else None
@@ -178,7 +178,7 @@ class ReviewEngine:
 
         final_text = ""
         for _ in range(max_tool_rounds + (MAX_TOOL_CALLS if scripts else 0) + 1):
-            resp = self.client.chat(messages, tools=tools)
+            resp = (client or self.client).chat(messages, tools=tools)
             if resp.tool_calls and use_tools:
                 messages.append(
                     {
@@ -227,7 +227,7 @@ class ReviewEngine:
 
         return extract_review_json(final_text), final_text
 
-    def _lens_review(self, submission: Submission, parts: list[str], lens: Lens, run: ScriptRun, *, context: str, **kw: Any) -> tuple[dict[str, Any], str]:
+    def _lens_review(self, submission: Submission, parts: list[str], lens: Lens, run: ScriptRun, *, context: str, client: LLMClient | None, **kw: Any) -> tuple[dict[str, Any], str]:
         grounds = [submission.diff_text, context]
         blocks = []
         for entry in lens.preflight:
@@ -236,7 +236,7 @@ class ReviewEngine:
             out = run_script(path, args, run, timeout=run.preflight_timeout, via_sh=True)
             blocks.append(f"[preflight: {entry}]\n{fence(out, 'text')}")
             grounds.append(out)
-        asked = [self._ask(submission, part, context=context, lens=lens, run=run, preflight="\n\n".join(blocks), grounds=grounds, **kw)
+        asked = [self._ask(submission, part, context=context, lens=lens, run=run, preflight="\n\n".join(blocks), grounds=grounds, client=client, **kw)
                  for part in parts]
         return lens_result(merge_parsed([a[0] for a in asked]), lens, flat("\n".join(grounds))), "\n\n".join(a[1] for a in asked)
 
@@ -256,11 +256,14 @@ class ReviewEngine:
         concurrency: int = 1,
         synthesis: bool = False,
         thread_init: Callable[[], None] | None = None,
+        lens_clients: dict[str, LLMClient] | None = None,
+        synthesis_client: LLMClient | None = None,
     ) -> ReviewRecord:
         """`chunk`: review a diff larger than one prompt in per-file pieces and merge the results.
         `lenses`: one review per lens, at most `concurrency` at a time, merged; `run` says where their scripts run.
         `synthesis`: then deduplicate the merged findings and order them under a written summary (two more model calls).
-        `thread_init` runs first in every lens thread (the caller's per-thread logging state)."""
+        `thread_init` runs first in every lens thread (the caller's per-thread logging state).
+        `lens_clients` gives single lenses their own model (by lens id); `synthesis_client` runs dedup and synthesis; both default to the engine's client."""
         if mode not in ("context", "tools", "hybrid"):
             raise ValueError(f"Unsupported review mode: {mode!r} (expected context|tools|hybrid)")
 
@@ -273,7 +276,8 @@ class ReviewEngine:
                 base = run or ScriptRun()
                 run_ = ScriptRun(base.cwd or tmp, {**base.env, "TABA_DIFF_FILE": str(diff_file)}, base.timeout, base.preflight_timeout)
                 with concurrent.futures.ThreadPoolExecutor(max(1, min(concurrency, len(lenses))), "rrm-lens", initializer=thread_init) as pool:
-                    futures = [pool.submit(contextvars.copy_context().run, self._lens_review, submission, parts, lens, run_, context=context, **kw)
+                    futures = [pool.submit(contextvars.copy_context().run, self._lens_review, submission, parts, lens, run_, context=context,
+                                           client=(lens_clients or {}).get(lens.id), **kw)
                                for lens in lenses]  # results keep the order of the policy, not of completion
                     try:
                         results = [f.result() for f in futures]
@@ -286,9 +290,9 @@ class ReviewEngine:
             final_text = "\n\n".join(f"[lens: {lens.id}]\n{r[1]}" for lens, r in zip(lenses, results))
             if synthesis:
                 notes = []
-                parsed["findings"], note = dedup(self.client, parsed["findings"])
+                parsed["findings"], note = dedup(synthesis_client or self.client, parsed["findings"])
                 notes.append(note)
-                summary, parsed["findings"], note = synthesize(self.client, parsed["findings"], [r[0]["summary"] for r in results])
+                summary, parsed["findings"], note = synthesize(synthesis_client or self.client, parsed["findings"], [r[0]["summary"] for r in results])
                 notes.append(note)
                 parsed["summary"] = summary or parsed["summary"]
                 final_text += "".join(f"\n\n[{n}]" for n in notes if n)
