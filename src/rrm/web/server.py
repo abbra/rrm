@@ -44,7 +44,7 @@ from .backtest import backtest
 from .policy import DEFAULT_POLICY, normalize_policy
 from .triage import TriageResult, triage_comment
 from .tuning import tune
-from .worker import Worker, project_adapter, project_config
+from .worker import Worker, issue_adapter, issue_view, project_adapter, project_config
 
 log = logging.getLogger("rrm.web")
 STATIC_DIR = Path(__file__).parent / "static"
@@ -189,6 +189,8 @@ class App:
         llm = p["llm"]
         out = {k: p[k] for k in ("id", "slug", "name", "forge", "repo", "host", "enabled", "bot_login",
                                  "webhook_secret", "policy", "created_at", "team_id")}
+        tr = p.get("tracker")
+        out["tracker"] = {**{k: tr[k] for k in ("forge", "repo", "host")}, "has_token": bool(tr["token"])} if tr else None
         if p["refs"]["webhook_secret"].startswith(("env:", "file:")):
             out["webhook_secret"] = p["refs"]["webhook_secret"]  # show the reference so saving the form keeps it
         if not reveal:
@@ -332,6 +334,7 @@ class App:
         r("GET", "/api/audit/feed", self.event_feed)
         r("POST", "/api/maintenance/cleanup", self.cleanup_now)
         r("POST", r"/hooks/([a-z0-9-]+)", self.webhook, auth=False)
+        r("POST", r"/hooks/([a-z0-9-]+)/issues", lambda c, slug: self.webhook(c, slug, tracker=True), auth=False)
         r("POST", r"/hooks/([a-z0-9-]+)/sarif", self.sarif_upload, auth=False)
         r("POST", "/integrations/slack", self.slack_action, auth=False)
         r("POST", r"/hooks/([a-z0-9-]+)/mail", lambda c, slug: self.webhook(c, slug, handle_mail), auth=False)
@@ -996,10 +999,12 @@ class App:
         p = self._project(pid)
         if not self.public_url:
             raise ApiError(400, "start the server with --public-url so the forge knows where to deliver")
-        if not (p["token"] or p["llm"].get("github_app")):
+        tracker = bool(c.query.get("tracker")) and bool(p["tracker"])  # ?tracker=1: the issue forge's hook of a split project
+        v = issue_view(p) if tracker else p
+        if not (v["token"] or v["llm"].get("github_app")):
             raise ApiError(400, "the project has no forge token or GitHub App")
         try:
-            res = project_adapter(p).register_webhook(f"{self.public_url}/hooks/{p['slug']}", p["webhook_secret"])
+            res = project_adapter(v).register_webhook(f"{self.public_url}/hooks/{p['slug']}{'/issues' if tracker else ''}", p["webhook_secret"])
         except Exception as exc:  # report forge/permission problems to the admin verbatim
             raise ApiError(502, f"{type(exc).__name__}: {exc}") from None
         self.db.audit(c.user["username"], "webhook_register", f"{p['slug']} {'created' if res['created'] else 'updated'}")
@@ -1064,16 +1069,17 @@ class App:
 
     def project_test(self, c: "Request", pid: str) -> dict[str, Any]:
         p = self._project(pid)
+        tv = issue_view(p)
         try:
-            if p["forge"] in ("gerrit", "azure"):  # review-only forges: check the change/PR listing instead
+            if p["forge"] in ("gerrit", "azure") and not p["tracker"]:  # review-only forges: check the change/PR listing instead
                 n = len(project_adapter(p).list_open_prs(1))
                 return {"ok": True, "message": f"Connected to {p['forge']}:{p['repo']} ({n} sample open review fetched)"}
-            items = project_adapter(p).fetch_issues(TopicClassifier(), state="open", limit=1)
+            items = issue_adapter(p).fetch_issues(TopicClassifier(), state="open", limit=1)
         except ForgeUnsupported as exc:  # reachable and authenticated; only the issue API is gone
-            return {"ok": True, "message": f"Connected to {p['forge']}:{p['repo']}, but {exc}"}
+            return {"ok": True, "message": f"Connected to {tv['forge']}:{tv['repo']}, but {exc}"}
         except Exception as exc:  # report any connectivity/auth problem to the admin verbatim
             return {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
-        return {"ok": True, "message": f"Connected to {p['forge']}:{p['repo']} ({len(items)} sample issue fetched)"}
+        return {"ok": True, "message": f"Connected to {tv['forge']}:{tv['repo']} ({len(items)} sample issue fetched)"}
 
     def project_sync(self, c: "Request", pid: str) -> dict[str, Any]:
         p = self._project(pid)
@@ -1413,7 +1419,7 @@ class App:
         return {"updated": done}
 
     # ---- webhooks ---------------------------------------------------------------------
-    def webhook(self, c: "Request", slug: str, handler: Any = handle_webhook) -> dict[str, Any]:
+    def webhook(self, c: "Request", slug: str, handler: Any = handle_webhook, tracker: bool = False) -> dict[str, Any]:
         p = self.db.get_project_by_slug(slug)
         if not p:
             raise ApiError(404, "unknown project")
@@ -1421,7 +1427,7 @@ class App:
         size = _int(c.headers.get("Content-Length"), 0, 0, 10**12)
         try:
             body = c.body(MAX_HOOK_BODY)
-            result = handler(self.db, p, c.headers, body)
+            result = handler(self.db, p, c.headers, body, tracker=True) if tracker else handler(self.db, p, c.headers, body)
         except (WebhookError, ApiError) as exc:
             status, msg = exc.status, str(exc) if isinstance(exc, WebhookError) else exc.message
             log.warning("webhook for %s rejected: %s", slug, msg)
@@ -1430,7 +1436,8 @@ class App:
             raise ApiError(status, msg) from None
         keep = result["status"] in ("queued", "ignored") and len(body) <= MAX_STORED_PAYLOAD  # only authenticated ones
         self.db.log_delivery(p["id"], delivery, event, result["status"], 200, result.get("reason", ""), c.ip, size,
-                             headers=replay_headers(c.headers) if keep else None, payload=body if keep else None)
+                             headers={**replay_headers(c.headers), **({"x-rrm-tracker": "1"} if tracker else {})} if keep else None,
+                             payload=body if keep else None)
         self.webhook_counts.inc(slug, result["status"])
         return result
 

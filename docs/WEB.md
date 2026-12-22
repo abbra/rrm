@@ -123,6 +123,12 @@ Forge `bugzilla` triages bugs (issues only: no pull-request review). `repo` is t
 
 Bugzilla has no built-in webhooks. Either set `poll_minutes` (the worker then lists the open bugs of the product), or have an administrator point a webhook for `bug.create` and `bug.modify` at `/hooks/<slug>` with the webhook secret in the header `X-Webhook-Token`. Payloads for another product are ignored. The bug text is always read over REST, one extra request per bug when listing.
 
+### Split projects (PRs and issues on different forges)
+
+A project's `forge`/`repo`/`token` are where its **pull requests** live. Set `tracker` (`{"forge", "repo", "host", "token"}`, or the **Issues** step of the project page) to read, triage and answer **issues** on another forge, for example GitHub PRs with Bugzilla bugs. The tracker has its own credentials (a GitHub App applies to the PR forge only), and `tracker: null` puts issues back on the project's own forge.
+
+Webhooks: PR events keep going to `/hooks/<slug>`; the issue forge delivers to `/hooks/<slug>/issues` (same secret, verified and parsed as the tracker's forge). In a split project each endpoint ignores the other kind of event, so a forge that sends both cannot queue work against the wrong forge. "Register webhook on issue forge" (`POST /api/projects/<id>/webhook?tracker=1`) creates the hook on the tracker. Polling, "Sync issues", stale nudges, duplicate detection and publishing of issue results all use the tracker; review results are still published on the PR forge. Issues from the two forges share the project's review memory, so numbers are only unique within the tracker.
+
 ### Forge rate limits
 
 REST calls honour `Retry-After` and the reset headers (`X-RateLimit-Reset`, GitLab's `RateLimit-Reset`) and retry up to 4 attempts, never waiting longer than 60 s. The `gh`/`glab`/`fj` CLI paths retry on rate-limit/429 stderr with exponential backoff; `glab issue list` now pages past 100 items (`gh` paginates itself; `fj issue search` is not paged).

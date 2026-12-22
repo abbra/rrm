@@ -55,7 +55,8 @@ CREATE TABLE IF NOT EXISTS projects (
     id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, forge TEXT NOT NULL,
     repo TEXT NOT NULL, host TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,
     bot_login TEXT NOT NULL DEFAULT '', token TEXT NOT NULL DEFAULT '', webhook_secret TEXT NOT NULL,
-    llm_json TEXT NOT NULL, policy_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    llm_json TEXT NOT NULL, policy_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    tracker_json TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     delivery_id TEXT NOT NULL, kind TEXT NOT NULL, action TEXT NOT NULL DEFAULT '', ref TEXT NOT NULL DEFAULT '',
@@ -172,6 +173,8 @@ class WebDB:
             self.conn.execute("ALTER TABLE users ADD COLUMN sso TEXT NOT NULL DEFAULT ''")
         if "edited" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(outbox)")}:
             self.conn.execute("ALTER TABLE outbox ADD COLUMN edited INTEGER NOT NULL DEFAULT 0")
+        if "tracker_json" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(projects)")}:  # pre-split-project DBs
+            self.conn.execute("ALTER TABLE projects ADD COLUMN tracker_json TEXT NOT NULL DEFAULT ''")
         if "team_id" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(projects)")}:
             self.conn.execute("ALTER TABLE projects ADD COLUMN team_id INTEGER")
         if "assignee" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(outbox)")}:
@@ -551,6 +554,11 @@ class WebDB:
         if r["llm"].get("github_app"):
             r["llm"]["github_app"]["private_key"] = self._open(r["llm"]["github_app"]["private_key"])
         r["policy"] = {**DEFAULT_POLICY, **json.loads(r.pop("policy_json"))}  # projects saved before a policy key existed
+        tr = json.loads(r.pop("tracker_json") or "null")  # issues live on another forge than the PRs
+        if tr:
+            tr["ref"] = self._open(tr["token"])
+            tr["token"] = self.resolve_ref(tr["ref"])
+        r["tracker"] = tr
         return r
 
     def get_project(self, project_id: int) -> dict[str, Any] | None:
@@ -592,6 +600,24 @@ class WebDB:
                 raise ValueError("bugzilla needs a product as the repo and the server URL as the host (https://bugzilla.example.org)")
         elif not repo or repo.count("/") < 1:
             raise ValueError("repo must look like owner/name (or group/project)")
+        tracker = existing["tracker"] if existing else None
+        if "tracker" in data:
+            t = data["tracker"] or {}
+            if not t.get("forge"):
+                tracker = None  # null or empty: issues are on the project's own forge again
+            else:
+                tf = str(t["forge"]).lower()
+                tf = "forgejo" if tf == "gitea" else tf
+                trepo, thost = str(t.get("repo", "")).strip().strip("/"), str(t.get("host", "")).strip()
+                if tf not in FORGES:
+                    raise ValueError(f"tracker.forge must be one of {', '.join(FORGES)}")
+                if tf == "bugzilla":
+                    if not trepo or not thost.startswith(("http://", "https://")):
+                        raise ValueError("a bugzilla tracker needs a product as the repo and the server URL as the host")
+                elif not trepo or trepo.count("/") < 1:
+                    raise ValueError("tracker.repo must look like owner/name (or group/project)")
+                keep = tracker["ref"] if tracker and tracker["forge"] == tf else ""
+                tracker = {"forge": tf, "repo": trepo, "host": thost, "token": str(t.get("token") or "") or keep}
         llm_in = data.get("llm") or {}
         llm = {**existing["llm"], "api_key": existing["refs"]["api_key"]} if existing else {"provider": "heuristic", "model": "", "base_url": "", "api_key": ""}
         for k in ("provider", "model", "base_url"):
@@ -626,6 +652,7 @@ class WebDB:
         bot = str(data.get("bot_login", existing["bot_login"] if existing else "")).strip()
         now = now_iso()
         token, secret = self._seal(token), self._seal(secret)
+        tracker_json = json.dumps({**tracker, "token": self._seal(tracker["token"])}) if tracker else ""
         llm = {**llm, "api_key": self._seal(llm.get("api_key", ""))}
         if llm.get("github_app"):
             llm["github_app"] = {**llm["github_app"], "private_key": self._seal(llm["github_app"]["private_key"])}
@@ -643,14 +670,14 @@ class WebDB:
             if existing:
                 self.x(
                     "UPDATE projects SET team_id=?, name=?, forge=?, repo=?, host=?, enabled=?, bot_login=?, token=?, "
-                    "webhook_secret=?, llm_json=?, policy_json=?, updated_at=? WHERE id=?",
-                    (team_id, name, forge, repo, host, int(enabled), bot, token, secret, json.dumps(llm), json.dumps(policy), now, project_id),
+                    "webhook_secret=?, llm_json=?, policy_json=?, tracker_json=?, updated_at=? WHERE id=?",
+                    (team_id, name, forge, repo, host, int(enabled), bot, token, secret, json.dumps(llm), json.dumps(policy), tracker_json, now, project_id),
                 )
                 return project_id  # type: ignore[return-value]
             return self.x(
                 "INSERT INTO projects(team_id, slug, name, forge, repo, host, enabled, bot_login, token, webhook_secret, "
-                "llm_json, policy_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (team_id, slug, name, forge, repo, host, int(enabled), bot, token, secret, json.dumps(llm), json.dumps(policy), now, now),
+                "llm_json, policy_json, tracker_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (team_id, slug, name, forge, repo, host, int(enabled), bot, token, secret, json.dumps(llm), json.dumps(policy), tracker_json, now, now),
             ).lastrowid  # type: ignore[return-value]
         except sqlite3.IntegrityError:
             raise ValueError(f"project slug {slug!r} already exists") from None

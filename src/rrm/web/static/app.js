@@ -1168,7 +1168,14 @@ async function viewProject(id) {
       placeholder: p.github_app ? 'key set — leave empty to keep' : '-----BEGIN RSA PRIVATE KEY-----' }),
     apiKey: inp('password', '', { autocomplete: 'new-password', placeholder: p.llm?.has_api_key ? 'key set — leave empty to keep' : 'API key (if required)' }),
   };
+  const tr = p.tracker;
+  c.split = cbox(!!tr);
+  c.tForge = sel(FORGES, tr?.forge || 'bugzilla');
+  c.tRepo = inp('text', tr?.repo, { placeholder: 'owner/name, group/project or Bugzilla product' });
+  c.tHost = inp('text', tr?.host, { placeholder: 'server URL (required for Bugzilla)' });
+  c.tToken = inp('password', '', { autocomplete: 'new-password', placeholder: tr?.has_token ? 'token set — leave empty to keep' : 'tracker access token / API key' });
   const urlOut = h('code');
+  const issueUrl = h('code');
   const howto = h('ol');
   c.useApp = cbox(!!p.github_app);
   const rv = revealer();
@@ -1184,6 +1191,7 @@ async function viewProject(id) {
       policy: policy.read(),
     };
     if (c.token.value) body.token = c.token.value;
+    body.tracker = c.split.checked ? { forge: c.tForge.value, repo: c.tRepo.value.trim(), host: c.tHost.value.trim(), token: c.tToken.value } : null;
     if (c.useApp.checked) {
       body.github_app = { app_id: c.appId.value.trim(), installation_id: c.installId.value.trim(), private_key: c.appKey.value.trim() };
     } else if (p.github_app) body.github_app = {};  // unticked: remove the app
@@ -1205,6 +1213,10 @@ async function viewProject(id) {
       when_(() => c.forge.value === 'github' && c.useApp.checked, h('div', { class: 'fields' },
         field('App ID', c.appId), field('Installation ID', c.installId),
         field(p.github_app ? 'Private key (set)' : 'Private key', c.appKey, 'PEM of the app. Installation tokens are minted and renewed automatically; needs the openssl binary on the server.')))] },
+    { title: 'Issues', ok: () => !c.split.checked || c.tRepo.value.trim(), body: [
+      checkField('Issues live on a different forge', c.split, 'Pull requests stay on the forge above; issues are read, triaged and answered on this one.'),
+      when_(() => c.split.checked, h('div', { class: 'fields' }, field('Forge', c.tForge), field('Repository', c.tRepo, 'owner/name, group/project or the Bugzilla product.'),
+        field('Host', c.tHost), field(tr?.has_token ? 'Token (set)' : 'Token', c.tToken, 'Separate credentials for the issue forge.')))] },
     { title: 'Behaviour', ok: () => true, body: [h('p', { class: 'muted' }, 'Open a section to change its rules.'), policy.node] },
     { title: 'Model', ok: () => true, body: [
       field('Provider', c.provider, 'heuristic needs no model or key.'),
@@ -1213,6 +1225,8 @@ async function viewProject(id) {
         when_(() => c.provider.value !== 'ollama', field(p.llm?.has_api_key ? 'API key (set)' : 'API key', c.apiKey))))] },
     { title: 'Webhook', ok: () => c.secret.value.length >= 8, body: [
       h('p', null, 'URL: ', urlOut, ' ', btn('Copy', () => copy(urlOut.textContent), 'small')),
+      when_(() => c.split.checked, h('p', null, 'Issue forge URL: ', issueUrl, ' ', btn('Copy', () => copy(issueUrl.textContent), 'small'),
+        h('span', { class: 'help' }, ' Deliver issue events here; pull request events go to the URL above. Same secret. Save first so this takes effect.'))),
       field('Webhook secret', c.secret, 'Takes effect on Save; update the secret in the forge as well.'),
       h('div', { class: 'row' },
         btn('Copy secret', () => copy(c.secret.value), 'small'),
@@ -1224,6 +1238,7 @@ async function viewProject(id) {
     createLabel: 'Save',
     onRefresh: () => {
       urlOut.textContent = `${base}${p.webhook_path || `/hooks/${c.slug.value}`}`;
+      issueUrl.textContent = `${urlOut.textContent}/issues`;
       howto.replaceChildren(...HOWTO[c.forge.value].map((l) => h('li', null, l)));
     },
     submit: async () => {
@@ -1275,6 +1290,10 @@ function projectActions(p) {
       btn('Register webhook on forge', async () => {
         const r = await api('POST', path('webhook'));
         toast(r.created ? 'Webhook created on the forge' : 'Existing webhook updated', 'ok');
+      }),
+      p.tracker && btn('Register webhook on issue forge', async () => {
+        const r = await api('POST', path('webhook?tracker=1'));
+        toast(r.created ? 'Webhook created on the issue forge' : 'Existing webhook updated', 'ok');
       }),
       btn('Erase a person…', async () => {
         const who = prompt('Login, name or e-mail address to erase from this project:');

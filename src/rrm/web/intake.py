@@ -25,7 +25,8 @@ def _skip_reason(project: dict[str, Any], ev: WebhookEvent) -> str:
 def _decide(project: dict[str, Any], ev: WebhookEvent) -> tuple[str, str, str]:
     """-> (status, reason, job_kind). job_kind '' means no job."""
     policy = project["policy"]
-    if ev.repo and ev.repo.lower() != project["repo"].lower():
+    repo = project["tracker"]["repo"] if ev.kind == "issue" and project.get("tracker") else project["repo"]
+    if ev.repo and ev.repo.lower() != repo.lower():
         return "ignored", f"event is for another repository ({ev.repo})", ""
     if ev.kind == "ping":
         return "ignored", "ping", ""
@@ -93,19 +94,33 @@ def handle_mail(db: WebDB, project: dict[str, Any], headers: Mapping[str, str], 
     return _process(db, project, ev)
 
 
-def handle_webhook(db: WebDB, project: dict[str, Any], headers: Mapping[str, str], body: bytes) -> dict[str, Any]:
-    """Process one delivery. Raises WebhookError for unauthenticated or malformed requests."""
-    verify_signature(project["forge"], headers, body, project["webhook_secret"])
+def _split(project: dict[str, Any], ev: WebhookEvent, from_tracker: bool) -> WebhookEvent | None:
+    """In a split project each forge's deliveries carry only its own kind of event; the other kind is ignored."""
+    if not project.get("tracker"):
+        return ev
+    return ev if (ev.kind == "issue") == from_tracker or ev.kind not in ("issue", "pull_request", "command") else None
+
+
+def handle_webhook(db: WebDB, project: dict[str, Any], headers: Mapping[str, str], body: bytes, tracker: bool = False) -> dict[str, Any]:
+    """Process one delivery (from the issue tracker's own forge when `tracker`). Raises WebhookError for unauthenticated or malformed requests."""
+    forge = project["tracker"]["forge"] if tracker and project.get("tracker") else project["forge"]
+    verify_signature(forge, headers, body, project["webhook_secret"])
     if not project["enabled"]:
         return {"status": "ignored", "reason": "project disabled"}
-    return _process(db, project, parse_event(project["forge"], headers, body))
+    ev = parse_event(forge, headers, body)
+    if _split(project, ev, tracker) is None:
+        reason = f"{ev.kind} events arrive from the {'PR' if tracker else 'issue'} forge in a split project"
+        db.record_event(project["id"], ev.delivery_id, ev.kind, ev.action, ev.ref, "ignored", reason)
+        return {"status": "ignored", "reason": reason}
+    return _process(db, project, ev)
 
 
 def replay_webhook(db: WebDB, project: dict[str, Any], headers: Mapping[str, str], body: bytes, replay_id: str) -> dict[str, Any]:
     """Re-run a stored, previously authenticated delivery through the *current* policy.
 
     No signature check (the admin triggered it) and a fresh delivery id, so it is not dropped as a duplicate."""
-    ev = dataclasses.replace(parse_event(project["forge"], headers, body), delivery_id=replay_id)
+    forge = project["tracker"]["forge"] if headers.get("x-rrm-tracker") and project.get("tracker") else project["forge"]
+    ev = dataclasses.replace(parse_event(forge, headers, body), delivery_id=replay_id)
     return _process(db, project, ev)
 
 

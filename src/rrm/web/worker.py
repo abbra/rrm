@@ -65,6 +65,19 @@ def project_adapter(project: dict[str, Any]) -> ForgeAdapter:
     return create_forge_adapter(project["forge"], repo=project["repo"], host=project["host"], token=token, use_cli=False)
 
 
+def issue_view(project: dict[str, Any]) -> dict[str, Any]:
+    """The project as seen by its issue tracker: itself, or (split projects) a copy pointing at the tracker's forge."""
+    tr = project.get("tracker")
+    if not tr:
+        return project
+    return {**project, "forge": tr["forge"], "repo": tr["repo"], "host": tr["host"], "token": tr["token"],
+            "llm": {**project["llm"], "github_app": None}}  # an installation token belongs to the PR forge
+
+
+def issue_adapter(project: dict[str, Any]) -> ForgeAdapter:
+    return project_adapter(issue_view(project))
+
+
 def project_llm(project: dict[str, Any], model: str = ""):
     llm = project["llm"]
     return create_llm_client(llm["provider"], model=model or llm["model"], api_key=llm["api_key"], base_url=llm["base_url"])
@@ -243,7 +256,7 @@ class Worker:
                                   title=pr["title"], author=pr["author"].lower(), labels=pr["labels"], draft=pr["draft"], raw_event="poll")
                 feed(ev, first or (handled and not polled))
         if policy["triage_issues"]:
-            for it in adapter.fetch_issues(TopicClassifier(project_config(self.root, project).topic_rules), state="open", limit=100):
+            for it in issue_adapter(project).fetch_issues(TopicClassifier(project_config(self.root, project).topic_rules), state="open", limit=100):
                 if self.db.one("SELECT 1 FROM events WHERE project_id=? AND kind='issue' AND ref=?", (pid, it.external_id)):
                     continue
                 ev = WebhookEvent("issue", "opened", f"poll:issue:{it.external_id}", ref=it.external_id, title=it.title, author=it.author.lower(),
@@ -350,7 +363,7 @@ class Worker:
         with StoreBundle(project_config(self.root, project)) as bundle:
             rows = bundle.forums.conn.execute(
                 "SELECT external_id, title, url FROM forum_items WHERE source_kind = ? AND status = 'open' "
-                "AND updated_at < ? ORDER BY updated_at LIMIT 50", (f"{project['forge']}_issue", cutoff)).fetchall()
+                "AND updated_at < ? ORDER BY updated_at LIMIT 50", (f"{issue_view(project)['forge']}_issue", cutoff)).fetchall()
         made = 0
         for r in rows:
             ref = str(r["external_id"])
@@ -377,7 +390,7 @@ class Worker:
                 with StoreBundle(project_config(self.root, project)) as bundle:
                     rows = bundle.forums.conn.execute(
                         "SELECT external_id, title, url FROM forum_items WHERE source_kind = ? AND status = 'open' "
-                        "AND updated_at < ? ORDER BY updated_at LIMIT 50", (f"{project['forge']}_issue", cutoff)).fetchall()
+                        "AND updated_at < ? ORDER BY updated_at LIMIT 50", (f"{issue_view(project)['forge']}_issue", cutoff)).fetchall()
                 for r in rows:
                     ref = str(r["external_id"])
                     nudged = self.db.one("SELECT 1 FROM outbox WHERE project_id=? AND kind='issue_triage' AND verdict='stale' "
@@ -629,8 +642,8 @@ class Worker:
         issue = job["payload"].get("issue")
         if issue:
             topics = classifier.classify(text=f"{issue['title']}\n{issue['body']}", labels=issue["labels"])
-            return issue_to_forum_item(project["forge"], issue, topics)
-        return fetch_issue_item(project_adapter(project), project, job["ref"], classifier)
+            return issue_to_forum_item(issue_view(project)["forge"], issue, topics)
+        return fetch_issue_item(issue_adapter(project), issue_view(project), job["ref"], classifier)
 
     @staticmethod
     def _history_labels(bundle: StoreBundle, item: Any) -> list[str]:
@@ -724,7 +737,7 @@ class Worker:
 
     def _sync_issues(self, project: dict[str, Any], job: dict[str, Any]) -> str:
         cfg = project_config(self.root, project)
-        items = project_adapter(project).fetch_issues(TopicClassifier(cfg.topic_rules), state="all", limit=200)
+        items = issue_adapter(project).fetch_issues(TopicClassifier(cfg.topic_rules), state="all", limit=200)
         with StoreBundle(cfg) as bundle:
             n = bundle.forums.upsert_many(items)
         return f"synced {n} issues"
@@ -747,7 +760,7 @@ class Worker:
                     result["mail"] = {"to": [m["from"], *project["policy"]["mail_reply_cc"]]}
                     done.append("mail")
             else:
-                adapter = project_adapter(project)
+                adapter = project_adapter(project) if item["kind"] == "pr_review" else issue_adapter(project)
                 ref = item["target_ref"]
                 if item["kind"] == "pr_review":
                     if "review" not in done:
