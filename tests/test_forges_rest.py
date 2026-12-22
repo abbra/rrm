@@ -544,3 +544,40 @@ def test_gerrit_and_azure_show_suggestions_as_plain_code_and_gerrit_falls_back_w
     a = create_forge_adapter("azure", repo="demo/repo", host=mock.url + "/acme", token="pat", use_cli=False)
     a.post_review_inline("9", "summary", "comment", [fence])
     assert "```suggestion" not in mock.sent()[0][2]["comments"][0]["content"]
+
+
+def test_bugzilla_lists_reads_comments_labels_and_closes_bugs(mock: MockForge) -> None:
+    bug = {"id": 5, "summary": "Crash on start", "status": "NEW", "resolution": "", "creator": "bob@example.org", "keywords": ["regression"],
+           "whiteboard": "[old]", "creation_time": "2026-01-01T00:00:00Z", "last_change_time": "2026-01-02T00:00:00Z"}
+    mock.responses.update({
+        ("GET", "/rest/bug"): lambda q: {"bugs": [bug, {**bug, "id": 6, "status": "RESOLVED", "resolution": "FIXED"}]},
+        ("GET", "/rest/bug/5"): {"bugs": [bug]},
+        ("GET", "/rest/bug/5/comment"): {"bugs": {"5": {"comments": [{"count": 0, "text": "It crashes."}, {"count": 1, "text": "me too"}]}}},
+        ("GET", "/rest/bug/6/comment"): {"bugs": {"6": {"comments": []}}},
+        ("POST", "/rest/bug/5/comment"): {"id": 77},
+        ("PUT", "/rest/bug/5"): {"bugs": []},
+    })
+    bz = create_forge_adapter("bugzilla", repo="Red Hat Linux", host=mock.url, token="key-1", use_cli=False)
+    got = bz.fetch_issues(TopicClassifier(), state="open", limit=10)
+    assert [(i.external_id, i.status, i.body) for i in got] == [("5", "open", "It crashes."), ("6", "closed", "")]
+    assert got[0].labels == ["regression", "old"] and got[0].source_kind == "bugzilla_issue"
+    assert got[0].url == f"{mock.url}/show_bug.cgi?id=5"
+    listing = mock.requests[0]
+    assert "product=Red%20Hat%20Linux" in listing["path"] and "status=__open__" in listing["path"]
+    assert listing["headers"]["X-Bugzilla-Api-Key"] == "key-1"
+    assert bz.fetch_issue("5", TopicClassifier()).title == "Crash on start"
+
+    mock.requests.clear()
+    assert bz.post_issue_comment("5", "looks like #3")["id"] == 77
+    assert bz.add_issue_labels("5", ["old", "topic:auth"])["labels"] == ["topic:auth"]  # a tag already there is not repeated
+    bz.close_issue("5", duplicate_of="#3")
+    bz.close_issue("5", duplicate_of="other-project#9")  # not a bug of this server
+    assert [(m, p.split("?")[0], b) for m, p, b in mock.sent() if m != "GET"] == [
+        ("POST", "/rest/bug/5/comment", {"comment": "looks like #3"}),
+        ("PUT", "/rest/bug/5", {"whiteboard": "[old] [topic:auth]"}),
+        ("PUT", "/rest/bug/5", {"status": "RESOLVED", "resolution": "DUPLICATE", "dupe_of": 3}),
+        ("PUT", "/rest/bug/5", {"status": "RESOLVED", "resolution": "INVALID"}),
+    ]
+    with pytest.raises(Exception, match="no pull requests"):
+        bz.fetch_submission("1", TopicClassifier())
+    assert bz.list_open_prs() == []

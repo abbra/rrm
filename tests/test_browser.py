@@ -156,7 +156,7 @@ def test_new_project_wizard_reveals_steps_and_creates_the_project(web: Harness, 
                                       "e.dispatchEvent(new Event('input', {bubbles: true})); })()")
     assert chrome.eval("document.querySelector('form.wizard button[type=submit]').disabled")  # nothing entered yet
     assert not chrome.eval(visible("input[placeholder='forge access token']"))  # revealed only once a repository is named
-    fill("input[placeholder='owner/name or group/project']", "acme/Widgets Core")
+    fill("input[placeholder='owner/name, group/project or Bugzilla product']", "acme/Widgets Core")
     assert chrome.eval(visible("input[placeholder='forge access token']"))
     assert chrome.eval("[...document.querySelectorAll('.wizard-step input')].some((e) => e.value === 'widgets-core')")  # slug from the repo
     chrome.eval("document.querySelector('form.wizard button[type=submit]').click()")

@@ -95,7 +95,7 @@ class FakeAdapter:
         self.calls.append(("pr_labels", (pr_id, labels)))
         return {}
 
-    def close_issue(self, issue_id):
+    def close_issue(self, issue_id, duplicate_of=""):
         self.calls.append(("close", issue_id))
         return {}
 
@@ -3548,3 +3548,59 @@ def test_workflow_shows_stage_counts_and_what_needs_the_user(web: Harness) -> No
     web.db.x("UPDATE outbox SET assignee=''")  # unassigned work is any approver's to pick up
     needs = [n for n in web.req("GET", "/api/workflow")[1]["needs"] if n["project_id"] == p["id"]]
     assert len(needs) == 2 and needs[0]["why"][-1] == "overdue" and needs[1]["why"] == ["unassigned"]  # urgent first
+
+
+def test_bugzilla_project_validation_and_webhook(web: Harness) -> None:
+    body = {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": "https://bugzilla.example.org"}
+    assert web.req("POST", "/api/projects", {**body, "host": ""})[0] == 400  # the server URL is required
+    assert web.req("POST", "/api/projects", {**body, "repo": ""})[0] == 400  # so is the product
+    s, p = web.req("POST", "/api/projects", body)
+    assert s == 200, p
+
+    def send(payload: dict[str, Any], token: str | None = None):
+        return web.req("POST", "/hooks/bz", raw=json.dumps(payload).encode(), csrf=False,
+                       headers={"X-Webhook-Token": token or p["webhook_secret"]})
+
+    bug = {"id": 12, "summary": "Crash", "status": {"name": "NEW"}, "product": "Fedora", "creator": {"login": "bob@example.org"}}
+    assert send({"event": {"action": "create"}, "bug": bug}, token="wrong")[0] == 401
+    assert send({"event": {"action": "create"}, "bug": {**bug, "product": "Other"}})[1]["status"] == "ignored"  # another product
+    s, out = send({"event": {"action": "create"}, "bug": bug})
+    assert s == 200 and out.get("status") != "ignored", out
+    assert [(j["kind"], j["ref"]) for j in web.db.q("SELECT kind, ref FROM jobs")] == [("triage_issue", "12")]
+    closed = {"event": {"action": "modify"}, "bug": {**bug, "id": 13, "status": {"name": "RESOLVED"}, "resolution": "FIXED"}}
+    assert send(closed)[0] == 200
+    assert web.db.q("SELECT kind FROM jobs ORDER BY id")[-1]["kind"] == "ingest_issue"  # memory update, no triage
+
+
+def test_bugzilla_bug_is_triaged_over_rest_and_published_as_a_comment(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_forges_rest import MockForge
+
+    monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
+
+    mock = MockForge()
+    try:
+        bug = {"id": 12, "summary": "Crash on start", "status": "NEW", "resolution": "", "creator": "bob@example.org", "keywords": [],
+               "whiteboard": "", "creation_time": "2026-01-01T00:00:00Z", "last_change_time": "2026-01-01T00:00:00Z"}
+        mock.responses.update({
+            ("GET", "/rest/bug/12"): {"bugs": [bug]},
+            ("GET", "/rest/bug/11"): {"bugs": [{**bug, "id": 11}]},
+            ("GET", "/rest/bug/12/comment"): {"bugs": {"12": {"comments": [{"count": 0, "text": "The app crashes when it starts."}]}}},
+            ("GET", "/rest/bug/11/comment"): {"bugs": {"11": {"comments": [{"count": 0, "text": "The app crashes when it starts."}]}}},
+            ("POST", "/rest/bug/12/comment"): {"id": 1},
+            ("PUT", "/rest/bug/12"): {"bugs": []},
+        })
+        s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url, "token": "key"})
+        assert s == 200, p
+        for n in (11, 12):  # the second report is the same crash, so it is flagged as a duplicate of the first
+            hook = {"event": {"action": "create"}, "bug": {"id": n, "summary": "Crash on start", "product": "Fedora"}}
+            assert web.req("POST", "/hooks/bz", raw=json.dumps(hook).encode(), csrf=False, headers={"X-Webhook-Token": p["webhook_secret"]})[0] == 200
+            web.drain()
+        item = web.db.q("SELECT * FROM outbox")[0]
+        assert (item["kind"], item["target_ref"], item["status"]) == ("issue_triage", "12", "pending")
+        assert item["target_url"] == f"{mock.url}/show_bug.cgi?id=12"
+        assert web.req("POST", f"/api/outbox/{item['id']}/approve", {})[0] == 200
+        web.drain()
+        assert web.db.q("SELECT status FROM outbox")[0]["status"] == "published"
+        assert ("POST", "/rest/bug/12/comment") in [(m, path.split("?")[0]) for m, path, _ in mock.sent()]
+    finally:
+        mock.srv.shutdown()
