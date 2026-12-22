@@ -4188,9 +4188,21 @@ def test_model_presets_are_validated_saved_by_name_and_admin_only(web: Harness) 
     actions = [r["action"] for r in web.db.q("SELECT action FROM audit")]
     assert actions.count("preset_save") == 2
 
+    other = web.req("POST", "/api/presets", {**good, "name": "Cheap", "policy": {}})[1]
+    s, renamed = web.req("PUT", f"/api/presets/{saved['id']}", {**good, "name": "Careful 2", "policy": {"lenses": ["tests"]}})
+    assert s == 200 and renamed["id"] == saved["id"] and renamed["name"] == "Careful 2" and renamed["policy"] == {"lenses": ["tests"]}
+    assert sorted(p["name"] for p in web.req("GET", "/api/presets")[1]["items"]) == ["Careful 2", "Cheap"]
+    assert web.req("PUT", f"/api/presets/{saved['id']}", {**good, "name": "Cheap"})[0] == 400  # not another preset's name
+    assert web.req("PUT", f"/api/presets/{saved['id']}", {**good, "policy": {"review_prs": False}})[0] == 400
+    assert web.req("PUT", "/api/presets/9999", good)[0] == 404
+    assert web.req("PUT", f"/api/presets/{saved['id']}", {**good, "name": "Careful 2", "policy": {}})[0] == 200  # same name: just an edit
+    assert [r["detail"] for r in web.db.q("SELECT detail FROM audit WHERE action='preset_save' ORDER BY id")][-3:] == ["Cheap", "Careful -> Careful 2", "Careful 2"]
+    assert web.req("DELETE", f"/api/presets/{other['id']}")[0] == 200
+    web.req("PUT", f"/api/presets/{saved['id']}", {**good, "name": "Careful"})
+
     _login_as(web, "viewer1", "viewer")
     assert web.req("GET", "/api/presets")[0] == 200  # everyone can start from a preset
-    assert web.req("POST", "/api/presets", good)[0] == 403 and web.req("DELETE", f"/api/presets/{saved['id']}")[0] == 403
+    assert web.req("POST", "/api/presets", good)[0] == 403 and web.req("PUT", f"/api/presets/{saved['id']}", good)[0] == 403 and web.req("DELETE", f"/api/presets/{saved['id']}")[0] == 403
     _login_as_existing(web, "admin")
     assert web.req("DELETE", f"/api/presets/{saved['id']}")[0] == 200 and web.req("DELETE", f"/api/presets/{saved['id']}")[0] == 404
     assert web.req("GET", "/api/presets")[1]["items"] == [] and "preset_delete" in [r["action"] for r in web.db.q("SELECT action FROM audit")]

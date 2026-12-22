@@ -249,6 +249,30 @@ def test_wizard_starts_from_a_preset_and_saves_one(web: Harness, chrome: CDP) ->
     assert mine["llm"]["model"] == "llama3:8b" and mine["policy"]["lenses"] == ["security", "tests"] and "api_key" not in mine["llm"]
 
 
+def test_presets_are_renamed_and_edited_on_the_projects_page(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    web.app.setup_token = ""
+    web.db.save_preset({"name": "Careful", "llm": {"provider": "anthropic", "model": "big"}, "policy": {"lenses": ["security"]}})
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/projects")
+    chrome.eval("location.reload()")
+    chrome.wait_for("[...document.querySelectorAll('button')].some((b) => b.textContent === 'Edit')")
+    chrome.eval("[...document.querySelectorAll('button')].find((b) => b.textContent === 'Edit').click()")
+    chrome.wait_for("document.querySelector('.panel h3') && document.querySelector('.panel h3').textContent === 'Edit preset Careful'")
+    set_ = lambda js, v: chrome.eval(f"(() => {{ const e = {js}; e.value = {json.dumps(v)}; e.dispatchEvent(new Event('input', {{bubbles: true}})); }})()")  # noqa: E731
+    by_label = lambda text: ("document.getElementById([...document.querySelectorAll('.panel label')]"  # noqa: E731
+                             f".find((l) => l.textContent.trim().startsWith({json.dumps(text)})).htmlFor)")
+    assert chrome.eval(f"{by_label('Review lenses')}.value") == "security"  # filled from the preset
+    set_(by_label("Name"), "Thorough")
+    set_(by_label("Model"), "bigger")
+    set_(by_label("Review lenses"), "security, tests")
+    chrome.eval("[...document.querySelectorAll('button')].find((b) => b.textContent === 'Save preset').click()")
+    chrome.wait_for("[...document.querySelectorAll('td, .stack td')].some((t) => t.textContent === 'Thorough')")
+    only = web.db.list_presets()
+    assert [p["name"] for p in only] == ["Thorough"] and only[0]["llm"]["model"] == "bigger" and only[0]["policy"]["lenses"] == ["security", "tests"]
+
+
 def test_bugzilla_wizard_has_a_needinfo_step_that_other_forges_skip(web: Harness, chrome: CDP) -> None:  # noqa: F811
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
