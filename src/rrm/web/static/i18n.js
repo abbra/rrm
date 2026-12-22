@@ -3,6 +3,10 @@
 // strings, server error messages) are not translated.
 const CATALOGS = {
   de: {
+    'Source': 'Quelle', 'Bugzilla server URL': 'Bugzilla-Server-URL', 'Bugzilla API key': 'Bugzilla-API-Schlüssel',
+    'Bugzilla product': 'Bugzilla-Produkt', 'Test connection & load products': 'Verbindung testen und Produkte laden',
+    'Choose a product…': 'Produkt auswählen…', 'Polling and sync': 'Abfrage und Synchronisierung',
+    'Bug number:': 'Fehlernummer:', 'Triage bug': 'Fehler einstufen', 'Poll Bugzilla every (minutes)': 'Bugzilla abfragen alle (Minuten)',
     'Workflow': 'Ablauf',
     'Workspace': 'Arbeitsbereich', 'Management': 'Verwaltung', 'Overview': 'Übersicht', 'Needs you': 'Ihre Aufgaben',
     'Mine': 'Meine', 'Failed': 'Fehlgeschlagen', 'All': 'Alle', 'Filters': 'Filter', 'All projects': 'Alle Projekte',
@@ -42,6 +46,10 @@ const CATALOGS = {
     'Sign in': 'Anmelden', 'Password': 'Passwort', 'Save': 'Speichern',
   },
   fr: {
+    'Source': 'Source', 'Bugzilla server URL': 'URL du serveur Bugzilla', 'Bugzilla API key': 'Clé API Bugzilla',
+    'Bugzilla product': 'Produit Bugzilla', 'Test connection & load products': 'Tester la connexion et charger les produits',
+    'Choose a product…': 'Choisir un produit…', 'Polling and sync': 'Interrogation et synchronisation',
+    'Bug number:': 'Numéro du bogue :', 'Triage bug': 'Trier le bogue', 'Poll Bugzilla every (minutes)': 'Interroger Bugzilla toutes les (minutes)',
     'Workflow': 'Flux de travail',
     'Workspace': 'Espace de travail', 'Management': 'Gestion', 'Overview': 'Vue d’ensemble', 'Needs you': 'À traiter',
     'Mine': 'Mes tâches', 'Failed': 'Échecs', 'All': 'Tout', 'Filters': 'Filtres', 'All projects': 'Tous les projets',
@@ -81,6 +89,10 @@ const CATALOGS = {
     'Language': 'Langue', 'Sign in': 'Se connecter', 'Password': 'Mot de passe', 'Save': 'Enregistrer',
   },
   es: {
+    'Source': 'Origen', 'Bugzilla server URL': 'URL del servidor Bugzilla', 'Bugzilla API key': 'Clave de API de Bugzilla',
+    'Bugzilla product': 'Producto de Bugzilla', 'Test connection & load products': 'Probar conexión y cargar productos',
+    'Choose a product…': 'Elegir un producto…', 'Polling and sync': 'Consulta y sincronización',
+    'Bug number:': 'Número de error:', 'Triage bug': 'Clasificar error', 'Poll Bugzilla every (minutes)': 'Consultar Bugzilla cada (minutos)',
     'Workflow': 'Flujo de trabajo',
     'Workspace': 'Espacio de trabajo', 'Management': 'Gestión', 'Overview': 'Resumen', 'Needs you': 'Requiere atención',
     'Mine': 'Mías', 'Failed': 'Fallidas', 'All': 'Todas', 'Filters': 'Filtros', 'All projects': 'Todos los proyectos',

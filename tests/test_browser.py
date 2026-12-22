@@ -163,6 +163,41 @@ def test_every_page_renders_without_script_errors(web: Harness, chrome: CDP) -> 
     assert not bad, bad
 
 
+def test_new_project_wizard_places_issues_and_pull_requests_on_different_forges(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/projects/new")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('form.wizard') !== null")
+    step = "document.querySelector('.wizard-step:not([hidden])')"
+    nxt = "document.querySelector('form.wizard button[type=submit]').click()"
+
+    def set_(sel: str, v: str, ev: str = "input") -> None:
+        chrome.eval(f"(() => {{ const e = {step}.querySelector({json.dumps(sel)}); e.value = {json.dumps(v)}; e.dispatchEvent(new Event({json.dumps(ev)}, {{bubbles: true}})); }})()")
+
+    set_("select", "forgejo", "change")
+    set_("input[placeholder='git.example.org']", "https://codeberg.org")
+    set_("input[placeholder='owner/name or group/project']", "freeipa/freeipa")
+    chrome.eval(nxt)
+    chrome.wait_for(f"{step}.querySelector('h2').textContent === 'Pull requests'")
+    set_("select", "other", "change")  # the first select of this step: where pull requests are
+    chrome.wait_for(f"{step}.querySelector(\"input[placeholder='owner/name or group/project']\") !== null && !{step}.querySelector(\"input[placeholder='owner/name or group/project']\").closest('[hidden]')")
+    set_("input[placeholder='owner/name or group/project']", "freeipa/freeipa")
+    for _ in range(4):
+        chrome.eval(nxt)
+    chrome.wait_for(f"{step}.querySelector('h2').textContent === 'Connect'")
+    assert chrome.eval(f"{step}.innerText.includes('Issue forge URL')")
+    chrome.eval(nxt)
+    chrome.wait_for("location.hash.startsWith('#/projects/') && location.hash !== '#/projects/new'")
+    made = web.req("GET", "/api/projects")[1]["items"][0]
+    p = web.req("GET", f"/api/projects/{made['id']}")[1]
+    assert (p["forge"], p["repo"]) == ("github", "freeipa/freeipa")
+    assert (p["tracker"]["forge"], p["tracker"]["host"], p["tracker"]["repo"]) == ("forgejo", "https://codeberg.org", "freeipa/freeipa")
+    assert p["policy"]["review_prs"] is True
+
+
 def test_new_project_wizard_reveals_steps_and_creates_the_project(web: Harness, chrome: CDP) -> None:  # noqa: F811
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
@@ -177,9 +212,11 @@ def test_new_project_wizard_reveals_steps_and_creates_the_project(web: Harness, 
                                       "e.dispatchEvent(new Event('input', {bubbles: true})); })()")
     assert chrome.eval("document.querySelector('form.wizard button[type=submit]').disabled")  # nothing entered yet
     assert not chrome.eval(visible("input[placeholder='forge access token']"))  # revealed only once a repository is named
-    fill("input[placeholder='owner/name, group/project or Bugzilla product']", "acme/Widgets Core")
+    fill("input[placeholder='owner/name or group/project']", "acme/Widgets Core")
     assert chrome.eval(visible("input[placeholder='forge access token']"))
     assert chrome.eval("[...document.querySelectorAll('.wizard-step input')].some((e) => e.value === 'widgets-core')")  # slug from the repo
+    chrome.eval("document.querySelector('form.wizard button[type=submit]').click()")
+    chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'Pull requests'")
     chrome.eval("document.querySelector('form.wizard button[type=submit]').click()")
     chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'What it does'")
     assert chrome.eval(visible("input[placeholder='ann, bob']"))  # manual: assignment is asked for
@@ -209,8 +246,10 @@ def test_new_project_wizard_saves_its_lens_and_price_fields_in_the_policy(web: H
                                       "e.dispatchEvent(new Event('input', {bubbles: true})); })()")
     by_label = lambda text: ("document.getElementById([...document.querySelectorAll('.wizard-step label')]"  # noqa: E731
                              f".find((l) => l.textContent.trim().startsWith({json.dumps(text)})).htmlFor)")
-    set_("document.querySelector(\"input[placeholder='owner/name, group/project or Bugzilla product']\")", "acme/lensy")
+    set_("document.querySelector(\"input[placeholder='owner/name or group/project']\")", "acme/lensy")
     next_()
+    chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'Pull requests'")
+    chrome.eval("document.querySelector('form.wizard button[type=submit]').click()")
     chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'What it does'")
     next_()
     chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'Model'")
@@ -244,8 +283,10 @@ def test_wizard_starts_from_a_preset_and_saves_one(web: Harness, chrome: CDP) ->
     next_ = lambda: chrome.eval("document.querySelector('form.wizard button[type=submit]').click()")  # noqa: E731
     set_ = lambda sel, v: chrome.eval(f"(() => {{ const e = {sel}; e.value = {json.dumps(v)}; "  # noqa: E731
                                       "e.dispatchEvent(new Event('input', {bubbles: true})); e.dispatchEvent(new Event('change', {bubbles: true})); })()")
-    set_("document.querySelector(\"input[placeholder='owner/name, group/project or Bugzilla product']\")", "acme/preset")
+    set_("document.querySelector(\"input[placeholder='owner/name or group/project']\")", "acme/preset")
     next_()
+    chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'Pull requests'")
+    chrome.eval("document.querySelector('form.wizard button[type=submit]').click()")
     chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'What it does'")
     next_()
     chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'Model'")
@@ -313,12 +354,15 @@ def test_bugzilla_wizard_has_a_needinfo_step_that_other_forges_skip(web: Harness
     fill = lambda sel, v: chrome.eval(f"(() => {{ const e = document.querySelector({json.dumps(sel)}); e.value = {json.dumps(v)}; "  # noqa: E731
                                       "e.dispatchEvent(new Event('input', {bubbles: true})); e.dispatchEvent(new Event('change', {bubbles: true})); })()")
     submit = "document.querySelector('form.wizard button[type=submit]').click()"
-    assert steps() == "Repository,What it does,Model,Connect"
+    assert steps() == "Project,Pull requests,What it does,Model,Connect"
     chrome.eval("(() => { const s = document.querySelector('.wizard-step select'); s.value = 'bugzilla'; s.dispatchEvent(new Event('change', {bubbles: true})); })()")
-    assert steps() == "Repository,What it does,Needinfo,Model,Connect"
-    fill("input[placeholder='owner/name, group/project or Bugzilla product']", "Fedora")
-    fill("input[placeholder='git.example.org']", "https://bugzilla.example.org")
+    assert steps() == "Project,Pull requests,What it does,Needinfo,Model,Connect"
+    fill("input[placeholder='Samba 4.1 and newer']", "Fedora")
+    assert chrome.eval("document.querySelector('form.wizard button[type=submit]').disabled")
+    fill("input[placeholder='https://bugzilla.example.org']", "https://bugzilla.example.org")
     chrome.eval(submit)
+    chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'Pull requests'")
+    chrome.eval("document.querySelector('form.wizard button[type=submit]').click()")
     chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'What it does'")
     chrome.eval(submit)
     chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'Needinfo'")
@@ -330,6 +374,7 @@ def test_bugzilla_wizard_has_a_needinfo_step_that_other_forges_skip(web: Harness
     made = next(x for x in web.req("GET", "/api/projects")[1]["items"] if x["repo"] == "Fedora")
     pol = web.req("GET", f"/api/projects/{made['id']}")[1]["policy"]
     assert made["forge"] == "bugzilla" and pol["ask_missing_info"] and pol["needinfo_flag"]
+    assert not pol["review_prs"] and pol["triage_issues"]
     assert (pol["needinfo_remind_days"], pol["needinfo_close_days"]) == (7, 7)
 
 
@@ -429,8 +474,8 @@ def test_team_and_project_edit_wizards(web: Harness, chrome: CDP) -> None:  # no
     # project edit: every step is open at once, nothing else changes when one field is saved
     before = web.req("GET", f"/api/projects/{p['id']}")[1]
     go(f"projects/{p['id']}", "document.querySelector('form.wizard') !== null")
-    assert chrome.eval("[...document.querySelectorAll('.stepper li')].map((l) => l.innerText).join()") == "Repository,Access,Issues,Behaviour,Model,Webhook"
-    assert chrome.eval("document.querySelectorAll('.stepper a').length") == 5  # all but the current step are links
+    assert chrome.eval("[...document.querySelectorAll('.stepper li')].map((l) => l.innerText).join()") == "Project,Pull requests,Behaviour,Model,Webhook"
+    assert chrome.eval("document.querySelectorAll('.stepper a').length") == 4  # all but the current step are links
     set_("form.wizard input[type=text]", "Renamed")
     chrome.eval(f"{submit}.click()")
     chrome.wait_for("document.querySelector('main h1').textContent === 'Renamed'")
@@ -469,6 +514,33 @@ def test_tables_fit_a_phone(web: Harness, chrome: CDP) -> None:  # noqa: F811
     assert chrome.eval("document.querySelectorAll('.stack td[data-label=Received]').length === 1")
 
 
+def test_bugzilla_product_picker_replaces_an_invalid_product(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    from test_forges_rest import MockForge
+
+    web.app.setup_token = ""
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    server = MockForge()
+    product = "Samba 4.1 and newer"
+    try:
+        server.responses["GET", "/rest.cgi/product"] = {"products": [{"name": product}]}
+        p = web.req("POST", "/api/projects", {"slug": "bz", "forge": "bugzilla", "repo": "samba-bugzilla", "host": server.url})[1]
+        chrome.call("Page.navigate", url=f"{web.base}/#/projects/{p['id']}")
+        chrome.eval("location.reload()")
+        chrome.wait_for("document.querySelector('form.wizard') !== null")
+        chrome.eval("[...document.querySelectorAll('.wizard button')].find(b => b.textContent.includes('load products')).click()")
+        chrome.wait_for("document.querySelector('main').innerText.includes('was not found')")
+        save = "document.querySelector('form.wizard button[type=submit]')"
+        assert chrome.eval(f"{save}.disabled")
+        chrome.eval("(() => { const s = document.querySelector('.wizard option[value=\"Samba 4.1 and newer\"]').parentElement;"
+                    "s.selectedIndex = 1; s.dispatchEvent(new Event('input', {bubbles:true})); })()")
+        chrome.eval(f"{save}.click()")
+        chrome.wait_for("document.querySelector('#toasts').innerText.includes('Project saved')")
+        assert web.req("GET", f"/api/projects/{p['id']}")[1]["repo"] == product
+    finally:
+        server.srv.shutdown()
+
+
 def test_edit_wizard_shows_the_needinfo_step_for_bugzilla_projects(web: Harness, chrome: CDP) -> None:  # noqa: F811
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
@@ -484,7 +556,9 @@ def test_edit_wizard_shows_the_needinfo_step_for_bugzilla_projects(web: Harness,
     chrome.call("Page.navigate", url=f"{web.base}/#/projects/{bz['id']}")
     chrome.eval("location.reload()")
     chrome.wait_for("document.querySelector('form.wizard') !== null")
-    assert chrome.eval(steps) == "Repository,Access,Issues,Behaviour,Needinfo,Model,Webhook"
+    assert chrome.eval(steps) == "Project,Pull requests,Behaviour,Needinfo,Model,Webhook"
+    assert chrome.eval("document.querySelector('main').innerText.includes('Bugzilla API key')")
+    assert chrome.eval("document.querySelector('main').innerText.includes('Triage bug')")
     chrome.eval("[...document.querySelectorAll('.stepper a')].find((a) => a.textContent === 'Needinfo').click()")
     chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'Needinfo'")
     chrome.eval("(() => { const b = [...document.querySelectorAll('.wizard-step:not([hidden]) input[type=checkbox]')][0]; b.click(); })()")
@@ -512,8 +586,10 @@ def test_wizard_asks_for_escalation_quorum_and_stale_reminders(web: Harness, chr
         f"const e = document.getElementById(l.htmlFor) || l.querySelector('input'); e.value = {json.dumps(v)}; e.dispatchEvent(new Event('input', {{bubbles: true}})); }})()")
     visible = lambda text: chrome.eval(  # noqa: E731
         "[...document.querySelectorAll('.wizard-step:not([hidden]) label')].some((x) => x.textContent.startsWith(" + json.dumps(text) + ") && !x.closest('[hidden]'))")
-    fill("input[placeholder='owner/name, group/project or Bugzilla product']", "acme/Gadgets")
+    fill("input[placeholder='owner/name or group/project']", "acme/Gadgets")
     chrome.eval(submit)
+    chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'Pull requests'")
+    chrome.eval("document.querySelector('form.wizard button[type=submit]').click()")
     chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'What it does'")
     assert not visible("Escalate after") and not visible("Propose closing after")  # only asked once there is someone / something to act on
     by_label("Escalate to", "eve")
