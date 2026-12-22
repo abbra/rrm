@@ -53,7 +53,7 @@ def test_install_writes_a_unit_rrm_accepts_and_calls_ipa(env):
     req = next(x for x in c if x.startswith("ipa-getcert request"))
     assert "-K HTTP/rrm.example.test" in req and "-D rrm.example.test" in req and "-f /etc/rrm/tls/server.crt" in req and "-o rrm" in req
     assert "try-restart rrm-web.service" in req
-    assert "firewall-cmd --permanent --add-port=9443/tcp" in c and "systemctl enable --now rrm-web.service" in c and any(x.startswith("useradd") for x in c)
+    assert "firewall-cmd --permanent --add-port=9443/tcp" in c and "systemctl enable rrm-web.service" in c and "systemctl restart rrm-web.service" in c and any(x.startswith("useradd") for x in c)
     # key directory must be reachable by the service user
     assert "chgrp rrm " + str(env.root / "etc/rrm/tls") in c
 
