@@ -3778,6 +3778,23 @@ def test_bugzilla_unanswered_needinfo_gets_a_reminder_then_an_incomplete_close(w
         assert api(f"?project_id={p['id'] + 1}")[1]["total"] == 0 and api("?stage=reminded")[1]["items"] == []
         assert api("?stage=reminded")[1]["counts"] == {"waiting": 1}  # counts ignore the state filter, so it can be changed
         assert api("?project_id=x")[0] == 400
+        import csv as _csv, io as _io
+
+        def export(qs: str = "", cookie: str | None = None) -> tuple[int, str]:
+            try:
+                resp = urllib.request.urlopen(urllib.request.Request(web.base + "/api/needinfo/export" + qs, headers={"Cookie": cookie or web.cookie}))
+            except urllib.error.HTTPError as e:
+                resp = e
+            return resp.status, resp.read().decode()
+
+        s, body = export(f"?project_id={p['id']}")
+        rows = list(_csv.reader(_io.StringIO(body)))
+        assert s == 200 and rows[0][:2] == ["project", "ref"] and rows[1][1] == "5" and rows[1][4] == "bob@example.org" and rows[1][-1] == "waiting"
+        assert len(list(_csv.reader(_io.StringIO(export("?who=nobody")[1])))) == 1  # filters apply: header only
+        assert any(a["action"] == "needinfo_export" for a in web.req("GET", "/api/audit")[1]["items"])
+        _login_as(web, "view", "viewer")
+        assert export(cookie=web.cookie)[0] == 403
+        _login_as_existing(web, "admin")
         assert web.worker.remind_needinfo() == 0  # too early
         web.db.x("UPDATE outbox SET published_at=? WHERE id=?", (ago(8), asked))
         assert web.worker.remind_needinfo() == 1 and web.worker.remind_needinfo() == 0  # one reminder per request
