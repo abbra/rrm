@@ -399,7 +399,9 @@ With `--public-url` set (the host name becomes the WebAuthn relying-party id and
 
 A preset is a named, reusable model setup: provider, model and base URL, plus the model-related policy: `second_model`, `lenses`, `lens_models`, `synthesis_model`, `lens_synthesis`, `lens_preflight` and the prices (`llm_price_in`, `llm_price_out`, `llm_prices`). On a project's Model step (new-project wizard and project page) "Start from a preset…" fills those fields, which you can still change before saving, and "Save as preset" stores the current fields under a name (the same name replaces the preset). The Projects page lists the presets, and admins can edit (including renaming) and delete them. A rename may not take another preset's name; renaming or editing does not change projects that used the preset.
 
-Applying a preset copies its values: later edits or deletion of the preset do not touch projects that used it. A preset never holds an API key (each project has its own) and sets nothing else of the policy. Everyone can read presets; only admins save and delete them (`GET/POST /api/presets`, `PUT/DELETE /api/presets/<id>`; saves and deletes are in the audit log).
+Admins can share presets between servers with "Export presets" (a JSON file, format `rrm-presets/1`: names, descriptions, LLM choice and policy; no keys, no ids) and "Import presets…" on the Projects page. An import is checked as a whole: one invalid preset rejects the file. Presets whose name already exists are skipped, or replaced if you confirm the overwrite prompt (`overwrite: true`); at most 100 per file.
+
+Applying a preset copies its values: later edits or deletion of the preset do not touch projects that used it. A preset never holds an API key (each project has its own) and sets nothing else of the policy. Everyone can read presets; only admins save and delete them (`GET/POST /api/presets`, `PUT/DELETE /api/presets/<id>`, `GET /api/presets/export`, `POST /api/presets/import`; saves and deletes are in the audit log).
 
 ## LLM cost
 

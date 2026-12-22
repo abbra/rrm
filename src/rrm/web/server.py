@@ -41,7 +41,7 @@ from .webhooks import WebhookError, delivery_meta, replay_headers
 from .notify import EVENTS, KINDS, validate_target
 from .erase import erase_in_memory, erase_in_web
 from .backtest import backtest
-from .policy import DEFAULT_POLICY, normalize_policy
+from .policy import DEFAULT_POLICY, normalize_policy, normalize_preset
 from .triage import TriageResult, triage_comment
 from .tuning import tune
 from .worker import Worker, issue_adapter, issue_view, project_adapter, project_config
@@ -290,6 +290,8 @@ class App:
         r("GET", r"/api/projects/(\d+)/members", lambda c, pid: {"items": self.db.members(self._project(pid)["id"]), "roles": list(ROLES)})
         r("PUT", r"/api/projects/(\d+)/members", self.member_set)
         r("GET", "/api/presets", lambda c: {"items": self.db.list_presets()})
+        r("GET", "/api/presets/export", self.preset_export)
+        r("POST", "/api/presets/import", self.preset_import)
         r("POST", "/api/presets", lambda c: self.preset_save(c, None))
         r("PUT", r"/api/presets/(\d+)", lambda c, pid: self.preset_save(c, int(pid)))
         r("DELETE", r"/api/presets/(\d+)", self.preset_delete)
@@ -1323,6 +1325,39 @@ class App:
         m = re.match(r"/api/(outbox|jobs)/(\d+)(?:/|$)", path)
         row = self.db.one(f"SELECT project_id FROM {m.group(1)} WHERE id = ?", (int(m.group(2)),)) if m else None
         return row["project_id"] if row else None
+
+    PRESETS_FORMAT = "rrm-presets/1"
+    PRESETS_IMPORT_MAX = 100
+
+    def preset_export(self, c: "Request") -> Text:
+        presets = [{k: p[k] for k in ("name", "description", "llm", "policy")} for p in self.db.list_presets()]
+        self.db.audit(c.user["username"], "preset_export", f"{len(presets)} presets")
+        return Text(json.dumps({"format": self.PRESETS_FORMAT, "presets": presets}, indent=1), "application/json", "rrm-presets.json")
+
+    def preset_import(self, c: "Request") -> dict[str, Any]:
+        """{"presets": <exported document>, "overwrite"?: bool}: all-or-nothing validation; a preset whose name exists is skipped
+        unless overwrite is true."""
+        b = c.json()
+        doc = b.get("presets")
+        if not isinstance(doc, dict) or doc.get("format") != self.PRESETS_FORMAT or not isinstance(doc.get("presets"), list):
+            raise ApiError(400, f"presets must be an exported document with format {self.PRESETS_FORMAT!r}")
+        if len(doc["presets"]) > self.PRESETS_IMPORT_MAX:
+            raise ApiError(400, f"at most {self.PRESETS_IMPORT_MAX} presets per import")
+        try:
+            clean = [normalize_preset(p) for p in doc["presets"]]
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        have = {p["name"] for p in self.db.list_presets()}
+        created = updated = skipped = 0
+        for p in clean:
+            if p["name"] in have and not b.get("overwrite"):
+                skipped += 1
+                continue
+            self.db.save_preset(p)
+            updated, created = (updated + 1, created) if p["name"] in have else (updated, created + 1)
+            have.add(p["name"])
+        self.db.audit(c.user["username"], "preset_import", f"{created} created, {updated} replaced, {skipped} skipped")
+        return {"created": created, "updated": updated, "skipped": skipped}
 
     def preset_save(self, c: "Request", pid: int | None) -> dict[str, Any]:
         old = next((p["name"] for p in self.db.list_presets() if p["id"] == pid), None)

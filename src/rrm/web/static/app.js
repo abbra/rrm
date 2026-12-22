@@ -1176,8 +1176,16 @@ function presetsPanel() {
     ]), 'No presets yet. Save one from a project\'s Model step.'));
   };
   paint().catch(() => out.replaceChildren(h('p', { class: 'error' }, 'Could not load presets.')));
+  const share = admin && h('div', { class: 'row' },
+    h('a', { class: 'btn small', href: '/api/presets/export', download: '' }, 'Export presets'),
+    importButton('Import presets…', async (presets) => {
+      const overwrite = confirm('Replace presets that already have the same name?\nOK: replace them. Cancel: keep them and import only the new ones.');
+      const r = await api('POST', '/api/presets/import', { presets, overwrite });
+      toast(`${r.created} added, ${r.updated} replaced, ${r.skipped} skipped`, 'ok');
+      await paint();
+    }));
   return h('section', { class: 'panel' }, h('h2', null, 'Model presets'),
-    h('p', { class: 'muted' }, 'Reusable model, lens and price setups. Applying one copies its values into the project; API keys are never part of a preset.'), out);
+    h('p', { class: 'muted' }, 'Reusable model, lens and price setups. Applying one copies its values into the project; API keys are never part of a preset.'), share, out);
 }
 
 const HOWTO = {
