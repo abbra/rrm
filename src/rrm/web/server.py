@@ -261,6 +261,7 @@ class App:
         r("POST", "/api/needinfo/reassign", self.needinfo_reassign)
         r("POST", "/api/needinfo/message", self.needinfo_message)
         r("POST", "/api/needinfo/snooze", self.needinfo_snooze)
+        r("POST", "/api/needinfo/note", self.needinfo_note)
         r("GET", "/api/projects", lambda c: {"items": [self.project_public(p, reveal=self._can(c, p["id"], "admin")) for p in self.db.list_projects()]})
         r("POST", "/api/projects", self.project_create)
         r("POST", "/api/projects/import", self.project_import)
@@ -994,6 +995,24 @@ class App:
             self._decide(c, oid, "approve")
             queued += 1
         return {"queued": queued, "skipped": skipped}
+
+    def needinfo_note(self, c: "Request") -> dict[str, Any]:
+        """Write `note` to the audit log, once per selected open request."""
+        b = c.json()
+        items, note = b.get("items"), str(b.get("note", "")).strip()
+        if not isinstance(items, list) or not items or not all(isinstance(i, dict) and isinstance(i.get("project_id"), int) and isinstance(i.get("ref"), str) for i in items):
+            raise ApiError(400, "items must be a non-empty list of {project_id, ref}")
+        if not note or len(note) > 1000:
+            raise ApiError(400, "note must be 1 to 1000 characters")
+        done = skipped = 0
+        for i in items[:200]:
+            project = self.db.get_project(i["project_id"])
+            if project and needinfo.open_requests(self.db, project, i["ref"]):
+                self.db.audit(c.user["username"], "needinfo_note", f"{project['slug']} #{i['ref']}: {note}")
+                done += 1
+            else:
+                skipped += 1
+        return {"noted": done, "skipped": skipped}
 
     def needinfo_snooze(self, c: "Request") -> dict[str, Any]:
         """Hold back the scheduled reminder and close of the selected open requests for `days` days (0 lifts the snooze)."""
@@ -1839,7 +1858,7 @@ def required_role(method: str, path: str) -> str:
     """Least role allowed to call this endpoint: viewers read, approvers also decide on the outbox, admins do the rest."""
     if path in ("/api/session", "/api/password", "/api/logout") or path.startswith("/api/me/"):
         return "viewer"  # everyone manages their own account
-    if path.startswith(("/api/audit", "/api/channels", "/api/needinfo/export", "/api/needinfo/remind", "/api/needinfo/drop", "/api/needinfo/close", "/api/needinfo/reassign", "/api/needinfo/message", "/api/needinfo/snooze")):
+    if path.startswith(("/api/audit", "/api/channels", "/api/needinfo/export", "/api/needinfo/remind", "/api/needinfo/drop", "/api/needinfo/close", "/api/needinfo/reassign", "/api/needinfo/message", "/api/needinfo/snooze", "/api/needinfo/note")):
         return "admin"
     if method in ("GET", "HEAD"):
         return "viewer"
