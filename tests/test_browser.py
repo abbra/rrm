@@ -269,7 +269,14 @@ def test_presets_are_renamed_and_edited_on_the_projects_page(web: Harness, chrom
     set_(by_label("Review lenses"), "security, tests")
     chrome.eval("[...document.querySelectorAll('button')].find((b) => b.textContent === 'Save preset').click()")
     chrome.wait_for("[...document.querySelectorAll('td, .stack td')].some((t) => t.textContent === 'Thorough')")
-    only = web.db.list_presets()
+    chrome.eval("[...document.querySelectorAll('button')].find((b) => b.textContent === 'New preset').click()")  # and a new one from scratch
+    chrome.wait_for("document.querySelector('.panel h3').textContent === 'New preset'")
+    set_(by_label("Name"), "Fresh")
+    set_(by_label("Model"), "m1")
+    chrome.eval("[...document.querySelectorAll('button')].find((b) => b.textContent === 'Save preset').click()")
+    chrome.wait_for("[...document.querySelectorAll('td, .stack td')].some((t) => t.textContent === 'Fresh')")
+    assert {p["name"]: p["llm"]["model"] for p in web.db.list_presets()}["Fresh"] == "m1"
+    only = [p for p in web.db.list_presets() if p["name"] == "Thorough"]
     assert [p["name"] for p in only] == ["Thorough"] and only[0]["llm"]["model"] == "bigger" and only[0]["policy"]["lenses"] == ["security", "tests"]
 
 
