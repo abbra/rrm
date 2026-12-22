@@ -262,6 +262,7 @@ class App:
         r("POST", "/api/needinfo/message", self.needinfo_message)
         r("POST", "/api/needinfo/snooze", self.needinfo_snooze)
         r("POST", "/api/needinfo/note", self.needinfo_note)
+        r("GET", "/api/needinfo/notes", self.needinfo_notes)
         r("GET", "/api/projects", lambda c: {"items": [self.project_public(p, reveal=self._can(c, p["id"], "admin")) for p in self.db.list_projects()]})
         r("POST", "/api/projects", self.project_create)
         r("POST", "/api/projects/import", self.project_import)
@@ -1013,6 +1014,23 @@ class App:
             else:
                 skipped += 1
         return {"noted": done, "skipped": skipped}
+
+    def needinfo_notes(self, c: "Request") -> dict[str, Any]:
+        """Audit notes of the requests in `?items=<project_id>:<ref>,…` (at most 200), newest first, at most 500."""
+        refs = []
+        for part in c.query.get("items", "").split(",")[:200]:
+            pid, _, ref = part.partition(":")
+            project = self.db.get_project(int(pid)) if pid.isdigit() and ref else None
+            if not project:
+                raise ApiError(400, "items must be a comma-separated list of <project_id>:<ref>")
+            refs.append((project, ref))
+        out: list[dict[str, Any]] = []
+        for project, ref in refs:
+            prefix = f"{project['slug']} #{ref}: "
+            for a in self.db.q("SELECT at, actor, detail FROM audit WHERE action='needinfo_note' AND substr(detail, 1, ?)=? ORDER BY id DESC LIMIT 500", (len(prefix), prefix)):
+                out.append({"project_id": project["id"], "project": project["name"] or project["slug"], "ref": ref, "at": a["at"], "actor": a["actor"], "note": a["detail"][len(prefix):]})
+        out.sort(key=lambda n: n["at"], reverse=True)
+        return {"items": out[:500], "total": len(out)}
 
     def needinfo_snooze(self, c: "Request") -> dict[str, Any]:
         """Hold back the scheduled reminder and close of the selected open requests for `days` days (0 lifts the snooze)."""

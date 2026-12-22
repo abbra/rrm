@@ -382,6 +382,14 @@ async function viewNeedinfo(q) {
     const r = await api('POST', '/api/needinfo/note', { items, note: text });
     toast(`${r.noted} noted${r.skipped ? `, ${r.skipped} skipped` : ''}`, 'ok');
   }, 'small');
+  const notesBox = h('div');
+  const showNotes = btn('Show audit notes', async () => {
+    const items = picked(() => true);
+    if (!items.length) throw new Error('Select at least one request');
+    const r = await api('GET', `/api/needinfo/notes${qs({ items: items.map((i) => `${i.project_id}:${i.ref}`).join(',') })}`);
+    notesBox.replaceChildren(h('section', { class: 'panel' }, h('h2', null, `Audit notes (${r.total})`),
+      table(['When', 'Bug', 'By', 'Note'], r.items.map((n) => [when(n.at), `${n.project} #${n.ref}`, n.actor, n.note]), 'No notes for the selected requests.')));
+  }, 'small');
   const drop = btn('Drop pending reminders', async () => {
     const items = picked((i) => i.stage !== 'waiting');
     if (!items.length) throw new Error('Select at least one request with a pending reminder or close proposal');
@@ -400,7 +408,8 @@ async function viewNeedinfo(q) {
     h('p', { class: 'muted' }, 'Bugzilla bugs where rrm asked the reporter for information and the flag is still set, oldest request first. A request disappears when the reporter answers or the bug is closed.'),
     filters,
     chipsOf.length > 0 && h('p', null, ...chipsOf.map((t) => h('span', { class: 'chip' }, t))),
-    admin && h('p', null, h('label', null, allBox, 'Select all'), ' ', remind, ' ', close, ' ', reassign, ' ', message, ' ', snooze, ' ', note, ' ', drop),
+    admin && h('p', null, h('label', null, allBox, 'Select all'), ' ', remind, ' ', close, ' ', reassign, ' ', message, ' ', snooze, ' ', note, ' ', showNotes, ' ', drop),
+    notesBox,
     table([...(admin ? ['Select'] : []), 'Project', 'Bug', 'Reporter', 'Waiting', 'State', ''], d.items.map((i) => [
       ...(admin ? [pick(i)] : []),
       h('a', { href: `#/projects/${i.project_id}` }, i.project),
