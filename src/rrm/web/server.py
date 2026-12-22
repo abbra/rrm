@@ -263,6 +263,7 @@ class App:
         r("POST", "/api/needinfo/snooze", self.needinfo_snooze)
         r("POST", "/api/needinfo/note", self.needinfo_note)
         r("GET", "/api/needinfo/notes", self.needinfo_notes)
+        r("POST", "/api/needinfo/notes/delete", self.needinfo_notes_delete)
         r("GET", "/api/projects", lambda c: {"items": [self.project_public(p, reveal=self._can(c, p["id"], "admin")) for p in self.db.list_projects()]})
         r("POST", "/api/projects", self.project_create)
         r("POST", "/api/projects/import", self.project_import)
@@ -1031,6 +1032,27 @@ class App:
                 out.append({"project_id": project["id"], "project": project["name"] or project["slug"], "ref": ref, "at": a["at"], "actor": a["actor"], "note": a["detail"][len(prefix):]})
         out.sort(key=lambda n: n["at"], reverse=True)
         return {"items": out[:500], "total": len(out)}
+
+    def needinfo_notes_delete(self, c: "Request") -> dict[str, Any]:
+        """Delete the audit notes of the selected requests; one `needinfo_notes_deleted` entry per request keeps who removed which text."""
+        items = c.json().get("items")
+        if not isinstance(items, list) or not items or not all(isinstance(i, dict) and isinstance(i.get("project_id"), int) and isinstance(i.get("ref"), str) for i in items):
+            raise ApiError(400, "items must be a non-empty list of {project_id, ref}")
+        deleted = 0
+        for i in items[:200]:
+            project = self.db.get_project(i["project_id"])
+            if not project:
+                continue
+            prefix = f"{project['slug']} #{i['ref']}: "
+            with self.db._lock:  # read and delete the same rows
+                rows = self.db.q("SELECT id, detail FROM audit WHERE action='needinfo_note' AND substr(detail, 1, ?)=?", (len(prefix), prefix))
+                for r in rows:
+                    self.db.x("DELETE FROM audit WHERE id=?", (r["id"],))
+            if rows:
+                self.db.audit(c.user["username"], "needinfo_notes_deleted",
+                              f"{prefix}{len(rows)} note(s) removed: " + " | ".join(r["detail"][len(prefix):] for r in rows)[:900])
+                deleted += len(rows)
+        return {"deleted": deleted}
 
     def needinfo_snooze(self, c: "Request") -> dict[str, Any]:
         """Hold back the scheduled reminder and close of the selected open requests for `days` days (0 lifts the snooze)."""
