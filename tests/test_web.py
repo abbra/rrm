@@ -3806,6 +3806,10 @@ def test_bugzilla_unanswered_needinfo_gets_a_reminder_then_an_incomplete_close(w
         web.db.x("UPDATE outbox SET detail_json=json_set(detail_json, '$.snooze_until', ?) WHERE id=?", (ago(1), asked))  # an elapsed snooze no longer holds it back
         assert web.worker.remind_needinfo() == 1 and web.worker.remind_needinfo() == 0  # one reminder per request
         assert any(a["action"] == "needinfo_snooze" for a in web.req("GET", "/api/audit")[1]["items"])
+        note = lambda body: web.req("POST", "/api/needinfo/note", {"items": [{"project_id": p["id"], "ref": "5"}, {"project_id": p["id"], "ref": "99"}], **body})  # noqa: E731
+        assert note({"note": " "})[0] == 400 and note({"note": "x" * 1001})[0] == 400
+        assert note({"note": " customer on holiday "})[1] == {"noted": 1, "skipped": 1}
+        assert [a["detail"] for a in web.req("GET", "/api/audit?q=needinfo_note")[1]["items"]] == ["bz #5: customer on holiday"]
         reminder = web.db.q("SELECT id, status FROM outbox WHERE verdict='needinfo_reminder'")[0]
         assert reminder["status"] == "pending"
         assert stages() == [("5", "bob@example.org", "reminder queued")]
@@ -3983,6 +3987,7 @@ def test_admin_can_send_needinfo_close_proposals_now_for_selected_requests(web: 
         assert any(r[1] == "PUT" and "INCOMPLETE" in json.dumps(r[2]) for r in [(0, q["method"], q["json"]) for q in mock.requests])
         _login_as(web, "view", "viewer")
         assert web.req("POST", "/api/needinfo/close", {"items": sel[:1]})[0] == 403
+        assert web.req("POST", "/api/needinfo/note", {"items": sel[:1], "note": "x"})[0] == 403
     finally:
         mock.srv.shutdown()
 
