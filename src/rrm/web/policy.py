@@ -120,6 +120,37 @@ def _str_list(value: Any, field: str) -> list[str]:
     return [v.strip() for v in value if v.strip()]
 
 
+# The policy keys a model preset sets: how reviews are run and priced, not what they do.
+PRESET_POLICY_KEYS = ("second_model", "lenses", "lens_models", "synthesis_model", "lens_synthesis", "lens_preflight",
+                      "llm_price_in", "llm_price_out", "llm_prices")
+PRESET_PROVIDERS = ("heuristic", "openai", "anthropic", "ollama")
+
+
+def normalize_preset(raw: Any) -> dict[str, Any]:
+    """A model preset (name, description, llm provider/model/base URL, model-related policy keys); raises ValueError.
+    It never holds an API key: each project supplies its own."""
+    if not isinstance(raw, dict):
+        raise ValueError("preset must be an object")
+    name, description = str(raw.get("name", "")).strip(), str(raw.get("description", "")).strip()
+    if not 1 <= len(name) <= 60:
+        raise ValueError("name must be 1-60 characters")
+    if len(description) > 200:
+        raise ValueError("description must be at most 200 characters")
+    llm_in, pol_in = raw.get("llm") or {}, raw.get("policy") or {}
+    if not isinstance(llm_in, dict) or not isinstance(pol_in, dict):
+        raise ValueError("llm and policy must be objects")
+    if set(llm_in) - {"provider", "model", "base_url"}:
+        raise ValueError("llm may only hold provider, model and base_url (a preset never stores an API key)")
+    llm = {k: str(llm_in.get(k, "")).strip()[:200] for k in ("provider", "model", "base_url")}
+    llm["provider"] = llm["provider"] or "heuristic"
+    if llm["provider"] not in PRESET_PROVIDERS:
+        raise ValueError("llm.provider must be " + "|".join(PRESET_PROVIDERS))
+    if set(pol_in) - set(PRESET_POLICY_KEYS):
+        raise ValueError("policy may only hold: " + ", ".join(PRESET_POLICY_KEYS))
+    norm = normalize_policy(pol_in)  # validates the values and how they fit together
+    return {"name": name, "description": description, "llm": llm, "policy": {k: norm[k] for k in PRESET_POLICY_KEYS if k in pol_in}}
+
+
 def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     """Merge `raw` over the defaults and validate every field; raises ValueError."""
     raw = raw or {}

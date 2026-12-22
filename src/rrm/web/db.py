@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from .policy import DEFAULT_POLICY, normalize_policy
+from .policy import DEFAULT_POLICY, normalize_policy, normalize_preset
 from .secretbox import SecretBox
 
 SESSION_TTL = timedelta(days=7)
@@ -105,6 +105,9 @@ CREATE TABLE IF NOT EXISTS llm_model_usage (
     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, day TEXT NOT NULL, model TEXT NOT NULL,
     tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (project_id, day, model));
+CREATE TABLE IF NOT EXISTS model_presets (
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, description TEXT NOT NULL DEFAULT '', config_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS project_members (
     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, role TEXT NOT NULL,
@@ -877,6 +880,24 @@ class WebDB:
             if r["project_id"] not in out or ROLES.index(r["role"]) > ROLES.index(out[r["project_id"]]):
                 out[r["project_id"]] = r["role"]
         return out
+
+    # ---- model presets -----------------------------------------------------------------
+    def list_presets(self) -> list[dict[str, Any]]:
+        out = []
+        for r in self.q("SELECT id, name, description, config_json, updated_at FROM model_presets ORDER BY name"):
+            out.append({**{k: r[k] for k in ("id", "name", "description", "updated_at")}, **json.loads(r["config_json"])})
+        return out
+
+    def save_preset(self, raw: Any) -> dict[str, Any]:
+        """Create the preset, or replace the one with the same name."""
+        p = normalize_preset(raw)
+        self.x("INSERT INTO model_presets(name, description, config_json, updated_at) VALUES (?,?,?,?) "
+               "ON CONFLICT(name) DO UPDATE SET description=excluded.description, config_json=excluded.config_json, updated_at=excluded.updated_at",
+               (p["name"], p["description"], json.dumps({"llm": p["llm"], "policy": p["policy"]}), now_iso()))
+        return next(x for x in self.list_presets() if x["name"] == p["name"])
+
+    def delete_preset(self, preset_id: int) -> bool:
+        return bool(self.x("DELETE FROM model_presets WHERE id=?", (preset_id,)).rowcount)
 
     # ---- teams -------------------------------------------------------------------------
     def list_teams(self) -> list[dict[str, Any]]:

@@ -79,6 +79,11 @@ pid = db.save_project({"slug": "demo", "name": "Demo project", "forge": "github"
                        "webhook_secret": "demo-webhook-secret-123456"})
 core = db.save_team({"name": "Core", "max_projects": 3, "daily_llm_tokens": 200000})
 db.save_team({"name": "Docs", "max_projects": 1})
+db.save_preset({"name": "Thorough", "description": "Three lenses, a strong model for security, cheap merge", "llm": {"provider": "anthropic", "model": "claude-sonnet-4"},
+                "policy": {"lenses": ["security", "tests", "correctness"], "lens_models": ["security: claude-opus-4", "tests: claude-haiku-4"],
+                          "synthesis_model": "claude-haiku-4", "llm_price_in": 3, "llm_price_out": 15, "llm_prices": ["claude-opus-4: 15 75", "claude-haiku-4: 0.8 4"]}})
+db.save_preset({"name": "Local", "description": "Ollama on this machine, free", "llm": {"provider": "ollama", "model": "llama3:8b", "base_url": "http://127.0.0.1:11434"},
+                "policy": {"lenses": [], "llm_price_in": 0, "llm_price_out": 0}})
 db.save_project({"team_id": core}, pid)
 db.save_channel({"name": "slack-reviews", "kind": "slack", "target": "https://hooks.slack.com/services/T000/B000/demo", "secret": "",
                  "events": ["outbox_pending", "escalated"], "project_id": None, "enabled": True})

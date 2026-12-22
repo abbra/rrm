@@ -997,6 +997,32 @@ const MODEL_FIELDS = [
   ['llm_prices', 'lines', 'Prices of other models', 'One per line, model: input output (per million tokens). For lens, merge and second-opinion models that cost differently from the two prices above.'],
 ];
 
+// "Start from a preset" and "Save as preset" for the Model step. c holds the provider/model/baseUrl controls.
+function presetBar(presets, c, editor) {
+  const pick = sel([['', presets.length ? 'Start from a preset…' : 'No presets saved yet'], ...presets.map((p) => [p.name, p.name])], '');
+  const note = h('p', { class: 'help' });
+  pick.addEventListener('change', () => {
+    const p = presets.find((x) => x.name === pick.value);
+    note.textContent = p ? `${p.description ? `${p.description} ` : ''}Fills the fields below; change anything before saving.` : '';
+    if (!p) return;
+    c.provider.value = p.llm.provider; c.model.value = p.llm.model; c.baseUrl.value = p.llm.base_url;
+    editor.set(p.policy);
+    for (const el of [c.provider, c.model, c.baseUrl]) el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  const name = inp('text', '', { placeholder: 'Preset name', maxlength: 60 });
+  const save = btn('Save as preset', async () => {
+    if (!name.value.trim()) throw new Error('Name the preset first');
+    const pol = editor.read();
+    const saved = await api('POST', '/api/presets', { name: name.value.trim(), description: '', llm: { provider: c.provider.value, model: c.model.value.trim(), base_url: c.baseUrl.value.trim() },
+      policy: Object.fromEntries(MODEL_FIELDS.map(([k]) => [k, pol[k]])) });
+    const i = presets.findIndex((x) => x.id === saved.id);
+    if (i >= 0) presets[i] = saved; else { presets.push(saved); pick.append(h('option', { value: saved.name }, saved.name)); }
+    toast(`Preset ${saved.name} saved (the API key is not part of it)`, 'ok');
+  }, 'small');
+  return h('div', { class: 'preset-bar' }, field('Preset', pick), note,
+    h('div', { class: 'row' }, name, save));
+}
+
 // Bugzilla needinfo options: shown on their own wizard step instead of in a policy section.
 const NEEDINFO_FIELDS = [
   ['needinfo_flag', 'bool', 'Bugzilla needinfo flag', 'Bugzilla only: also request the missing information through a needinfo flag on the reporter, so it shows in their dashboard. Bugzilla clears it when they comment.'],
@@ -1008,6 +1034,7 @@ const NEEDINFO_FIELDS = [
 
 function policyEditor(policy) {
   const readers = [];
+  const writers = {}; // path -> (value) => void, to fill a control from a preset
   const num = (el, label, int) => {
     const n = int ? parseInt(el.value, 10) : parseFloat(el.value);
     if (Number.isNaN(n)) throw new Error(`${label}: enter a number`);
@@ -1018,6 +1045,7 @@ function policyEditor(policy) {
     if (type === 'bool') {
       const c = cbox(v);
       readers.push([path, () => c.checked]);
+      writers[path] = (x) => { c.checked = !!x; };
       return checkField(label, c, help);
     }
     if (type === 'verdicts') {
@@ -1030,31 +1058,40 @@ function policyEditor(policy) {
     if (type.startsWith('enum:')) {
       c = sel(type.slice(5).split(','), v);
       readers.push([path, () => c.value]);
+      writers[path] = (x) => { c.value = x; };
     } else if (type === 'int' || type === 'float') {
       const int = type === 'int';
       c = inp('number', v, int ? { min: 0, step: 1 } : { min: 0, max: 1, step: 0.01 });
       readers.push([path, () => num(c, label, int)]);
+      writers[path] = (x) => { c.value = x; };
     } else if (type === 'optint') {
       c = inp('number', v ?? '', { min: 0, step: 1, placeholder: 'server default' });
       readers.push([path, () => (c.value.trim() === '' ? null : num(c, label, true))]);
+      writers[path] = (x) => { c.value = x ?? ''; };
     } else if (type === 'money') {
       c = inp('number', v, { min: 0, step: 0.01 });
       readers.push([path, () => num(c, label, false)]);
+      writers[path] = (x) => { c.value = x; };
     } else if (type === 'optmoney') {
       c = inp('number', v ?? '', { min: 0, step: 0.01, placeholder: 'unlimited' });
       readers.push([path, () => (c.value.trim() === '' ? null : num(c, label, false))]);
+      writers[path] = (x) => { c.value = x ?? ''; };
     } else if (type === 'text') {
       c = h('textarea', { rows: 5, maxlength: 4000 }, v || '');
       readers.push([path, () => c.value.trim()]);
+      writers[path] = (x) => { c.value = x || ''; };
     } else if (type === 'lines') {
       c = h('textarea', { rows: 3, class: 'mono', spellcheck: 'false' }, (v || []).join('\n'));
       readers.push([path, () => c.value.split('\n').map((x) => x.trim()).filter(Boolean)]);
+      writers[path] = (x) => { c.value = (x || []).join('\n'); };
     } else if (type === 'list') {
       c = inp('text', (v || []).join(', '));
       readers.push([path, () => parseList(c.value)]);
+      writers[path] = (x) => { c.value = (x || []).join(', '); };
     } else {
       c = inp('text', v);
       readers.push([path, () => c.value.trim()]);
+      writers[path] = (x) => { c.value = x || ''; };
     }
     return field(label, c, help);
   };
@@ -1067,7 +1104,8 @@ function policyEditor(policy) {
     for (const [path, fn] of readers) setp(out, path, fn());
     return out;
   };
-  return { node, needinfo, model, read };
+  const set = (values) => { for (const [k, x] of Object.entries(values)) writers[k]?.(x); };
+  return { node, needinfo, model, read, set };
 }
 
 // Follows next_after until the server has replayed every page; returns the summed counters.
@@ -1103,7 +1141,23 @@ async function viewProjects(q, args) {
       badge(p.enabled ? 'enabled' : 'disabled', p.enabled ? 'ok' : ''),
       badge(p.has_token ? 'set' : 'missing', p.has_token ? 'ok' : 'warn'),
       p.counts?.outbox_pending ?? 0, p.counts?.jobs_queued ?? 0,
-    ]), 'No projects yet.'));
+    ]), 'No projects yet.'),
+    presetsPanel());
+}
+
+// Reusable model setups: a project's Model step can start from one and save its own as one.
+function presetsPanel() {
+  const out = h('div');
+  const paint = async () => {
+    const items = (await api('GET', '/api/presets')).items;
+    out.replaceChildren(table(['Name', 'Model', 'Lenses', 'Description', ''], items.map((p) => [
+      p.name, p.llm.provider + (p.llm.model ? ` (${p.llm.model})` : ''), p.policy.lenses?.join(', ') || '', p.description,
+      state.session.role === 'admin' && btn('Delete', async () => { if (!confirm(`Delete preset ${p.name}? Projects that used it keep their settings.`)) return; await api('DELETE', `/api/presets/${p.id}`); toast('Preset deleted', 'ok'); await paint(); }, 'small danger'),
+    ]), 'No presets yet. Save one from a project\'s Model step.'));
+  };
+  paint().catch(() => out.replaceChildren(h('p', { class: 'error' }, 'Could not load presets.')));
+  return h('section', { class: 'panel' }, h('h2', null, 'Model presets'),
+    h('p', { class: 'muted' }, 'Reusable model, lens and price setups. Applying one copies its values into the project; API keys are never part of a preset.'), out);
 }
 
 const HOWTO = {
@@ -1173,7 +1227,7 @@ function addPanel(label, make) {
 }
 
 // A new project is set up step by step: each step shows only what its earlier answers make relevant.
-function projectWizard(teams) {
+function projectWizard(teams, presets) {
   const base = (state.session.public_url || location.origin).replace(/\/+$/, '');
   const secret = randHex();
   let slugTouched = false;
@@ -1256,6 +1310,7 @@ function projectWizard(teams) {
         field('Propose closing after (days)', c.closeDays, 'Days after the reminder was published; the bug is resolved as INCOMPLETE once an approver agrees. 0: never.')))] },
     { title: 'Model', ok: () => true, body: [
       h('p', { class: 'muted' }, 'Which model writes the reviews?'),
+      presetBar(presets, c, lensOpts),
       field('Provider', c.provider, 'heuristic needs no model or key and gives simple, rule-based results.'),
       when_(() => c.provider.value !== 'heuristic', h('div', { class: 'fields' },
         field('Model', c.model), field('Base URL', c.baseUrl, 'Override for self-hosted endpoints (e.g. Ollama).'),
@@ -1325,7 +1380,8 @@ function projectWizard(teams) {
 
 async function viewProject(id) {
   const teams = (await api('GET', '/api/teams')).items;
-  if (id === 'new') return projectWizard(teams);
+  const presets = (await api('GET', '/api/presets')).items;
+  if (id === 'new') return projectWizard(teams, presets);
   const p = await api('GET', `/api/projects/${id}`);
   const base = (state.session.public_url || location.origin).replace(/\/+$/, '');
   const policy = policyEditor({ ...DEFAULT_POLICY, ...p.policy });
@@ -1408,6 +1464,7 @@ async function viewProject(id) {
       when_(llm, h('div', { class: 'fields' },
         field('Model', c.model), field('Base URL', c.baseUrl, 'Override for self-hosted endpoints (e.g. Ollama).'),
         when_(() => c.provider.value !== 'ollama', field(p.llm?.has_api_key ? 'API key (set)' : 'API key', c.apiKey)))),
+      presetBar(presets, c, policy),
       h('h4', null, 'Lenses, second opinion and prices'),
       h('p', { class: 'muted' }, 'Optional. Split a review into lenses, give lenses their own models, and price the models you use.'),
       policy.model] },

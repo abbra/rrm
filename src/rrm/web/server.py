@@ -289,6 +289,9 @@ class App:
         r("GET", r"/api/projects/(\d+)/usage", self.project_usage)
         r("GET", r"/api/projects/(\d+)/members", lambda c, pid: {"items": self.db.members(self._project(pid)["id"]), "roles": list(ROLES)})
         r("PUT", r"/api/projects/(\d+)/members", self.member_set)
+        r("GET", "/api/presets", lambda c: {"items": self.db.list_presets()})
+        r("POST", "/api/presets", self.preset_save)
+        r("DELETE", r"/api/presets/(\d+)", self.preset_delete)
         r("GET", "/api/teams", lambda c: {"items": self.db.list_teams(), "roles": list(ROLES)})
         r("POST", "/api/teams", lambda c: self._team_write(c, None))
         r("PUT", r"/api/teams/(\d+)", lambda c, tid: self._team_write(c, int(tid)))
@@ -1319,6 +1322,21 @@ class App:
         m = re.match(r"/api/(outbox|jobs)/(\d+)(?:/|$)", path)
         row = self.db.one(f"SELECT project_id FROM {m.group(1)} WHERE id = ?", (int(m.group(2)),)) if m else None
         return row["project_id"] if row else None
+
+    def preset_save(self, c: "Request") -> dict[str, Any]:
+        try:
+            saved = self.db.save_preset(c.json())
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        self.db.audit(c.user["username"], "preset_save", saved["name"])
+        return saved
+
+    def preset_delete(self, c: "Request", pid: str) -> dict[str, Any]:
+        name = next((p["name"] for p in self.db.list_presets() if p["id"] == int(pid)), None)
+        if name is None or not self.db.delete_preset(int(pid)):
+            raise ApiError(404, "no such preset")
+        self.db.audit(c.user["username"], "preset_delete", name)
+        return {"ok": True}
 
     def _team_write(self, c: "Request", tid: int | None) -> dict[str, Any]:
         try:

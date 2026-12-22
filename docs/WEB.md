@@ -395,6 +395,12 @@ Events for other repositories of the same Gerrit/Azure instance are ignored. Azu
 
 With `--public-url` set (the host name becomes the WebAuthn relying-party id and must match what the browser sees), each user can add passkeys under Security and then use "Sign in with a passkey" on the login page, usernameless (discoverable credentials). A passkey login skips the 2FA code; the password stays valid. Challenges are single-use and expire after 5 minutes; origin, RP id, user presence, the signature and the authenticator's sign counter are checked (a counter that does not advance is rejected as a cloned key); failed attempts count towards the login throttle. Deactivated accounts cannot use passkeys. Limits: ES256 (P-256) credentials only, which platform authenticators and FIDO keys provide; attestation is not requested or checked. Verified with a scripted authenticator in the tests; not exercised with a real browser or security key.
 
+## Model presets
+
+A preset is a named, reusable model setup: provider, model and base URL, plus the model-related policy: `second_model`, `lenses`, `lens_models`, `synthesis_model`, `lens_synthesis`, `lens_preflight` and the prices (`llm_price_in`, `llm_price_out`, `llm_prices`). On a project's Model step (new-project wizard and project page) "Start from a preset…" fills those fields, which you can still change before saving, and "Save as preset" stores the current fields under a name (the same name replaces the preset). The Projects page lists the presets, and admins can delete them.
+
+Applying a preset copies its values: later edits or deletion of the preset do not touch projects that used it. A preset never holds an API key (each project has its own) and sets nothing else of the policy. Everyone can read presets; only admins save and delete them (`GET/POST /api/presets`, `DELETE /api/presets/<id>`; saves and deletes are in the audit log).
+
 ## LLM cost
 
 Set `llm_price_in` and `llm_price_out` (price per million tokens, in whatever currency you use) in the project policy and the usage panel shows spend per day, `/metrics` exposes `rrm_llm_cost_today`, and `daily_llm_cost` caps the day's spend: past it, jobs wait until midnight UTC exactly like the call and token budgets. Cost is computed from the tokens the provider reports, at the prices current when you look (changing a price re-prices history); there is no currency conversion or provider price list.
