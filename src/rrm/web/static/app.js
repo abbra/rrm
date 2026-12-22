@@ -569,149 +569,238 @@ const SEV_CLS = { critical: 'bad', high: 'bad', error: 'bad', medium: 'warn', wa
 const KIND_LABEL = { pr_review: 'PR review', issue_triage: 'Issue triage' };
 const pct = (x) => `${Math.round(x * 100)}%`;
 
+function canReview(item) {
+  return [state.session.role, state.session.memberships?.[item.project_id]].some((r) => r === 'approver' || r === 'admin');
+}
+
+function verdict(item) {
+  return badge(({ request_changes: 'Request changes', comment: 'Comment', approve: 'Approve' })[item.verdict] || item.verdict,
+    VERDICT_CLS[item.verdict] || '');
+}
+
 async function viewQueue(q) {
+  const token = renderToken;
   const status = q.get('status') || 'pending';
   const project = q.get('project') || '';
-  const search = q.get('q') || '';
+  let search = q.get('q') || '';
   const assignee = q.get('assignee') || '';
-  const offset = +q.get('offset') || 0;
-  const projects = (await api('GET', '/api/projects')).items;
-  const list = h('div');
+  const filters = { status, project, q: search, assignee };
+  let offset = +q.get('offset') || 0;
+  let current = +q.get('item') || 0;
+  const fetchPage = (item) => api('GET', `/api/outbox${qs({ status, project_id: project, q: search, assignee, limit: LIMIT, offset, counts: 1, item })}`);
+  const [projects, saved, initial] = await Promise.all([
+    api('GET', '/api/projects').then((r) => r.items), api('GET', '/api/me/filters').then((r) => r.items), fetchPage(current || null),
+  ]);
+  if (token !== renderToken) return;
+  offset = initial.offset ?? offset;
+  delete initial.offset;
+  const list = h('div', { class: 'queue-list' });
+  const reader = h('section', { class: 'reader', 'aria-label': 'Review' });
   const pg = h('div');
-  const selected = () => [...list.querySelectorAll('input.sel:checked')].map((e) => +e.dataset.id);
-
-  const load = async () => {
-    const d = await api('GET', `/api/outbox${qs({ status, project_id: project, q: search, assignee, limit: LIMIT, offset })}`);
-    all.checked = false;
-    list.replaceChildren(...(d.items.length ? d.items.map((i) => outboxCard(i, load)) : [h('p', { class: 'muted' }, 'No items.')]));
-    pg.replaceChildren(pager(d.total, offset, (o) => go('queue', { status, project, q: search, assignee, offset: o })));
-  };
+  const tabs = h('div', { class: 'tabs' });
+  const selected = () => [...list.querySelectorAll('input:checked')].map((e) => +e.value);
+  const all = cbox(false, { 'aria-label': 'Select all on page', onchange: () => {
+    list.querySelectorAll('input').forEach((c) => { c.checked = all.checked; });
+    selection();
+  } });
+  const count = h('strong');
+  const addLabels = inp('text', '', { placeholder: 'Labels, comma separated', 'aria-label': 'Labels to add to selected items' });
   const bulk = (action) => async () => {
     const ids = selected();
     if (!ids.length) throw new Error('Select at least one pending item');
-    if (action === 'approve' && !confirm(`Approve and publish ${ids.length} item(s)?`)) return;
-    const r = await api('POST', '/api/outbox/bulk', { ids, action });
-    toast(`${r.updated} item(s) updated`, 'ok');
-    await load();
-  };
-  const addLabels = inp('text', '', { placeholder: 'labels to add, comma separated', 'aria-label': 'Labels to add to selected items' });
-  const labelSelected = async () => {
-    const ids = selected();
+    if (ids.some((id) => drafts.has(id))) throw new Error('Save selected drafts before applying a bulk action.');
     const add = parseList(addLabels.value);
-    if (!ids.length || !add.length) throw new Error('Select items and enter labels');
-    const r = await api('POST', '/api/outbox/bulk', { ids, action: 'label', add });
-    toast(`${r.updated} item(s) labelled`, 'ok');
+    if (action === 'label' && !add.length) throw new Error('Enter labels');
+    if (action !== 'label' && !confirm(`${action === 'approve' ? 'Approve for publishing' : 'Drop'} ${ids.length} item(s)?`)) return;
+    const r = await api('POST', '/api/outbox/bulk', { ids, action, add });
+    toast(`${r.updated} of ${ids.length} updated`, 'ok');
     addLabels.value = '';
-    await load();
+    list.querySelectorAll('input').forEach((c) => { c.checked = false; });
+    await reload();
   };
-  const all = cbox(false, {
-    onchange: () => list.querySelectorAll('input.sel').forEach((c) => { c.checked = all.checked; }),
-  });
-
-  const saved = (await api('GET', '/api/me/filters')).items;
+  const actions = h('div', { class: 'row', hidden: true }, count,
+    btn('Approve selected', bulk('approve'), 'primary small'), btn('Drop selected', bulk('drop'), 'danger small'),
+    addLabels, btn('Add labels', bulk('label'), 'small'));
+  function selection() {
+    const n = selected().length;
+    const total = list.querySelectorAll('input').length;
+    all.hidden = !total;
+    all.checked = n > 0 && n === total;
+    all.indeterminate = n > 0 && n < total;
+    actions.hidden = !n;
+    count.textContent = `${n} selected`;
+  }
   const savedBar = h('div', { class: 'row' },
-    saved.length && h('label', null, 'Saved filters', sel([['', 'Choose…'], ...saved.map((f) => [f.id, f.name])], '', {
+    saved.length > 0 && h('label', null, 'Saved filters', sel([['', 'Choose…'], ...saved.map((f) => [f.id, f.name])], '', {
       onchange: (e) => { const f = saved.find((x) => String(x.id) === e.target.value); if (f) go('queue', { status: 'pending', project: '', q: '', ...f.filter }); },
     })),
-    btn('Save this filter', guard(async () => {
+    btn('Save this filter', async () => {
       const name = prompt('Name for this filter');
       if (!name) return;
-      await api('POST', '/api/me/filters', { name, filter: { status, project: String(project), q: search } });
+      await api('POST', '/api/me/filters', { name, filter: filters });
       toast('Filter saved', 'ok');
       await route();
-    }), 'small'),
-    saved.length && sel([['', 'Delete a saved filter…'], ...saved.map((f) => [f.id, f.name])], '', {
+    }, 'small'),
+    saved.length > 0 && sel([['', 'Delete a saved filter…'], ...saved.map((f) => [f.id, f.name])], '', {
       'aria-label': 'Delete a saved filter',
       onchange: guard(async (e) => { await api('DELETE', `/api/me/filters/${e.target.value}`); toast('Filter deleted', 'ok'); await route(); }),
     }));
-  const root = h('div', null,
-    h('h1', null, 'Review queue'),
-    savedBar,
-    h('div', { class: 'filters' },
-      h('label', null, 'Status', sel(['pending', 'approved', 'published', 'dropped', 'failed', 'all'], status,
-        { onchange: (e) => go('queue', { status: e.target.value, project, q: search }) })),
-      h('label', null, 'Project', sel([['', 'All projects'], ...projects.map((p) => [p.id, p.name || p.slug])], project,
-        { onchange: (e) => go('queue', { status, project: e.target.value, q: search }) })),
-      h('label', null, 'Assigned', sel([['', 'Anyone'], ['me', 'Me'], ['none', 'Unassigned']], assignee,
-        { onchange: (e) => go('queue', { status, project, q: search, assignee: e.target.value }) })),
-      searchBox(search, (v) => go('queue', { status, project, q: v, assignee }))),
+  let searchTimer;
+  const searchInput = inp('search', search, { placeholder: 'Search reviews…', 'aria-label': 'Search reviews…',
+    oninput: () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => applySearch().catch(() => {}), 250);
+    } });
+  async function applySearch() {
+    clearTimeout(searchTimer);
+    if (token !== renderToken || search === searchInput.value.trim()) return;
+    filters.q = search = searchInput.value.trim();
+    offset = 0;
+    locationFor(null);
+    await reload();
+  }
+  const more = h('details', { open: !['all', 'pending', 'failed'].includes(status) || !!assignee && !(status === 'pending' && assignee === 'me') },
+    h('summary', null, 'Filters'),
     h('div', { class: 'row' },
-      h('label', null, all, ' Select all on page'),
-      btn('Approve selected', bulk('approve'), 'primary small'),
-      btn('Drop selected', bulk('drop'), 'danger small'),
-      addLabels, btn('Add labels', labelSelected, 'small'),
-      h('span', { class: 'muted' }, 'Keys: j/k move, x select, Enter details, a approve, d drop')),
-    list, pg);
-  queueKeys(list, all, bulk);
-  await load();
-  state.refresh = load;
-  return root;
-}
-
-// j/k move between cards, x selects, Enter opens details, a/d approve/drop the selection
-function queueKeys(list, all, bulk) {
-  const cards = () => [...list.querySelectorAll('article.card')];
-  const move = (step) => {
-    const cs = cards();
-    if (!cs.length) return;
-    const i = cs.indexOf(list.querySelector('article.card.focus'));
-    cs.forEach((c) => c.classList.remove('focus'));
-    const next = cs[Math.min(cs.length - 1, Math.max(0, i + step))];
-    next.classList.add('focus');
-    next.scrollIntoView({ block: 'nearest' });
-  };
-  const onkey = (e) => {
-    if (!list.isConnected) { document.removeEventListener('keydown', onkey); return; }
-    if (e.ctrlKey || e.metaKey || e.altKey || /^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(e.target.tagName)) return;
-    const cur = list.querySelector('article.card.focus');
-    if (e.key === 'j') move(1);
-    else if (e.key === 'k') move(-1);
-    else if (e.key === 'x' && cur) { const c = cur.querySelector('input.sel'); if (c) c.checked = !c.checked; }
-    else if (e.key === 'Enter' && cur) cur.querySelector('button').click();
-    else if (e.key === 'a' || e.key === 'd') bulk(e.key === 'a' ? 'approve' : 'drop')().catch((err) => toast(err.message, 'bad'));
+      h('label', null, 'Status', sel(['pending', 'approved', 'publishing', 'published', 'dropped', 'failed', 'all'], status,
+        { onchange: (e) => go('queue', { ...filters, status: e.target.value }) })),
+      h('label', null, 'Assigned', sel([['', 'Anyone'], ['me', 'Me'], ['none', 'Unassigned']], assignee,
+        { onchange: (e) => go('queue', { ...filters, assignee: e.target.value }) }))), savedBar);
+  const updated = btn('Queue changed · Refresh', () => reload(), 'small');
+  updated.hidden = true;
+  const root = h('div', { class: current ? 'queue reading' : 'queue' }, h('h1', null, 'Review queue'),
+    h('div', { class: 'workspace' },
+      h('section', { class: 'inbox', 'aria-label': 'Review queue' },
+        h('div', { class: 'queue-tools' },
+          h('form', { role: 'search', onsubmit: guard(applySearch) }, searchInput),
+          h('div', { class: 'row' }, all, sel([['', 'All projects'], ...projects.map((p) => [p.id, p.name || p.slug])], project,
+            { class: 'project', 'aria-label': 'Project', onchange: (e) => go('queue', { ...filters, project: e.target.value }) }), more),
+          actions, updated, tabs),
+        list, pg, h('div', { class: 'keybar' }, 'J / K navigate · X select · Enter draft · / search')), reader));
+  let page;
+  let revision = 0;
+  let request = 0;
+  function locationFor(id) {
+    if (token === renderToken) history.replaceState(null, '', `#/queue${qs({ ...filters, offset: offset || null, item: id || null })}`);
+  }
+  function back() {
+    root.classList.remove('reading');
+    locationFor(null);
+    list.querySelector('.current button')?.focus();
+  }
+  function move(step) {
+    const i = page.items.findIndex((r) => r.id === current);
+    const next = page.items[i + step];
+    if (next) open(next.id);
+  }
+  async function open(id, reveal = true, tab = '') {
+    const seq = ++revision;
+    current = id;
+    if (reveal) {
+      root.classList.add('reading');
+      locationFor(id);
+    }
+    for (const row of list.querySelectorAll('.queue-item')) {
+      const active = +row.dataset.id === id;
+      row.classList.toggle('current', active);
+      row.querySelector('button').setAttribute('aria-pressed', String(active));
+      if (active && reveal) requestAnimationFrame(() => row.scrollIntoView({ block: 'nearest' }));
+    }
+    const index = page.items.findIndex((r) => r.id === id);
+    if (index < 0) {
+      root.classList.remove('reading');
+      reader.replaceChildren(h('p', { class: 'empty' }, 'Select a review to see its details.'));
+      return;
+    }
+    const prev = btn('‹', () => move(-1), 'small');
+    const next = btn('›', () => move(1), 'small');
+    prev.disabled = index === 0;
+    next.disabled = index === page.items.length - 1;
+    prev.setAttribute('aria-label', 'Previous review');
+    next.setAttribute('aria-label', 'Next review');
+    const controls = [btn('List', back, 'back small'), prev, next];
+    reader.replaceChildren(h('p', { class: 'empty' }, 'Loading…'));
+    try {
+      const detail = await outboxDetail(page.items[index], controls, reload, tab);
+      if (seq === revision && token === renderToken) reader.replaceChildren(detail);
+    } catch (e) {
+      if (seq === revision) reader.replaceChildren(btn('List', back, 'back'), h('p', { class: 'error' }, e.message), btn('Retry', () => open(id)));
+    }
+  }
+  function paint(d, initialLoad = false) {
+    const checked = new Set(selected());
+    const previousScroll = list.scrollTop;
+    const previousIndex = page?.items.findIndex((r) => r.id === current) ?? 0;
+    page = d;
+    updated.hidden = true;
+    if (!search && !project) queueLink.dataset.count = d.counts.pending;
+    const quick = [['Pending', 'pending', '', d.counts.pending], ['Mine', 'pending', 'me', d.counts.mine],
+      ['Failed', 'failed', '', d.counts.failed], ['All', 'all', '', d.counts.total]];
+    tabs.replaceChildren(...quick.map(([name, s, a, n]) => h('a', {
+      href: `#/queue${qs({ ...filters, status: s, assignee: a })}`, 'aria-current': status === s && assignee === a ? 'page' : null,
+    }, t(name), ` ${n}`)));
+    list.replaceChildren(...d.items.map((item) => h('div', { class: 'queue-item', 'data-id': item.id },
+      item.status === 'pending' && canReview(item) && cbox(checked.has(item.id), {
+        value: item.id, onchange: selection, 'aria-label': `Select ${item.project_slug} #${item.target_ref}` }),
+      h('button', { type: 'button', onclick: () => open(item.id) },
+        h('span', { class: 'queue-meta' }, `${item.project_slug} · ${item.kind === 'pr_review' ? 'PR' : 'Issue'} #${item.target_ref}`, when(item.created_at)),
+        h('strong', null, item.target_title || `#${item.target_ref}`),
+        h('span', { class: 'queue-meta' }, item.status !== 'pending' && statusBadge(item.status), item.verdict && verdict(item),
+          item.approvals && badge(`${item.approvals[0]}/${item.approvals[1]} approvals`, 'warn'),
+          h('span', { class: 'end' }, item.assignee === state.session.username ? t('Mine') : item.assignee,
+            item.findings != null && [item.assignee ? ' · ' : '', h('span', { class: 'finding-count' }, `${t('Findings')} ${item.findings}`)]),
+          h('span', { class: 'draft-flag', hidden: !drafts.has(item.id) }, 'Unsaved changes'))))));
+    list.scrollTop = previousScroll;
+    if (!d.items.length) list.append(h('p', { class: 'empty' }, 'No matching reviews. ', h('a', { href: '#/queue' }, 'Reset filters')));
+    pg.replaceChildren();
+    if (offset || d.total > LIMIT) pg.append(pager(d.total, offset, (o) => go('queue', { ...filters, offset: o })));
+    selection();
+    const found = d.items.some((r) => r.id === current);
+    if (initialLoad && current && !found) {
+      toast('That review is no longer in this view.');
+      back();
+    }
+    const id = found ? current : d.items[Math.max(0, Math.min(previousIndex, d.items.length - 1))]?.id;
+    if (!id) locationFor(null);
+    open(id, !!id && root.classList.contains('reading'));
+  }
+  let loading = false;
+  async function reload(background = false) {
+    if (background && loading) return;
+    const seq = ++request;
+    loading = true;
+    let d;
+    try { d = await fetchPage(); } finally { if (seq === request) loading = false; }
+    if (seq !== request || token !== renderToken) return;
+    if (background && current) {
+      updated.hidden = d.total === page.total && d.items.every((r, i) => {
+        const old = page.items[i];
+        return old?.id === r.id && old.status === r.status && old.assignee === r.assignee && old.body === r.body &&
+          old.findings === r.findings && old.approvals?.[0] === r.approvals?.[0] && old.close === r.close &&
+          old.labels.join('\n') === r.labels.join('\n');
+      }) && Object.keys(d.counts).every((key) => d.counts[key] === page.counts[key]);
+      return;
+    }
+    if (!d.items.length && offset) { go('queue', { ...filters, offset: Math.max(0, offset - LIMIT) }); return; }
+    paint(d);
+  }
+  state.refresh = async () => { if (!root.inert) await reload(true); };
+  state.queueKey = (e) => {
+    if (token !== renderToken || root.inert || e.ctrlKey || e.metaKey || e.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
+    const box = list.querySelector('.current input');
+    if (e.key === 'j' || e.key === 'k') move(e.key === 'j' ? 1 : -1);
+    else if (e.key === 'x' && box) box.click();
+    else if (e.key === '/') { back(); searchInput.focus(); }
+    else if (e.key === 'Enter' && current && !/^(BUTTON|A|SUMMARY)$/.test(e.target.tagName)) open(current, true, 'Draft');
+    else if (e.key === 'a' || e.key === 'd') actions.querySelector(e.key === 'a' ? '.primary' : '.danger').click();
     else return;
     e.preventDefault();
   };
-  document.addEventListener('keydown', onkey);
+  paint(initial, true);
+  return root;
 }
 
-function outboxCard(item, reload) {
-  const body = h('div', { class: 'card-body', hidden: true });
-  let loaded = false;
-  const toggle = h('button', {
-    type: 'button', class: 'btn small', 'aria-expanded': 'false',
-    onclick: guard(async () => {
-      const open = body.hidden;
-      body.hidden = !open;
-      toggle.setAttribute('aria-expanded', String(open));
-      toggle.textContent = open ? 'Collapse' : 'Details';
-      if (open && !loaded) {
-        loaded = true;
-        try { body.replaceChildren(await outboxDetail(item.id, reload)); } catch (e) { loaded = false; throw e; }
-      }
-    }),
-  }, 'Details');
-  return h('article', { class: 'card' },
-    h('div', { class: 'card-head' },
-      item.status === 'pending' && h('input', { type: 'checkbox', class: 'sel', 'data-id': item.id, 'aria-label': `Select ${item.project_slug} #${item.target_ref}` }),
-      h('div', { class: 'card-main' },
-        h('div', { class: 'meta' },
-          h('strong', null, item.project_name || item.project_slug),
-          badge(KIND_LABEL[item.kind] || item.kind, 'kind'),
-          statusBadge(item.status),
-          item.auto && badge('auto', 'info'),
-          item.assignee && badge(`@${item.assignee}`, 'info'),
-          item.approvals && badge(`${item.approvals[0]} of ${item.approvals[1]} approvals`, 'warn'),
-          when(item.created_at)),
-        h('div', { class: 'title' }, link(item.target_url, `#${item.target_ref} ${item.target_title}`)),
-        h('div', { class: 'badges' },
-          item.verdict && badge(item.verdict, VERDICT_CLS[item.verdict] || ''),
-          item.confidence != null && badge(`confidence ${pct(item.confidence)}`),
-          item.duplicate_of && badge(`duplicate of #${item.duplicate_of}`, 'warn'),
-          chips(item.labels))),
-      toggle),
-    body);
-}
+document.addEventListener('keydown', (e) => state.queueKey?.(e));
 
 // Pairs each diff line with the findings that point at it (new-file side, same rule as the server's inline comments).
 function annotateDiff(diff, findings) {
@@ -732,46 +821,29 @@ function annotateDiff(diff, findings) {
   });
 }
 
-function diffView(id, findings = [], actions = null) {
-  const box = h('div');
-  const d = h('details', null, h('summary', null, 'Diff'), box);
-  d.addEventListener('toggle', async () => {
-    if (!d.open || box.childNodes.length) return;
-    try {
-      const r = await api('GET', `/api/outbox/${id}/diff`);
-      const cls = (l) => (l.startsWith('+++') || l.startsWith('---') || l.startsWith('diff ') ? 'meta' : l.startsWith('@@') ? 'hunk'
-        : l.startsWith('+') ? 'add' : l.startsWith('-') ? 'del' : '');
-      const rows = annotateDiff(r.diff, findings).flatMap(({ text, hits }) => [h('span', { class: cls(text) }, `${text}\n`),
-        ...hits.map((f) => h('span', { class: `note ${String(f.severity).toLowerCase()}` }, `  ▶ ${f.severity}: ${f.message}  `,
-          actions && actions(f), '\n'))]);
-      box.replaceChildren(h('pre', { class: 'diff', tabindex: '0', role: 'region', 'aria-label': 'Diff' }, rows),
-        r.truncated && h('p', { class: 'muted' }, 'Diff truncated.'));
-    } catch (e) {
-      box.replaceChildren(h('p', { class: 'muted' }, e.message));
-    }
-  });
-  return d;
+function diffView(r, findings, actions, target) {
+  const cls = (l) => (l.startsWith('+++') || l.startsWith('---') || l.startsWith('diff ') ? 'meta' : l.startsWith('@@') ? 'hunk'
+    : l.startsWith('+') ? 'add' : l.startsWith('-') ? 'del' : '');
+  let match;
+  const rows = annotateDiff(r.diff, findings).flatMap(({ text, hits }) => [h('span', { class: cls(text) }, `${text}\n`),
+    ...hits.map((f) => {
+      const note = h('span', { class: `note ${String(f.severity).toLowerCase()}`, tabindex: '-1' },
+        `${f.severity}: ${f.message} `, actions(f));
+      if (f === target) match = note;
+      return note;
+    })]);
+  if (target && !match) toast('Location not found in the stored diff.');
+  if (match) requestAnimationFrame(() => { match.focus(); match.scrollIntoView({ block: 'center' }); });
+  return h('div', null, h('pre', { class: 'diff', tabindex: '0', role: 'region', 'aria-label': 'Diff' }, rows),
+    r.truncated && h('p', { class: 'muted' }, 'Diff truncated.'));
 }
 
-function findingsTable(findings, toggle, dismissed = []) {
-  const off = new Set(dismissed);
-  return table(['Severity', 'Pattern', 'Location', 'Message', ...(toggle ? [''] : [])], findings.map((f) => [
-    badge(f.severity || '?', SEV_CLS[String(f.severity).toLowerCase()] || ''),
-    f.pattern_key,
-    f.file_path ? `${f.file_path}${f.line ? `:${f.line}` : ''}` : '',
-    h('div', { class: off.has(f.finding_id) ? 'msg dismissed' : 'msg' }, f.message, f.suggestion && h('div', { class: 'sugg' }, `Suggestion: ${f.suggestion}`)),
-    ...(toggle ? [(() => {
-      const b = btn(off.has(f.finding_id) ? 'Restore' : 'Dismiss', async () => {
-        const nowOff = await toggle(f, !off.has(f.finding_id));
-        nowOff ? off.add(f.finding_id) : off.delete(f.finding_id);
-        b.textContent = nowOff ? 'Restore' : 'Dismiss';
-        b.setAttribute('aria-label', `${nowOff ? 'Restore' : 'Dismiss'} finding ${f.pattern_key}`);
-        b.closest('tr').querySelector('.msg').classList.toggle('dismissed', nowOff);
-      }, 'small');
-      b.setAttribute('aria-label', `${off.has(f.finding_id) ? 'Restore' : 'Dismiss'} finding ${f.pattern_key}`);
-      return b;
-    })()] : []),
-  ]), 'No findings.');
+function findingsList(findings, actions = null) {
+  return findings.map((f) => h('article', { class: 'finding' },
+    h('div', { class: 'row' }, badge(f.severity || '?', SEV_CLS[String(f.severity).toLowerCase()] || ''), h('strong', null, f.pattern_key)),
+    f.file_path && h('code', { class: 'muted' }, `${f.file_path}${f.line ? `:${f.line}` : ''}`),
+    h('div', { class: 'msg' }, f.message, f.suggestion && h('div', { class: 'sugg' }, `Suggestion: ${f.suggestion}`)),
+    actions && h('div', { class: 'row' }, actions(f))));
 }
 
 function compareView(id) {
@@ -784,7 +856,7 @@ function compareView(id) {
     try {
       const c = await api('GET', `/api/outbox/${id}/compare`);
       if (!c.previous) { box.replaceChildren(h('p', { class: 'muted' }, 'This is the first review of this pull request.')); return; }
-      const part = (title, items) => [h('h4', null, `${title} (${items.length})`), items.length ? findingsTable(items) : h('p', { class: 'muted' }, 'None.')];
+      const part = (title, items) => [h('h4', null, `${title} (${items.length})`), items.length ? findingsList(items) : h('p', { class: 'muted' }, 'None.')];
       box.replaceChildren(h('p', { class: 'muted' }, `Against review #${c.previous.id} (${c.previous.status}, ${c.previous.verdict || 'no verdict'}).`),
         ...part('New', c.new), ...part('Resolved', c.resolved), ...part('Still open', c.persisting));
     } catch (e) {
@@ -801,14 +873,20 @@ function candidatesTable(cands, mark) {
   ]), 'No candidate duplicates.');
 }
 
-async function outboxDetail(id, reload) {
-  const full = await api('GET', `/api/outbox/${id}`);
-  const editable = full.status === 'pending' || full.status === 'failed';
+async function outboxDetail(item, controls, reload, initialTab) {
+  const id = item.id;
+  const path = `/api/outbox/${id}`;
+  const full = await api('GET', path);
+  const review = full.kind === 'pr_review';
+  const editable = canReview(full) && ['pending', 'failed'].includes(full.status);
   const d = full.detail || {};
-  const ro = !editable;
-  const ta = h('textarea', { rows: 12, readonly: ro, spellcheck: 'true' }, full.body);
-  const lab = inp('text', (full.labels || []).join(', '), { readonly: ro });
-  const close = full.kind === 'issue_triage' ? cbox(full.close, { disabled: ro }) : null;
+  const draft = drafts.get(id);
+  const ta = h('textarea', { rows: 12, readonly: !editable, spellcheck: 'true' });
+  ta.value = draft?.body ?? full.body;
+  const lab = inp('text', draft?.labels ?? full.labels.join(', '), { readonly: !editable });
+  const close = full.kind === 'issue_triage' ? cbox(draft?.close ?? full.close, { disabled: !editable }) : null;
+  const dirty = h('span', { class: 'muted', role: 'status' });
+  const token = renderToken;
 
   const edits = () => {
     const e = {};
@@ -818,95 +896,163 @@ async function outboxDetail(id, reload) {
     if (close && close.checked !== full.close) e.close = close.checked;
     return e;
   };
-  const save = async () => {
-    const e = edits();
-    if (!Object.keys(e).length) return false;
-    Object.assign(full, await api('PUT', `/api/outbox/${id}`, e));
-    return true;
+  const mark = () => {
+    if (token !== renderToken) return;
+    const changes = edits();
+    if (Object.keys(changes).length) drafts.set(id, { ...changes, labels: changes.labels ? lab.value : undefined });
+    else drafts.delete(id);
+    dirty.textContent = drafts.has(id) ? t('Unsaved changes') : '';
+    const flag = main.querySelector(`.queue-item[data-id="${id}"] .draft-flag`);
+    discard.hidden = !drafts.has(id);
+    if (flag) flag.hidden = !drafts.has(id);
   };
-
-  const detail = full.kind === 'pr_review'
-    ? [h('h3', null, 'Review'), d.summary && h('p', { class: 'summary' }, d.summary), findingsTable(d.findings || [], editable && (async (f, off) => {
-        const r = await api('POST', `/api/outbox/${id}/findings`, { finding_id: f.finding_id, dismissed: off });
-        full.body = r.body;
-        if (r.body_regenerated) ta.value = r.body; else toast('Finding dismissed; the edited text was left as is', 'info');
-        return off;
-      }), d.dismissed || []), compareView(id), diffView(id, d.findings || [], editable && ((f) => [
-        btn('Drop', async () => {
-          const r = await api('POST', `/api/outbox/${id}/findings`, { finding_id: f.finding_id, dismissed: true });
-          full.body = r.body; if (r.body_regenerated) ta.value = r.body;
-          toast('Finding dropped; reopen the review to refresh the table', 'info');
-        }, 'small'),
-        btn('Edit', async () => {
-          const m = prompt('Finding text', f.message);
-          if (m == null || !m.trim()) return;
-          const r = await api('POST', `/api/outbox/${id}/findings`, { finding_id: f.finding_id, message: m });
-          f.message = m; full.body = r.body; if (r.body_regenerated) ta.value = r.body;
-          toast('Finding updated', 'info');
-        }, 'small')]))]
-    : [h('h3', null, 'Triage'),
-      d.summary && h('p', { class: 'summary' }, d.summary),
-      d.reasoning && h('details', null, h('summary', null, 'Reasoning'), h('p', { class: 'summary' }, d.reasoning)),
-      h('h3', null, 'Candidate duplicates'),
-      candidatesTable(d.candidates || [], editable && ((c) => btn(full.duplicate_of === c.external_id ? 'Chosen' : 'Mark as duplicate', async () => {
-        await api('POST', `/api/outbox/${id}/duplicate`, { duplicate_of: c.external_id });
-        await reload();
-      }))),
-      editable && full.duplicate_of && btn('Not a duplicate', async () => {
-        await api('POST', `/api/outbox/${id}/duplicate`, { duplicate_of: '' });
-        await reload();
-      }),
-      (d.suggested_labels || []).length > 0 && h('p', null, 'Suggested labels: ', chips(d.suggested_labels))];
-
-  return h('div', null,
-    field('Body', ta, editable ? 'Markdown posted to the forge when approved.' : 'Read-only: only pending or failed items can be edited.'),
+  for (const input of [ta, lab, close]) input?.addEventListener('input', mark);
+  const save = async () => {
+    const changes = edits();
+    if (!Object.keys(changes).length) return;
+    Object.assign(full, await api('PUT', path, changes));
+    mark();
+  };
+  // Do not allow another decision, edit or row change while a write is in flight.
+  const write = (fn) => async () => {
+    const queue = root.closest('.queue');
+    if (!queue || queue.inert) return;
+    queue.inert = true;
+    try { await fn(); } finally { queue.inert = false; }
+  };
+  const discard = btn('Discard local changes', () => {
+    if (!confirm('Discard unsaved changes to this draft?')) return;
+    ta.value = full.body;
+    lab.value = full.labels.join(', ');
+    if (close) close.checked = full.close;
+    mark();
+  }, 'small');
+  discard.hidden = !draft;
+  const draftPanel = h('div', null,
+    field('Body', ta, editable ? 'Markdown posted to the forge when approved.' : 'Read-only'),
     field('Labels (comma-separated)', lab),
-    close && checkField('Close issue', close, 'Close the issue when published.'),
-    full.kind === 'pr_review' && h('div', { class: 'row' },
-      btn('Re-review', async () => {
-        await api('POST', `/api/projects/${full.project_id}/enqueue`, { kind: 'review_pr', ref: full.target_ref });
-        toast('Review queued; the result will appear as a new item', 'ok');
-      }, 'small')),
-    editable && h('div', { class: 'row' },
-      btn('Assign to me', async () => { await api('POST', `/api/outbox/${id}/assign`, { assignee: state.session.username }); toast('Assigned', 'ok'); await reload(); }, 'small'),
-      btn('Assign to…', async () => {
-        const who = prompt('Username (empty to unassign)', full.assignee || '');
-        if (who == null) return;
-        await api('POST', `/api/outbox/${id}/assign`, { assignee: who });
-        toast('Assigned', 'ok');
-        await reload();
-      }, 'small')),
-    editable && h('div', { class: 'row' },
-      btn('Save edits', async () => { toast((await save()) ? 'Saved' : 'No changes', 'ok'); }),
-      full.status === 'pending' && btn('Approve & publish', async () => {
-        await save();
-        await api('POST', `/api/outbox/${id}/approve`);
-        toast('Approved', 'ok');
-        await reload();
-      }, 'primary'),
-      full.status === 'pending' && btn('Drop', async () => {
-        await api('POST', `/api/outbox/${id}/drop`);
-        toast('Dropped', 'ok');
-        await reload();
-      }, 'danger'),
-      full.status === 'failed' && btn('Retry', async () => {
-        await save();
-        await api('POST', `/api/outbox/${id}/requeue`);
-        toast('Requeued', 'ok');
-        await reload();
-      }, 'primary'),
-      full.status === 'failed' && btn('Drop', async () => {
-        await api('POST', `/api/outbox/${id}/drop`);
-        await reload();
-      }, 'danger')),
-    (d.approvals || []).length && full.status === 'pending' ? h('p', { class: 'muted', role: 'note' }, `Approved so far by: ${d.approvals.join(', ')}. Another approver is needed to publish.`) : null,
-    (d.unconfirmed || []).length ? h('p', { class: 'injection', role: 'note' }, `Held for review: the second model did not confirm ${d.unconfirmed.length} finding(s): ${d.unconfirmed.map((f) => f.message).join('; ')}`) : null,
-    (d.injection || []).length ? h('p', { class: 'injection', role: 'note' }, `Held for review: the submitted text looks like it tries to steer the model (${d.injection.join(', ')}). Check the review before publishing.`) : null,
-    full.error && h('div', null, h('h3', null, 'Error'), h('pre', { class: 'error' }, full.error)),
-    full.result && h('div', null, h('h3', null, 'Result'), h('pre', null, JSON.stringify(full.result, null, 2))),
-    full.decided_by && h('p', { class: 'muted' }, `Decided by ${full.decided_by} `, when(full.decided_at),
-      full.published_at ? [' · published ', when(full.published_at)] : null),
-    detail);
+    close && checkField('Close issue', close, 'Close the issue when published.'), discard);
+  const historyPanel = h('div', null,
+    h('p', null, 'Created', ' ', when(full.created_at)),
+    full.decided_by && h('p', null, `Decided by ${full.decided_by} `, when(full.decided_at)),
+    full.published_at && h('p', null, 'Published', ' ', when(full.published_at)),
+    full.result && [h('h3', null, 'Result'), h('pre', null, JSON.stringify(full.result, null, 2))],
+    review && compareView(id));
+  const evidence = review ? 'Findings' : 'Triage';
+  const tabs = h('div', { class: 'tabs' });
+  const content = h('div');
+  let active;
+  let diff;
+  const findings = d.findings || [];
+  const dismissed = new Set(d.dismissed);
+  async function changeFinding(f, changes) {
+    const result = await api('POST', `${path}/findings`, { finding_id: f.finding_id, ...changes });
+    if (ta.value === full.body && result.body_regenerated) ta.value = result.body;
+    else toast('Your text was preserved. Check the draft before publishing.');
+    full.body = result.body;
+    if (changes.message) f.message = changes.message;
+    if (changes.dismissed === true) dismissed.add(f.finding_id);
+    if (changes.dismissed === false) dismissed.delete(f.finding_id);
+    item.findings = findings.length - dismissed.size;
+    item.body = result.body;
+    const count = root.closest('.queue')?.querySelector(`.queue-item[data-id="${id}"] .finding-count`);
+    if (count) count.textContent = `${t('Findings')} ${item.findings}`;
+    mark();
+    show(active);
+  }
+  function findingActions(f) {
+    const off = dismissed.has(f.finding_id);
+    const toggle = btn(off ? 'Restore' : 'Dismiss', write(() => changeFinding(f, { dismissed: !off })), 'small');
+    toggle.setAttribute('aria-label', `${toggle.textContent} ${f.pattern_key}`);
+    return [active !== 'Diff' && f.file_path && f.line && btn('View in diff', () => show('Diff', f), 'small'),
+      off && badge('Dismissed', 'dismissed'), editable && toggle, editable && btn('Edit', write(async () => {
+        const message = prompt('Finding text', f.message)?.trim();
+        if (message && message !== f.message) await changeFinding(f, { message });
+      }), 'small')];
+  }
+  async function duplicate(value) {
+    if (!confirm('Replace the draft, labels and close action with this triage decision?')) return;
+    await api('POST', `${path}/duplicate`, { duplicate_of: value });
+    drafts.delete(id);
+    await reload();
+  }
+  const names = [evidence, ...(review ? ['Diff'] : []), 'Draft', 'History'];
+  for (const key of names) tabs.append(btn(key, () => show(key)));
+  async function show(name, target) {
+    active = name;
+    names.forEach((key, i) => tabs.children[i].setAttribute('aria-pressed', String(key === name)));
+    if (review) tabs.firstChild.textContent = `${t('Findings')} ${findings.length - dismissed.size}`;
+    if (name === 'Draft') content.replaceChildren(draftPanel);
+    else if (name === 'History') content.replaceChildren(historyPanel);
+    else if (name === 'Diff') {
+      content.replaceChildren(muted('Loading…'));
+      try {
+        diff ??= api('GET', `${path}/diff`);
+        const r = await diff;
+        if (active === name) content.replaceChildren(diffView(r, findings, findingActions, target));
+      } catch (e) {
+        diff = null;
+        if (active === name) content.replaceChildren(h('p', { class: 'error' }, e.message), btn('Retry', () => show(name)));
+      }
+    } else {
+      content.replaceChildren(h('div', null, d.summary && h('p', { class: 'review-summary' }, d.summary),
+        review ? (findings.length ? findingsList(findings, findingActions) : muted('No findings.')) : [
+          d.reasoning && h('details', null, h('summary', null, 'Reasoning'), h('p', { class: 'review-summary' }, d.reasoning)),
+          h('h3', null, 'Candidate duplicates'),
+          candidatesTable(d.candidates || [], editable && ((c) => btn(full.duplicate_of === c.external_id ? 'Chosen' : 'Mark as duplicate', write(() => duplicate(c.external_id))))),
+          editable && full.duplicate_of && btn('Not a duplicate', write(() => duplicate(''))),
+          (d.suggested_labels || []).length > 0 && h('p', null, 'Suggested labels: ', chips(d.suggested_labels)),
+        ]));
+    }
+  }
+  const assign = async (who) => {
+    if (who === null) return;
+    await api('POST', `${path}/assign`, { assignee: who });
+    toast('Assigned', 'ok');
+    await reload();
+  };
+  const retry = full.status === 'failed';
+  const approve = retry ? 'Retry' : item.approvals || close ? 'Approve' : 'Approve & publish';
+  const decide = async (action) => {
+    if (action === 'drop') {
+      if (!confirm(`Drop ${full.project_slug} #${full.target_ref} and discard any unsaved changes?`)) return;
+    } else {
+      if (!confirm(`${t(approve)} ${full.project_slug} #${full.target_ref}?${close?.checked ? ' This will close the issue when published.' : ''}`)) return;
+      await save();
+    }
+    const result = await api('POST', `${path}/${action}`);
+    drafts.delete(id);
+    toast(result.status === 'pending' ? 'Vote recorded. Another approval is required.' : action === 'drop' ? 'Dropped' : 'Queued for publishing', 'ok');
+    await reload();
+  };
+  const [back, prev, next] = controls;
+  const admin = state.session.role === 'admin' || state.session.memberships?.[full.project_id] === 'admin';
+  const root = h('article', { class: 'review' },
+    h('div', { class: 'review-scroll' },
+      h('header', null, back, h('span', { class: 'grow muted' }, `${full.project_slug} / ${KIND_LABEL[full.kind] || full.kind} #${full.target_ref}`), prev, next),
+      h('h2', null, link(full.target_url, full.target_title || `#${full.target_ref}`)),
+      h('div', { class: 'row' }, full.verdict && verdict(full), statusBadge(full.status), full.auto && badge('auto'),
+        full.assignee && muted(`@${full.assignee}`), when(full.created_at), full.confidence != null && muted(`confidence ${pct(full.confidence)}`),
+        full.duplicate_of && badge(`duplicate of #${full.duplicate_of}`, 'warn'), chips(full.labels)),
+      item.approvals && h('p', { role: 'note' }, `${(d.approvals || []).length} of ${item.approvals[1]} approvals · ${(d.approvals || []).join(', ')}`),
+      (d.unconfirmed || []).length > 0 && h('p', { class: 'injection', role: 'note' }, `Held for review: the second model did not confirm ${d.unconfirmed.length} finding(s): ${d.unconfirmed.map((f) => f.message).join('; ')}`),
+      (d.injection || []).length > 0 && h('p', { class: 'injection', role: 'note' }, `Held for review: the submitted text looks like it tries to steer the model (${d.injection.join(', ')}). Check the review before publishing.`),
+      full.error && h('pre', { class: 'error' }, full.error),
+      tabs, content,
+      h('div', { class: 'row' },
+        editable && btn('Assign to me', write(() => assign(state.session.username)), 'small'),
+        editable && btn('Assign to…', write(() => assign(prompt('Username (empty to unassign)', full.assignee || ''))), 'small'),
+        review && admin && btn('Re-review', async () => {
+          await api('POST', `/api/projects/${full.project_id}/enqueue`, { kind: 'review_pr', ref: full.target_ref });
+          toast('Review queued; the result will appear as a new item', 'ok');
+        }, 'small'))),
+    (editable || draft) && h('footer', null,
+      editable && btn('Drop', write(() => decide('drop')), 'danger'), h('span', { class: 'grow' }, dirty),
+      editable && btn('Save draft', write(async () => { await save(); toast('Saved', 'ok'); await reload(); }), 'save-draft'),
+      editable && btn(approve, write(() => decide(retry ? 'requeue' : 'approve')), 'primary')));
+  if (draft) dirty.textContent = t('Unsaved changes');
+  show(initialTab || evidence);
+  return root;
 }
 
 // ---------------------------------------------------------------- projects
