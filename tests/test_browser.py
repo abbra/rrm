@@ -175,6 +175,40 @@ def test_new_project_wizard_reveals_steps_and_creates_the_project(web: Harness, 
     assert made["repo"] == "acme/Widgets Core" and pol["publish"] == {"pr_review": "auto", "issue_triage": "auto"}
 
 
+def test_new_project_wizard_saves_its_lens_and_price_fields_in_the_policy(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/projects/new")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('form.wizard') !== null")
+    next_ = lambda: chrome.eval("document.querySelector('form.wizard button[type=submit]').click()")  # noqa: E731
+    set_ = lambda sel, v: chrome.eval(f"(() => {{ const e = {sel}; e.value = {json.dumps(v)}; "  # noqa: E731
+                                      "e.dispatchEvent(new Event('input', {bubbles: true})); })()")
+    by_label = lambda text: ("document.getElementById([...document.querySelectorAll('.wizard-step label')]"  # noqa: E731
+                             f".find((l) => l.textContent.trim().startsWith({json.dumps(text)})).htmlFor)")
+    set_("document.querySelector(\"input[placeholder='owner/name, group/project or Bugzilla product']\")", "acme/lensy")
+    next_()
+    chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'What it does'")
+    next_()
+    chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'Model'")
+    set_(by_label("Review lenses"), "security, tests")
+    set_(by_label("Lens models"), "security: big-model\ntests: small-model")
+    set_(by_label("Merge and summary model"), "small-model")
+    set_(by_label("Prices of other models"), "big-model: 10 50\nsmall-model: 0.5 2")
+    set_(by_label("Price per million input tokens"), "3")
+    next_()
+    chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'Connect'")
+    next_()
+    chrome.wait_for("location.hash.startsWith('#/projects/') && location.hash !== '#/projects/new'")
+    made = next(x for x in web.req("GET", "/api/projects")[1]["items"] if x["slug"] == "lensy")
+    pol = web.req("GET", f"/api/projects/{made['id']}")[1]["policy"]
+    assert pol["lenses"] == ["security", "tests"] and pol["lens_models"] == ["security: big-model", "tests: small-model"]
+    assert pol["synthesis_model"] == "small-model" and pol["llm_prices"] == ["big-model: 10 50", "small-model: 0.5 2"] and pol["llm_price_in"] == 3.0
+    assert pol["lens_synthesis"] is True and pol["publish"] == {"pr_review": "manual", "issue_triage": "manual"}  # the rest keeps the wizard's choices
+
+
 def test_bugzilla_wizard_has_a_needinfo_step_that_other_forges_skip(web: Harness, chrome: CDP) -> None:  # noqa: F811
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
