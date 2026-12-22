@@ -13,7 +13,7 @@ Usage: rrm-ipa-install [options]
   --source DIR        pip-install rrm from DIR into /opt/rrm (default: use --rrm-bin as is)
   --rrm-bin PATH      rrm executable (default /opt/rrm/bin/rrm, or /usr/local/bin/rrm)
   --fqdn NAME         name of this host and of the web service (default: hostname -f)
-  --port N            HTTPS port (default 8443)
+  --port N            HTTPS port (default 9443; 8443 is Dogtag on an IPA server)
   --admin-user UID    IPA user to add to rrm-admins (repeatable)
   --group-prefix P    IPA group names are <P>admins, <P>approvers, <P>viewers (default rrm-)
   --firewall          open the port in firewalld
@@ -23,7 +23,7 @@ Usage: rrm-ipa-install [options]
   --dry-run  --root DIR  -h
 USAGE
 }
-DRY=0 ROOT="" SRC="" BIN="" FQDN="" PORT=8443 ADMINS="" PFX=rrm- FW=0 SKIPIPA=0 CERT="" KEY="" EXTRA=""
+DRY=0 ROOT="" SRC="" BIN="" FQDN="" PORT=9443 ADMINS="" PFX=rrm- FW=0 SKIPIPA=0 CERT="" KEY="" EXTRA=""
 while [ $# -gt 0 ]; do
   case $1 in
     --source) SRC=$2; shift 2;; --rrm-bin) BIN=$2; shift 2;; --fqdn) FQDN=$2; shift 2;; --port) PORT=$2; shift 2;;

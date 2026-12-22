@@ -317,7 +317,7 @@ The permission lists follow the forges' documentation and the calls rrm makes; t
 
 - creates the IPA groups `rrm-admins`, `rrm-approvers`, `rrm-viewers` (`--group-prefix` changes the names; `--admin-user UID`, repeatable, adds members to the first);
 - creates the service `HTTP/<fqdn>` and asks the IPA CA, through certmonger (`ipa-getcert`), for the web server's certificate; certmonger renews it and restarts `rrm-web` (`--tls-cert/--tls-key` use your own instead; `--skip-ipa` makes no IPA calls at all);
-- creates the `rrm` user, optionally installs rrm from a source tree into `/opt/rrm` (`--source DIR`), and writes `/etc/systemd/system/rrm-web.service` with HTTPS on `--port` (8443), `--public-url`, and LDAP sign-in: `ldaps://<ipa server>`, user DN `uid={user},cn=users,cn=accounts,<basedn>`, CA `/etc/ipa/ca.crt`, and a role map from the three groups (users in none of them sign in as viewers);
+- creates the `rrm` user, optionally installs rrm from a source tree into `/opt/rrm` (`--source DIR`), and writes `/etc/systemd/system/rrm-web.service` with HTTPS on `--port` (9443: an IPA server runs Dogtag on 8443), `--public-url`, and LDAP sign-in: `ldaps://<ipa server>`, user DN `uid={user},cn=users,cn=accounts,<basedn>`, CA `/etc/ipa/ca.crt`, and a role map from the three groups (users in none of them sign in as viewers);
 - writes `/etc/rrm/rrm.env` (mode 0600) with a random password for a local break-glass admin `rrm-admin`, created on first start, and enables the service (`--firewall` also opens the port).
 
 `--dry-run` prints every command and file instead; `--root DIR` puts the files under DIR. Running it again keeps what exists (groups, service, certificate, the password).

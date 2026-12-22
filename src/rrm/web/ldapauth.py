@@ -14,6 +14,11 @@ TIMEOUT = 10
 STARTTLS_OID = "1.3.6.1.4.1.1466.20037"
 
 
+def parse_role_map(text: str) -> dict[str, str]:
+    """`group-DN=role;group-DN=role`: the role follows the last `=` (a DN has `=` in it)."""
+    return dict(p.rsplit("=", 1) for p in text.split(";") if p)
+
+
 class LDAPError(Exception):
     """Directory unreachable or misbehaving (not simply a wrong password)."""
 

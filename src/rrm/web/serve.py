@@ -13,7 +13,7 @@ from pathlib import Path
 from .. import urlguard
 from . import trace
 from .db import WebDB
-from .ldapauth import LDAP
+from .ldapauth import LDAP, parse_role_map
 from .oidc import OIDC
 from .secretbox import load_box
 from .server import App, make_server
@@ -57,7 +57,7 @@ def serve(data_dir: str | Path, *, host: str, port: int, public_url: str = "", w
     if ldap_url:
         try:
             ldap = LDAP(ldap_url, ldap_user_dn, ldap_starttls, ldap_default_role,
-                        dict(p.split("=", 1) for p in ldap_role_map.split(";") if p), ldap_ca_file)
+                        parse_role_map(ldap_role_map), ldap_ca_file)
         except ValueError as exc:
             raise SystemExit(f"--ldap-*: {exc}") from None
         if ldap_url.startswith("ldap://") and not ldap_starttls:
