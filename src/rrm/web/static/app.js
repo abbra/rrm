@@ -1206,6 +1206,7 @@ function projectWizard(teams) {
     apiKey: inp('password', '', { autocomplete: 'new-password', placeholder: 'API key (if required)' }),
     team: sel([['', 'No team'], ...teams.map((t) => [t.id, t.name])], ''),
   };
+  const lensOpts = policyEditor({ ...DEFAULT_POLICY });
   c.slug.addEventListener('input', () => { slugTouched = true; });
   c.name.addEventListener('input', () => { nameTouched = true; });
   const slugOf = (repo) => (repo.split('/').filter(Boolean).pop() || '').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
@@ -1258,7 +1259,8 @@ function projectWizard(teams) {
       field('Provider', c.provider, 'heuristic needs no model or key and gives simple, rule-based results.'),
       when_(() => c.provider.value !== 'heuristic', h('div', { class: 'fields' },
         field('Model', c.model), field('Base URL', c.baseUrl, 'Override for self-hosted endpoints (e.g. Ollama).'),
-        when_(() => c.provider.value !== 'ollama', field('API key', c.apiKey))))] },
+        when_(() => c.provider.value !== 'ollama', field('API key', c.apiKey)))),
+      h('details', { class: 'policy-section' }, h('summary', null, 'Lenses, second opinion and prices (optional)'), lensOpts.model)] },
     { title: 'Connect', ok: () => true, body: [
       h('p', { class: 'muted' }, 'Check the choices, then create the project and add the webhook in the forge.'),
       summary,
@@ -1289,7 +1291,7 @@ function projectWizard(teams) {
       slug: c.slug.value.trim(), name: c.name.value.trim(), forge: c.forge.value, repo: c.repo.value.trim(),
       host: c.host.value.trim(), enabled: true, webhook_secret: secret, team_id: c.team.value ? +c.team.value : null,
       llm: { provider: c.provider.value, model: c.model.value.trim(), base_url: c.baseUrl.value.trim() },
-      policy: { ...DEFAULT_POLICY, review_prs: c.reviewPrs.checked, triage_issues: c.triage.checked,
+      policy: { ...DEFAULT_POLICY, ...Object.fromEntries(MODEL_FIELDS.map(([k]) => [k, lensOpts.read()[k]])), review_prs: c.reviewPrs.checked, triage_issues: c.triage.checked,
         publish: { pr_review: mode, issue_triage: mode }, auto_publish_min_confidence: +c.minConf.value,
         assign_to: parseList(c.assign.value), approvals_required: +c.approvals.value || 1, sla_hours: +c.sla.value || 0,
         close_approvals_required: c.triage.checked ? +c.closeApprovals.value || 1 : 1,
