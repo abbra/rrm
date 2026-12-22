@@ -1068,7 +1068,7 @@ const DEFAULT_POLICY = {
   duplicate_threshold: 0.85, auto_publish_min_confidence: 0.8, auto_close_min_confidence: 0.97, skip_paths: [], manual_paths: [], suggest_reviewers: 0, pr_memory: true, mail_reply_cc: [], assign_reviewers: false, cross_project_duplicates: [], suppress_after_dismissals: 0, check_linked_issues: false, require_linked_issue: false, ci_context: false, patch_hygiene: false, require_signoff: false, incremental_review: false, inline_comments: true, review_commands: true, review_guidelines: '', path_rules: '', ignore_patterns: [], min_severity: 'info', chunk_large_diffs: true, auto_publish_max_findings: null, daily_llm_calls: null, daily_llm_tokens: null, sla_hours: 0, repo_context: false, suggested_changes: false, second_model: '', lenses: [], lens_models: [], llm_prices: [], synthesis_model: '', lens_synthesis: true, lens_preflight: [], pr_label_rules: [], link_prs_to_issues: false, track_replies: false, digest: 'off', approvals_required: 1, close_approvals_required: 1, assign_to: [], escalate_to: [], escalate_after_hours: 0, repo_context_bytes: 24000, llm_price_in: 0, llm_price_out: 0, daily_llm_cost: null,
   duplicate_action: 'comment', duplicate_label: 'duplicate',
   triage_labels: true, label_vocabulary: [], ask_missing_info: false, needs_info_label: 'needs-info', needinfo_flag: false, labels_from_history: false, comment_on_non_duplicates: false, dry_run: false,
-  poll_minutes: 0, sync_hours: 0, stale_days: 0, stale_message: 'This issue has had no activity for {days} days. Is it still relevant?', stale_label: 'stale', needinfo_remind_days: 0, needinfo_remind_message: 'We are still waiting for the information requested above ({days} days so far).', needinfo_close_days: 0, needinfo_close_message: 'Closing as incomplete: the requested information was not provided within {days} days of the reminder.', stale_close_days: 0, stale_close_message: 'Closing this issue after {days} days without activity. Feel free to reopen it if it is still relevant.', spam_action: 'off', spam_label: 'spam', priority_rules: [],
+  poll_minutes: 0, sync_hours: 0, triage_statuses: [], triage_assignees: [], poll_batch: 10, stale_days: 0, stale_message: 'This issue has had no activity for {days} days. Is it still relevant?', stale_label: 'stale', needinfo_remind_days: 0, needinfo_remind_message: 'We are still waiting for the information requested above ({days} days so far).', needinfo_close_days: 0, needinfo_close_message: 'Closing as incomplete: the requested information was not provided within {days} days of the reminder.', stale_close_days: 0, stale_close_message: 'Closing this issue after {days} days without activity. Feel free to reopen it if it is still relevant.', spam_action: 'off', spam_label: 'spam', priority_rules: [],
   retention_days: null,
 };
 // [path, type, label, help]; type: bool | int | float | list | text | verdicts | enum:a,b,c
@@ -1144,9 +1144,14 @@ const POLICY_SECTIONS = [
     ['labels_from_history', 'bool', 'Label from author history', "When the issue text matches no topic, label it with the author's top topics from contributor memory."],
     ['comment_on_non_duplicates', 'bool', 'Comment on non-duplicates', 'Also post a triage comment when no duplicate was found.'],
   ]],
+  ['Polling and sync', [
+    ['poll_minutes', 'int', 'Poll the forge every (minutes)', 'Each poll queues new issues for triage; the results wait in the review queue. Without the Bugzilla filters below, the first poll only records what is already open. Set 0 to rely on webhooks or manual jobs.'],
+    ['triage_statuses', 'list', 'Bugzilla statuses to triage', 'Comma-separated, e.g. NEW, UNCONFIRMED. Empty: every open bug. Setting this or the owners below also triages the matching bugs that already exist.'],
+    ['triage_assignees', 'list', 'Bugzilla owners that count as unassigned', 'Comma-separated logins, e.g. samba-qa@samba.org (the default owner of new bugs). Empty: any assignee.'],
+    ['poll_batch', 'int', 'Triage at most per poll', 'Bounds model cost: a poll or "Poll now" queues this many issues; the rest wait for the next one.'],
+    ['sync_hours', 'int', 'Auto-sync issues every (hours)', 'Refresh duplicate detection memory without creating triage results. 0: manual sync only.'],
+  ]],
   ['Stale issues', [
-    ['poll_minutes', 'int', 'Poll the forge every (minutes)', 'Also list open PRs and issues on this schedule, for servers the forge cannot send webhooks to. The first poll only records what is already open. 0: webhooks only.'],
-    ['sync_hours', 'int', 'Auto-sync issues every (hours)', 'Re-import the forge issue list on this schedule (checked hourly). 0: manual sync only.'],
     ['stale_days', 'int', 'Nudge after (days)', 'Open synced issues idle this long get a reminder in the review queue (checked hourly). 0 disables.'],
     ['stale_message', 'text', 'Reminder text', '{days} is replaced by the idle period.'],
     ['stale_close_days', 'int', 'Propose closing after (days)', 'Open issues idle this long are proposed for closing (only issues that were nudged; needs the nudge on). 0 disables.'],
@@ -1278,8 +1283,23 @@ function policyEditor(policy) {
     }
     return field(label, c, help);
   };
-  const node = h('div', null, POLICY_SECTIONS.map(([title, fields]) =>
-    h('details', { class: 'policy-section' }, h('summary', null, title), h('div', { class: 'fields' }, fields.map(make)))));
+  const node = h('div');
+  const prOnly = [];
+  const bzOnly = [];
+  let schedule;
+  for (const [title, fields] of POLICY_SECTIONS) {
+    const controls = fields.map((spec) => {
+      const field = make(spec);
+      if (['review_prs', 'review_on_update', 'skip_draft_prs', 'publish.pr_review', 'auto_publish_verdicts',
+        'suggest_reviewers', 'skip_paths', 'manual_paths', 'track_replies', 'link_prs_to_issues'].includes(spec[0])) prOnly.push(field);
+      return field;
+    });
+    const group = h('details', { class: 'policy-section' }, h('summary', null, title), h('div', { class: 'fields' }, controls));
+    if (title === 'Polling and sync') bzOnly.push(controls[1], controls[2]);
+    if (title === 'Review') prOnly.push(group);
+    if (title === 'Polling and sync') schedule = group;
+    else node.append(group);
+  }
   const needinfo = h('div', { class: 'fields' }, NEEDINFO_FIELDS.map(make));
   const model = h('div', { class: 'fields' }, MODEL_FIELDS.map(make));
   const read = () => {
@@ -1288,7 +1308,7 @@ function policyEditor(policy) {
     return out;
   };
   const set = (values) => { for (const [k, x] of Object.entries(values)) writers[k]?.(x); };
-  return { node, needinfo, model, read, set };
+  return { node, needinfo, model, read, set, schedule, prOnly, bzOnly };
 }
 
 // Follows next_after until the server has replayed every page; returns the summed counters.
@@ -1377,7 +1397,7 @@ const HOWTO = {
   github: ['Repository → Settings → Webhooks → Add webhook.', 'Payload URL: the URL above. Content type: application/json.', 'Secret: the webhook secret above.', 'Events: "Let me select individual events" → Pull requests and Issues.'],
   forgejo: ['Repository → Settings → Webhooks → Add webhook → Forgejo.', 'Target URL: the URL above. POST content type: application/json.', 'Secret: the webhook secret above.', 'Trigger on: custom events → Pull request and Issues.'],
   bitbucket: ['Repository → Repository settings → Webhooks → Add webhook.', 'URL: the URL above.', 'Secret: the webhook secret above (Bitbucket signs with X-Hub-Signature).', 'Triggers: Pull request (created, updated, merged, declined) and Issue (created, updated).'],
-  bugzilla: ['Bugzilla has no built-in webhooks. Either rely on polling (set "Poll every N minutes" on the project page) or have an administrator add a webhook for bug.create and bug.modify to the URL above.', 'Authentication: send the webhook secret above in the header X-Webhook-Token (Bugzilla cannot sign requests; a reverse proxy can add it).', 'Token field: a Bugzilla API key (Preferences → API Keys) of an account that may comment on and edit the bugs.'],
+  bugzilla: ['Optional: Bugzilla has no built-in webhooks. Use Source → Polling and sync instead, or ask a server administrator to forward bug.create and bug.modify to the URL above.', 'Send the webhook secret in X-Webhook-Token. This is not your Bugzilla API key.'],
   gerrit: ['Install the Gerrit webhooks plugin and add a remote for this project (projects/All-Projects/webhooks.config or the project webhooks.config).', 'URL: the URL above.', 'The plugin cannot sign requests: let a reverse proxy add the header X-Webhook-Token with the webhook secret above.', 'Events: patchset-created, change-merged, change-abandoned, comment-added. Token field: user:HTTP-password. Host: the Gerrit base URL.'],
   azure: ['Project settings → Service hooks → Create subscription → Web Hooks.', 'URL: the URL above. Basic authentication password: the webhook secret above (any user name).', 'Events: Pull request created, Pull request updated and Pull request commented on. Repository must be set to this one.', 'Token field: a personal access token (Code read & write). Host: https://dev.azure.com/<organisation>. Repository: project/repository.'],
   gitlab: ['Project → Settings → Webhooks → Add new webhook.', 'URL: the URL above (GitLab always sends JSON).', 'Secret token: the webhook secret above.', 'Triggers: Merge request events and Issues events.'],
@@ -1439,6 +1459,113 @@ function addPanel(label, make) {
   return h('section', { class: 'panel add' }, open, body);
 }
 
+// Bugzilla uses a product, not a repository. Keep the key next to its server, also for split trackers.
+function forgeFields({ forge, host, token, repo, useApp }, project, tracker = false) {
+  const saved = tracker ? project?.tracker : project;
+  const bugzilla = () => forge.value === 'bugzilla';
+  const node = h('div');
+  const status = h('small', { role: 'status', class: 'help' });
+  const product = h('div');
+  const manual = () => field('Bugzilla product', repo, 'Enter the exact product name, including spaces, or load the list above. Not a project slug or bug number.');
+  const placeholders = [host.placeholder, token.placeholder, repo.placeholder];
+  let revision = 0;
+  function reset() {
+    revision++;
+    status.textContent = '';
+    if (bugzilla() && !product.contains(repo)) product.replaceChildren(manual());
+  }
+  host.addEventListener('input', reset);
+  token.addEventListener('input', reset);
+  const load = btn('Test connection & load products', async () => {
+    if (!safeUrl(host.value.trim())) {
+      status.textContent = 'Enter the full server URL, starting with https://.';
+      host.focus();
+      return;
+    }
+    const request = ++revision;
+    status.textContent = 'Connecting…';
+    try {
+      const { products } = await api('POST', '/api/bugzilla/products', {
+        host: host.value.trim(), token: token.value.trim(), project_id: project?.id, tracker,
+      });
+      if (request !== revision) return;
+      if (!products.length) {
+        status.textContent = 'Connected, but no products are visible. Check the account permissions.';
+        return;
+      }
+      const current = repo.value.trim();
+      const choice = sel([['', 'Choose a product…'], ...products], current);
+      const sync = () => { repo.value = choice.value; };
+      choice.addEventListener('input', sync);
+      choice.addEventListener('change', sync);
+      status.textContent = `Connected · ${products.length} products`;
+      product.replaceChildren(field('Bugzilla product', choice, current && !choice.value
+        ? `“${current}” was not found. Choose a product before saving.` : 'Only bugs in this product are included.'));
+      choice.dispatchEvent(new Event('input', { bubbles: true }));
+      choice.focus();
+    } catch (err) {
+      if (request === revision) status.textContent = err.message;
+    }
+  });
+  const render = () => {
+    reset();
+    if (bugzilla()) {
+      host.placeholder = 'https://bugzilla.example.org';
+      token.placeholder = saved?.has_token && saved.forge === 'bugzilla' ? 'Saved for the original server' : 'Paste a Bugzilla API key';
+      repo.placeholder = 'Samba 4.1 and newer';
+      node.replaceChildren(
+        field('Bugzilla server URL', host, 'Include https:// and any installation directory. Leave off /rest, /rest.cgi and bug links.'),
+        field('Bugzilla API key', token, 'Create one in Bugzilla → Preferences → API Keys. Public products may work without a key. Leave blank to keep a saved key on the same server.'),
+        h('div', { class: 'row' }, load, status), product);
+    } else {
+      [host.placeholder, token.placeholder, repo.placeholder] = placeholders;
+      const key = field(saved?.has_token ? 'Forge token (set)' : 'Forge token', token,
+        saved?.has_token ? 'Leave blank to keep the key on the same server.' : 'Needed for private projects and publishing.');
+      node.replaceChildren(field('Repository', repo, 'Use owner/name or group/project.'),
+        ...((tracker || forge.value !== 'github' || host.value) ? [field('Host', host, 'Leave blank for the public host.')] : []));
+      node.append(key);
+    }
+  };
+  forge.addEventListener('change', () => {
+    if (useApp) useApp.checked = false;
+    token.value = host.value = repo.value = '';
+    render();
+  });
+  render();
+  const valid = () => repo.value.trim() && (!bugzilla() || safeUrl(host.value.trim()));
+  return { node, bugzilla, valid };
+}
+
+// The project's home is where its issues live. Its pull requests are there too unless they are on another forge
+// (for example issues on Codeberg, pull requests on GitHub). Stored as: forge/repo/token = pull requests, tracker = home.
+function prPlace(project, home, useApp, when_) {
+  const split = !!project?.tracker;
+  const c = {
+    mode: sel([['home', 'In the same place as the project'], ['other', 'On another forge']], split ? 'other' : 'home'),
+    forge: sel(FORGES.filter((f) => f !== 'bugzilla'), split ? project.forge : 'github'),
+    repo: inp('text', split ? project.repo : '', { placeholder: 'owner/name or group/project', autocomplete: 'off' }),
+    host: inp('text', split ? project.host : '', { placeholder: 'git.example.org' }),
+    token: inp('password', '', { autocomplete: 'new-password', placeholder: split && project.has_token ? 'token set — leave empty to keep' : 'forge access token' }),
+  };
+  const fields = forgeFields({ ...c, useApp }, split ? project : null);
+  const other = () => c.mode.value === 'other';
+  const forge = () => (other() ? c.forge.value : home.forge.value);
+  const possible = () => other() || home.forge.value !== 'bugzilla';
+  const app = () => useApp.checked && forge() === 'github';
+  const node = h('div', null,
+    field('Pull requests are', c.mode, 'Choose "On another forge" when the project is hosted in one place but contributions arrive in another, for example issues on Codeberg and pull requests on GitHub.'),
+    when_(() => !possible(), h('p', { class: 'help' }, 'Bugzilla has no pull requests, so none will be reviewed. Choose another forge to review pull requests from there.')),
+    when_(other, field('Forge', c.forge), fields.node),
+    when_(() => forge() === 'github' && possible(), checkField('Use a GitHub App instead of a token', useApp)));
+  // The slot stored as the project's own forge, and the tracker that holds the home when pull requests live elsewhere.
+  const stored = (homeToken) => {
+    const own = other() ? { forge: c.forge.value, repo: c.repo.value.trim(), host: c.host.value.trim(), token: c.token.value.trim() }
+      : { forge: home.forge.value, repo: home.repo.value.trim(), host: home.host.value.trim(), token: homeToken };
+    return { own, tracker: other() ? { forge: home.forge.value, repo: home.repo.value.trim(), host: home.host.value.trim(), token: homeToken } : null };
+  };
+  return { c, node, other, forge, possible, app, valid: () => !other() || fields.valid(), stored };
+}
+
 // A new project is set up step by step: each step shows only what its earlier answers make relevant.
 function projectWizard(teams, presets) {
   const base = (state.session.public_url || location.origin).replace(/\/+$/, '');
@@ -1447,7 +1574,7 @@ function projectWizard(teams, presets) {
   let nameTouched = false;
   const c = {
     forge: sel(FORGES, 'github'),
-    repo: inp('text', '', { placeholder: 'owner/name, group/project or Bugzilla product', autocomplete: 'off' }),
+    repo: inp('text', '', { placeholder: 'owner/name or group/project', autocomplete: 'off' }),
     slug: inp('text', '', { autocomplete: 'off', maxlength: '40' }),
     name: inp('text', ''),
     host: inp('text', '', { placeholder: 'git.example.org' }),
@@ -1481,25 +1608,38 @@ function projectWizard(teams, presets) {
   const rv = revealer();
   const { when_ } = rv;
   const hasRepo = () => c.repo.value.trim().length > 0;
+  const source = forgeFields(c);
+  const prs = prPlace(null, c, c.useApp, when_);
+  const poll = inp('number', 0, { min: 0, max: 1440 });
+  const states = inp('text', 'NEW, UNCONFIRMED', { placeholder: 'NEW, UNCONFIRMED' });
+  const owners = inp('text', '', { placeholder: 'samba-qa@samba.org' });
+  const syncReview = () => { c.reviewPrs.checked = prs.possible(); };
+  c.forge.addEventListener('change', syncReview);
+  prs.c.mode.addEventListener('change', syncReview);
   const urlOut = h('code');
+  const issueUrl = h('code');
   const howto = h('ol');
   const summary = h('dl', { class: 'summary' });
 
   const steps = [
-    { title: 'Repository', ok: () => hasRepo() && c.slug.value.trim() && c.name.value.trim(), body: [
-      h('p', { class: 'muted' }, 'Which repository should be watched?'),
-      field('Forge', c.forge), field('Repository', c.repo, 'owner/name (GitHub, Forgejo), group/project (GitLab) or the product (Bugzilla).'),
+    { title: 'Project', ok: () => source.valid() && c.slug.value.trim() && c.name.value.trim(), body: [
+      h('p', { class: 'muted' }, 'Where does the project live? This is where its issues are read and triaged. Pull requests are set in the next step.'),
+      field('Forge', c.forge), source.node,
       when_(() => hasRepo(), h('div', { class: 'fields' },
-        field('Name', c.name), field('Slug', c.slug, 'Used in the webhook URL; 1-40 characters of a-z, 0-9 and "-". Cannot be changed later.')),
-      when_(() => c.forge.value !== 'github', field('Host', c.host, 'Only for self-hosted forges; blank for the public host. Bugzilla: the server URL, required.')),
-      when_(() => !c.useApp.checked, field('Forge token', c.token, 'Needed to read PRs and issues and to publish. You can also add it later on the project page.')),
-      when_(() => c.forge.value === 'github', checkField('Use a GitHub App instead of a token', c.useApp)),
-      when_(() => c.forge.value === 'github' && c.useApp.checked, h('div', { class: 'fields' },
+        field('Name', c.name), field('Slug', c.slug, 'Used in the webhook URL; 1-40 characters of a-z, 0-9 and "-". Cannot be changed later.')))] },
+    { title: 'Pull requests', ok: () => prs.valid() && (!prs.app() || (c.appId.value.trim() && c.installId.value.trim() && c.appKey.value.trim())), body: [
+      prs.node,
+      when_(prs.app, h('div', { class: 'fields' },
         field('App ID', c.appId), field('Installation ID', c.installId),
-        field('Private key', c.appKey, 'PEM of the app. Installation tokens are minted and renewed automatically; needs the openssl binary on the server.'))))] },
+        field('Private key', c.appKey, 'PEM of the app. Installation tokens are minted and renewed automatically; needs the openssl binary on the server.')))] },
     { title: 'What it does', ok: () => c.reviewPrs.checked || c.triage.checked, body: [
-      h('p', { class: 'muted' }, 'What should happen with incoming pull requests and issues?'),
-      checkField('Review pull requests', c.reviewPrs), checkField('Triage issues (labels and duplicates)', c.triage),
+      when_(prs.possible, checkField('Review pull requests', c.reviewPrs)),
+      checkField('Triage issues (labels and duplicates)', c.triage),
+      when_(source.bugzilla, field('Poll Bugzilla every (minutes)', poll,
+        'Bugzilla has no built-in webhooks. Use 30 to check twice an hour or 0 for manual jobs. Matching bugs are triaged into the review queue; you decide there what to publish.')),
+      when_(source.bugzilla, field('Bug statuses to triage', states, 'Comma-separated. Bugs in other statuses are left alone.')),
+      when_(source.bugzilla, field('Owners that count as unassigned', owners,
+        "Comma-separated Bugzilla logins, usually the component's default owner. Blank: bugs with any owner are triaged.")),
       when_(() => c.reviewPrs.checked || c.triage.checked, field('Who decides', c.mode,
         'Results that are not published automatically wait in the review queue. You can set this per kind of result later.')),
       when_(() => (c.reviewPrs.checked || c.triage.checked) && c.mode.value === 'auto', field('Minimum confidence', c.minConf, 'Less certain results wait in the queue for a person (0 to 1).')),
@@ -1530,12 +1670,16 @@ function projectWizard(teams, presets) {
         when_(() => c.provider.value !== 'ollama', field('API key', c.apiKey)))),
       h('details', { class: 'policy-section' }, h('summary', null, 'Lenses, second opinion and prices (optional)'), lensOpts.model)] },
     { title: 'Connect', ok: () => true, body: [
-      h('p', { class: 'muted' }, 'Check the choices, then create the project and add the webhook in the forge.'),
+      when_(prs.possible, h('p', { class: 'muted' }, 'Check the choices, then create the project and add the webhook in the forge.')),
+      when_(() => !prs.possible(), h('p', null, 'After creation, enter an existing bug number under Actions to triage it. No webhook is needed.')),
       summary,
       teams.length > 0 && field('Team', c.team, 'The team\'s members get their team role on this project; its quotas apply.'),
-      h('p', null, 'Webhook URL: ', urlOut, ' ', btn('Copy', () => copy(urlOut.textContent), 'small')),
-      h('p', null, 'Webhook secret: ', h('code', null, secret), ' ', btn('Copy', () => copy(secret), 'small')),
-      h('p', { class: 'help' }, 'Setup in the forge (after the project is created):'), howto] },
+      when_(prs.possible,
+        h('p', null, 'Webhook URL: ', urlOut, ' ', btn('Copy', () => copy(urlOut.textContent), 'small')),
+        when_(() => prs.other() && !source.bugzilla(), h('p', null, 'Issue forge URL: ', issueUrl, ' ', btn('Copy', () => copy(issueUrl.textContent), 'small'),
+          h('span', { class: 'help' }, ' Deliver issue events here; pull request events go to the URL above.'))),
+        h('p', null, 'Webhook secret: ', h('code', null, secret), ' ', btn('Copy', () => copy(secret), 'small')),
+        h('p', { class: 'help' }, 'Setup in the forge (after the project is created):'), howto)] },
   ];
 
   const needinfoOn = () => c.forge.value === 'bugzilla' && c.triage.checked && c.askInfo.checked;
@@ -1544,22 +1688,30 @@ function projectWizard(teams, presets) {
     const decides = c.mode.value === 'auto' ? `automatic from ${c.minConf.value} confidence` : 'a person approves';
     const handles = [c.reviewPrs.checked && 'pull requests', c.triage.checked && 'issues'].filter(Boolean).join(' and ');
     summary.replaceChildren(
-      ...row('Repository', `${c.forge.value}: ${c.host.value.trim() ? `${c.host.value.trim()} ` : ''}${c.repo.value.trim()}`),
+      ...row(source.bugzilla() ? 'Bugzilla product' : 'Project (issues)', `${c.forge.value}: ${c.host.value.trim() ? `${c.host.value.trim()} ` : ''}${c.repo.value.trim()}`),
+      ...row('Pull requests', prs.other() ? `${prs.c.forge.value}: ${prs.c.host.value.trim() ? `${prs.c.host.value.trim()} ` : ''}${prs.c.repo.value.trim()}`
+        : prs.possible() ? 'same place as the project' : 'none (Bugzilla)'),
+      ...(source.bugzilla() ? row('Polling', +poll.value ? `Every ${poll.value} minutes` : 'Off · manual jobs only') : []),
       ...row('Handles', `${handles || 'nothing'}; ${decides}`),
       ...(needinfoOn() ? row('Needinfo', c.needinfo.checked ? `flag, remind after ${+c.remindDays.value || 0} d, close ${+c.closeDays.value || 0} d after the reminder` : 'comment only') : []),
       ...row('Model', c.provider.value + (c.model.value.trim() ? ` (${c.model.value.trim()})` : '')),
-      ...row('Credentials', c.useApp.checked ? 'GitHub App' : c.token.value ? 'token entered' : 'no token yet (add it on the project page)'));
+      ...row('Credentials', source.bugzilla() ? (c.token.value ? 'Bugzilla API key entered' : 'Public access only')
+        : prs.app() ? 'GitHub App' : c.token.value || prs.c.token.value ? 'token entered' : 'no token yet (add it on the project page)'));
     urlOut.textContent = `${base}/hooks/${c.slug.value.trim()}`;
-    howto.replaceChildren(...HOWTO[c.forge.value].map((l) => h('li', null, l)));
+    issueUrl.textContent = `${urlOut.textContent}/issues`;
+    howto.replaceChildren(...HOWTO[prs.forge()].map((l) => h('li', null, l)));
   };
 
   const collect = () => {
     const mode = c.mode.value;
+    const { own, tracker } = prs.stored(c.token.value.trim());
     const body = {
-      slug: c.slug.value.trim(), name: c.name.value.trim(), forge: c.forge.value, repo: c.repo.value.trim(),
-      host: c.host.value.trim(), enabled: true, webhook_secret: secret, team_id: c.team.value ? +c.team.value : null,
+      slug: c.slug.value.trim(), name: c.name.value.trim(), forge: own.forge, repo: own.repo,
+      host: own.host, enabled: true, webhook_secret: secret, team_id: c.team.value ? +c.team.value : null, tracker,
       llm: { provider: c.provider.value, model: c.model.value.trim(), base_url: c.baseUrl.value.trim() },
-      policy: { ...DEFAULT_POLICY, ...Object.fromEntries(MODEL_FIELDS.map(([k]) => [k, lensOpts.read()[k]])), review_prs: c.reviewPrs.checked, triage_issues: c.triage.checked,
+      policy: { ...DEFAULT_POLICY, ...Object.fromEntries(MODEL_FIELDS.map(([k]) => [k, lensOpts.read()[k]])), review_prs: c.reviewPrs.checked && prs.possible(), triage_issues: c.triage.checked,
+        poll_minutes: source.bugzilla() ? +poll.value : 0,
+        ...(source.bugzilla() ? { triage_statuses: parseList(states.value), triage_assignees: parseList(owners.value) } : {}),
         publish: { pr_review: mode, issue_triage: mode }, auto_publish_min_confidence: +c.minConf.value,
         assign_to: parseList(c.assign.value), approvals_required: +c.approvals.value || 1, sla_hours: +c.sla.value || 0,
         close_approvals_required: c.triage.checked ? +c.closeApprovals.value || 1 : 1,
@@ -1568,8 +1720,8 @@ function projectWizard(teams, presets) {
         ...(needinfoOn() ? { ask_missing_info: true, needinfo_flag: c.needinfo.checked,
           needinfo_remind_days: c.needinfo.checked ? +c.remindDays.value || 0 : 0, needinfo_close_days: c.needinfo.checked ? +c.closeDays.value || 0 : 0 } : {}) },
     };
-    if (c.token.value && !c.useApp.checked) body.token = c.token.value;
-    if (c.useApp.checked) body.github_app = { app_id: c.appId.value.trim(), installation_id: c.installId.value.trim(), private_key: c.appKey.value.trim() };
+    if (own.token && !prs.app()) body.token = own.token;
+    if (prs.app()) body.github_app = { app_id: c.appId.value.trim(), installation_id: c.installId.value.trim(), private_key: c.appKey.value.trim() };
     if (c.apiKey.value) body.llm.api_key = c.apiKey.value;
     return body;
   };
@@ -1577,7 +1729,9 @@ function projectWizard(teams, presets) {
   const form = wizard(steps, rv, {
     createLabel: 'Create project',
     onRefresh: (cur) => {
-      if (!nameTouched) c.name.value = slugOf(c.repo.value);
+      c.token.closest('.field').hidden = !source.bugzilla() && (!hasRepo() || (prs.app() && !prs.other()));
+      prs.c.token.closest('.field').hidden = prs.app();
+      if (!nameTouched) c.name.value = source.bugzilla() ? c.repo.value : slugOf(c.repo.value);
       if (!slugTouched) c.slug.value = slugOf(c.repo.value);
       if (cur === steps.length - 1) paintSummary();
     },
@@ -1598,17 +1752,18 @@ async function viewProject(id) {
   const p = await api('GET', `/api/projects/${id}`);
   const base = (state.session.public_url || location.origin).replace(/\/+$/, '');
   const policy = policyEditor({ ...DEFAULT_POLICY, ...p.policy });
+  const home = p.tracker || p;  // issues live here; pull requests too unless the project has a tracker
 
   const c = {
     slug: inp('text', p.slug, { required: true, readonly: true, autocomplete: 'off' }),
     name: inp('text', p.name, { required: true }),
-    forge: sel(FORGES, p.forge),
-    repo: inp('text', p.repo, { required: true, placeholder: 'owner/name, group/project or Bugzilla product' }),
-    host: inp('text', p.host, { placeholder: 'git.example.org (blank for the public host)' }),
+    forge: sel(FORGES, home.forge),
+    repo: inp('text', home.repo, { required: true, placeholder: 'owner/name or group/project' }),
+    host: inp('text', home.host, { placeholder: 'git.example.org (blank for the public host)' }),
     enabled: cbox(p.enabled),
     bot: inp('text', p.bot_login),
     team: sel([['', 'No team'], ...teams.map((t) => [t.id, t.name])], p.team_id || ''),
-    token: inp('password', '', { autocomplete: 'new-password', placeholder: p.has_token ? 'token set — leave empty to keep' : 'forge access token' }),
+    token: inp('password', '', { autocomplete: 'new-password', placeholder: home.has_token ? 'token set — leave empty to keep' : 'forge access token' }),
     secret: inp('text', p.webhook_secret, { readonly: true, class: 'mono' }),
     provider: sel(PROVIDERS, p.llm?.provider),
     model: inp('text', p.llm?.model),
@@ -1619,12 +1774,6 @@ async function viewProject(id) {
       placeholder: p.github_app ? 'key set — leave empty to keep' : '-----BEGIN RSA PRIVATE KEY-----' }),
     apiKey: inp('password', '', { autocomplete: 'new-password', placeholder: p.llm?.has_api_key ? 'key set — leave empty to keep' : 'API key (if required)' }),
   };
-  const tr = p.tracker;
-  c.split = cbox(!!tr);
-  c.tForge = sel(FORGES, tr?.forge || 'bugzilla');
-  c.tRepo = inp('text', tr?.repo, { placeholder: 'owner/name, group/project or Bugzilla product' });
-  c.tHost = inp('text', tr?.host, { placeholder: 'server URL (required for Bugzilla)' });
-  c.tToken = inp('password', '', { autocomplete: 'new-password', placeholder: tr?.has_token ? 'token set — leave empty to keep' : 'tracker access token / API key' });
   const urlOut = h('code');
   const issueUrl = h('code');
   const howto = h('ol');
@@ -1632,18 +1781,22 @@ async function viewProject(id) {
   const rv = revealer();
   const { when_ } = rv;
   const llm = () => c.provider.value !== 'heuristic';
+  const source = forgeFields(c, p, !!p.tracker);
+  const prs = prPlace(p, c, c.useApp, when_);
+  policy.schedule.open = source.bugzilla();
 
   const collect = () => {
+    const { own, tracker } = prs.stored(c.token.value.trim());
     const body = {
-      slug: c.slug.value.trim(), name: c.name.value.trim(), forge: c.forge.value, repo: c.repo.value.trim(),
-      host: c.host.value.trim(), enabled: c.enabled.checked, bot_login: c.bot.value.trim(),
+      slug: c.slug.value.trim(), name: c.name.value.trim(), forge: own.forge, repo: own.repo,
+      host: own.host, enabled: c.enabled.checked, bot_login: c.bot.value.trim(), tracker,
       webhook_secret: c.secret.value, team_id: c.team.value ? +c.team.value : null,
       llm: { provider: c.provider.value, model: c.model.value.trim(), base_url: c.baseUrl.value.trim() },
       policy: policy.read(),
     };
-    if (c.token.value) body.token = c.token.value;
-    body.tracker = c.split.checked ? { forge: c.tForge.value, repo: c.tRepo.value.trim(), host: c.tHost.value.trim(), token: c.tToken.value } : null;
-    if (c.useApp.checked) {
+    if (!prs.possible()) body.policy.review_prs = false;
+    if (own.token) body.token = own.token;
+    if (prs.app()) {
       body.github_app = { app_id: c.appId.value.trim(), installation_id: c.installId.value.trim(), private_key: c.appKey.value.trim() };
     } else if (p.github_app) body.github_app = {};  // unticked: remove the app
     if (c.apiKey.value) body.llm.api_key = c.apiKey.value;
@@ -1651,25 +1804,21 @@ async function viewProject(id) {
   };
 
   const steps = [
-    { title: 'Repository', ok: () => c.name.value.trim() && c.repo.value.trim(), body: [
-      h('div', { class: 'fields' }, field('Name', c.name), field('Slug', c.slug, 'Immutable.'),
-        field('Forge', c.forge), field('Repository', c.repo, 'owner/name (GitHub, Forgejo), group/project (GitLab) or the product (Bugzilla).')),
-      when_(() => c.forge.value !== 'github' || c.host.value.trim() !== '', field('Host', c.host, 'Only for self-hosted forges. Bugzilla: the server URL, required.')),
+    { title: 'Project', ok: () => c.name.value.trim() && source.valid(), body: [
+      h('div', { class: 'fields' }, field('Name', c.name), field('Slug', c.slug, 'Immutable.')),
+      h('p', { class: 'muted' }, 'Where does the project live? This is where its issues are read and triaged. Pull requests are set in the next step.'),
+      field('Forge', c.forge), source.node,
       teams.length > 0 && field('Team', c.team, 'The team\'s members get their team role on this project; its project quota and daily token budget apply.'),
       field('Bot login', c.bot, 'Account the bot posts as; its own activity is ignored.'),
-      checkField('Enabled', c.enabled, 'Disabled projects reject webhooks.')] },
-    { title: 'Access', ok: () => !c.useApp.checked || (c.appId.value.trim() && c.installId.value.trim() && (p.github_app || c.appKey.value.trim())), body: [
-      when_(() => !c.useApp.checked, field(p.has_token ? 'Forge token (set)' : 'Forge token', c.token, p.has_token ? 'A token is stored. Enter a new one to replace it.' : 'Needed to read PRs/issues and publish responses.')),
-      when_(() => c.forge.value === 'github', checkField('Use a GitHub App instead of a token', c.useApp)),
-      when_(() => c.forge.value === 'github' && c.useApp.checked, h('div', { class: 'fields' },
+      checkField('Enabled', c.enabled, 'Required for automatic polling, scheduled sync and webhooks. Manual jobs still run when disabled.'),
+      policy.schedule] },
+    { title: 'Pull requests', ok: () => prs.valid() && (!prs.app() || (c.appId.value.trim() && c.installId.value.trim() && (p.github_app || c.appKey.value.trim()))), body: [
+      prs.node,
+      when_(prs.app, h('div', { class: 'fields' },
         field('App ID', c.appId), field('Installation ID', c.installId),
         field(p.github_app ? 'Private key (set)' : 'Private key', c.appKey, 'PEM of the app. Installation tokens are minted and renewed automatically; needs the openssl binary on the server.')))] },
-    { title: 'Issues', ok: () => !c.split.checked || c.tRepo.value.trim(), body: [
-      checkField('Issues live on a different forge', c.split, 'Pull requests stay on the forge above; issues are read, triaged and answered on this one.'),
-      when_(() => c.split.checked, h('div', { class: 'fields' }, field('Forge', c.tForge), field('Repository', c.tRepo, 'owner/name, group/project or the Bugzilla product.'),
-        field('Host', c.tHost), field(tr?.has_token ? 'Token (set)' : 'Token', c.tToken, 'Separate credentials for the issue forge.')))] },
     { title: 'Behaviour', ok: () => true, body: [h('p', { class: 'muted' }, 'Open a section to change its rules.'), policy.node] },
-    { title: 'Needinfo', skip: () => ![c.forge.value, c.split.checked ? c.tForge.value : ''].includes('bugzilla'), ok: () => true, body: [
+    { title: 'Needinfo', skip: () => c.forge.value !== 'bugzilla', ok: () => true, body: [
       h('p', { class: 'muted' }, 'Asking reporters for missing information is switched on under Behaviour, Issue triage. These options apply to the Bugzilla needinfo flag it can set.'),
       policy.needinfo] },
     { title: 'Model', ok: () => true, body: [
@@ -1683,7 +1832,7 @@ async function viewProject(id) {
       policy.model] },
     { title: 'Webhook', ok: () => c.secret.value.length >= 8, body: [
       h('p', null, 'URL: ', urlOut, ' ', btn('Copy', () => copy(urlOut.textContent), 'small')),
-      when_(() => c.split.checked, h('p', null, 'Issue forge URL: ', issueUrl, ' ', btn('Copy', () => copy(issueUrl.textContent), 'small'),
+      when_(() => prs.other(), h('p', null, 'Issue forge URL: ', issueUrl, ' ', btn('Copy', () => copy(issueUrl.textContent), 'small'),
         h('span', { class: 'help' }, ' Deliver issue events here; pull request events go to the URL above. Same secret. Save first so this takes effect.'))),
       field('Webhook secret', c.secret, 'Takes effect on Save; update the secret in the forge as well.'),
       h('div', { class: 'row' },
@@ -1695,9 +1844,13 @@ async function viewProject(id) {
     free: true,
     createLabel: 'Save',
     onRefresh: () => {
+      for (const el of policy.prOnly) el.hidden = !prs.possible();
+      for (const el of policy.bzOnly) el.hidden = !source.bugzilla();
       urlOut.textContent = `${base}${p.webhook_path || `/hooks/${c.slug.value}`}`;
       issueUrl.textContent = `${urlOut.textContent}/issues`;
-      howto.replaceChildren(...HOWTO[c.forge.value].map((l) => h('li', null, l)));
+      howto.replaceChildren(...HOWTO[prs.forge()].map((l) => h('li', null, l)));
+      c.token.closest('.field').hidden = !source.bugzilla() && prs.app() && !prs.other();
+      prs.c.token.closest('.field').hidden = prs.app();
     },
     submit: async () => {
       await api('PUT', `/api/projects/${p.id}`, collect());
@@ -1713,8 +1866,12 @@ async function viewProject(id) {
   }, 'danger');
 
   const root = h('div', null, h('p', null, h('a', { href: '#/projects' }, '← Projects')),
-    h('h1', null, p.name || p.slug), form, h('div', { class: 'row' }, del));
-  root.append(projectActions(p), membersPanel(p.id), usagePanel(p.id), thresholdPanel(p.id), backtestPanel(p.id), releaseNotesPanel(p.id), memoryPanel(p.id));
+    h('h1', null, p.name || p.slug),
+    !p.worker_running && h('p', { class: 'injection' }, 'No local worker is running. Jobs will wait unless another worker processes this database. Start the server with --workers 1.'),
+    form, h('div', { class: 'row' }, del));
+  root.append(projectActions(p), membersPanel(p.id), usagePanel(p.id), thresholdPanel(p.id), backtestPanel(p.id));
+  if (p.forge !== 'bugzilla') root.append(releaseNotesPanel(p.id));
+  root.append(memoryPanel(p.id));
   return root;
 }
 
@@ -1733,10 +1890,17 @@ function importButton(label, onload) {
 function projectActions(p) {
   const since = inp('date', '', { 'aria-label': 'Received from (UTC, inclusive)' });
   const until = inp('date', '', { 'aria-label': 'Received until (UTC, inclusive)' });
-  const kind = sel(['review_pr', 'triage_issue'], 'review_pr', { 'aria-label': 'Job kind' });
-  const ref = inp('text', '', { required: true, inputmode: 'numeric', pattern: '\\d+', 'aria-label': 'PR / issue number', placeholder: '123' });
+  const bugzilla = p.forge === 'bugzilla';
+  const kind = sel(bugzilla ? ['triage_issue'] : ['review_pr', 'triage_issue'], bugzilla ? 'triage_issue' : 'review_pr', { 'aria-label': 'Job kind' });
+  const ref = inp('text', '', { required: true, inputmode: 'numeric', pattern: '\\d+', 'aria-label': bugzilla ? 'Bug number' : 'PR / issue number', placeholder: '123' });
+  const result = h('div', { role: 'status' });
+  const queued = (id) => result.replaceChildren(h('a', { href: `#/jobs/${id}` }, `Job #${id} queued · View progress`));
   const path = (s) => `/api/projects/${p.id}/${s}`;
   return h('section', { class: 'panel' }, h('h2', null, 'Actions'),
+    (p.tracker || p).forge === 'bugzilla' && h('p', { class: 'help' },
+      p.policy.dry_run && badge('Dry run', 'warn'), ' Actions use saved settings. Sync imports up to 200 bugs for duplicate detection only. "Poll now" queues the bugs matching your statuses and owners for review; or triage one bug by number.'),
+    (p.tracker || p).forge !== 'bugzilla' && h('p', { class: 'help' },
+      'Sync only fills the duplicate-detection memory. "Poll now" queues open issues for triage (up to the per-poll limit in Polling and sync), including ones that were open before; the results wait in the review queue.'),
     h('div', { class: 'row' },
       h('a', { class: 'btn', href: path('export'), download: '' }, 'Export settings'),
       importButton('Import settings…', async (settings) => {
@@ -1745,11 +1909,11 @@ function projectActions(p) {
         toast('Settings imported', 'ok');
         await route();
       }),
-      btn('Register webhook on forge', async () => {
+      !bugzilla && btn('Register webhook on forge', async () => {
         const r = await api('POST', path('webhook'));
         toast(r.created ? 'Webhook created on the forge' : 'Existing webhook updated', 'ok');
       }),
-      p.tracker && btn('Register webhook on issue forge', async () => {
+      p.tracker && p.tracker.forge !== 'bugzilla' && btn('Register webhook on issue forge', async () => {
         const r = await api('POST', path('webhook?tracker=1'));
         toast(r.created ? 'Webhook created on the issue forge' : 'Existing webhook updated', 'ok');
       }),
@@ -1766,7 +1930,11 @@ function projectActions(p) {
       }),
       btn('Sync issues into memory', async () => {
         const r = await api('POST', path('sync'));
-        toast(`Sync job #${r.job_id} queued`, 'ok');
+        queued(r.job_id);
+      }),
+      btn(p.forge === 'bugzilla' ? 'Poll now: triage matching bugs' : 'Poll now: triage open issues', async () => {
+        const r = await api('POST', path('poll'));
+        queued(r.job_id);
       }),
       btn('Redeliver ALL webhooks', async () => {
         if (!await confirmReplay(path('redeliver-all'), 'Replay EVERY stored webhook delivery of this project through its current policy? '
@@ -1789,10 +1957,11 @@ function projectActions(p) {
       class: 'row',
       onsubmit: guard(async (e) => {
         const r = await api('POST', path('enqueue'), { kind: kind.value, ref: ref.value.trim() });
-        toast(`Job #${r.job_id} queued`, 'ok');
+        queued(r.job_id);
         e.target.reset();
       }),
-    }, h('strong', null, 'Enqueue manually:'), kind, ref, h('button', { type: 'submit', class: 'btn' }, 'Enqueue')),
+    }, h('strong', null, bugzilla ? 'Bug number:' : 'Enqueue manually:'), !bugzilla && kind, ref,
+    h('button', { type: 'submit', class: 'btn' }, bugzilla ? 'Triage bug' : 'Enqueue')), result,
     h('form', {
       class: 'row',
       onsubmit: guard(async () => {
@@ -1975,12 +2144,19 @@ function backtestPanel(id) {
 
 function memoryPanel(id) {
   const out = h('div');
+  const q = h('input', { type: 'search', placeholder: 'Search synced issues', 'aria-label': 'Search synced issues' });
+  q.addEventListener('keydown', (e) => { if (e.key === 'Enter') paint().catch(() => {}); });
   const paint = async () => {
-    const m = await api('GET', `/api/projects/${id}/memory`);
+    const m = await api('GET', `/api/projects/${id}/memory?q=${encodeURIComponent(q.value.trim())}`);
     const dbs = Object.entries(m.stats?.databases || {});
     out.replaceChildren(
       table(['Database', 'Counts'], dbs.map(([name, counts]) => [name,
         Object.entries(counts || {}).map(([k, v]) => `${k}: ${v}`).join(' · ') || '—']), 'No memory databases.'),
+      h('h3', null, 'Synced issues'),
+      h('div', { class: 'row' }, q, btn('Search', paint, 'small')),
+      table(['#', 'Title', 'Status', 'Author', 'Updated'], (m.issues || []).map((x) => [
+        x.url ? h('a', { href: x.url, target: '_blank', rel: 'noopener noreferrer' }, x.id) : x.id,
+        x.title, x.status, x.author, when(x.updated_at)]), 'No issues synced yet. Run "Sync issues into memory" in Actions.'),
       h('h3', null, 'Contributors'),
       table(['Name', 'Email', 'Submissions', 'Findings', 'Expertise'], (m.contributors || []).map((x) => [
         x.name, x.email, x.total_submissions, x.total_findings, chips(x.expertise)]), 'No contributors recorded.'));
