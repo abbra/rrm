@@ -875,6 +875,7 @@ class App:
         since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 7 * 86400))
         return {
             "projects": n("SELECT COUNT(*) n FROM projects"),
+            "mine": n("SELECT COUNT(*) n FROM outbox WHERE status='pending' AND assignee=?", c.user["username"]),
             "outbox_pending": n("SELECT COUNT(*) n FROM outbox WHERE status='pending'"),
             "outbox_failed": n("SELECT COUNT(*) n FROM outbox WHERE status='failed'"),
             "jobs_queued": n("SELECT COUNT(*) n FROM jobs WHERE status IN ('queued','running')"),
@@ -1490,19 +1491,43 @@ class App:
 
     # ---- outbox -----------------------------------------------------------------------
     def outbox_list(self, c: "Request") -> dict[str, Any]:
-        where, params = self._filters(c, OUTBOX_STATUSES, ("x.target_title", "x.target_ref", "x.body", "x.verdict"))
+        search = ("x.target_title", "x.target_ref", "x.body", "x.verdict")
+        where, params = self._filters(c, OUTBOX_STATUSES, search)
         who = c.query.get("assignee", "")
         if who:  # "me", "none" (unassigned) or a user name
             where.append("x.assignee = ?")
             params.append("" if who == "none" else c.user["username"] if who == "me" else who)
+        if c.query.get("item"):  # open the page containing a linked review, even in a long queue
+            newer = " AND ".join([*where, "x.id > ?"])
+            item_id = _int(c.query["item"], 0, 1, 2**63 - 1)
+            n = self.db.q(f"SELECT COUNT(*) n FROM outbox x WHERE {newer}", [*params, item_id])[0]["n"]
+            limit = _int(c.query.get("limit"), 25, 1, 200)
+            c.query["offset"] = str(n // limit * limit)
         page = self._page("outbox", where, params, c, "x.*", "x.id DESC")
+        if c.query.get("item"):
+            page["offset"] = int(c.query["offset"])
+        if c.query.get("counts") == "1":
+            # Quick views share the project and text search, but replace status and assignee.
+            scope, args = _search(c.query.get("q", ""), search)
+            if c.query.get("project_id"):
+                scope.append("x.project_id = ?")
+                args.append(_int(c.query["project_id"], 0))
+            clause = " WHERE " + " AND ".join(scope) if scope else ""
+            page["counts"] = self.db.q(
+                "SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE status='pending') AS pending, "
+                "COUNT(*) FILTER (WHERE status='pending' AND assignee=?) AS mine, "
+                "COUNT(*) FILTER (WHERE status='failed') AS failed FROM outbox x" + clause, [c.user["username"], *args])[0]
         rows = [self.db.outbox_row(r) for r in page["items"]]
         policies: dict[int, dict[str, Any]] = {}
         page["items"] = []
         for r in rows:
             out = self._outbox_public(r)
+            if r["kind"] == "pr_review":
+                out["findings"] = len(r["detail"].get("findings", [])) - len(r["detail"].get("dismissed", []))
             if r["status"] == "pending":  # quorum progress, so the list shows "1 of 2" without opening the item
-                pol = policies.setdefault(r["project_id"], self.db.get_project(r["project_id"])["policy"])
+                if r["project_id"] not in policies:
+                    policies[r["project_id"]] = self.db.get_project(r["project_id"])["policy"]
+                pol = policies[r["project_id"]]
                 need = max(pol["approvals_required"], pol["close_approvals_required"] if r["close"] else 1)
                 if need > 1:
                     out["approvals"] = [len(r["detail"].get("approvals", [])), need]
