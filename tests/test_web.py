@@ -3939,3 +3939,41 @@ def test_admin_can_drop_pending_needinfo_reminders_and_close_proposals(web: Harn
     assert web.req("POST", "/api/needinfo/drop", {"items": sel[:2]})[1] == {"dropped": 0, "skipped": 2}  # nothing pending any more
     _login_as(web, "view", "viewer")
     assert web.req("POST", "/api/needinfo/drop", {"items": sel[:1]})[0] == 403
+
+
+def test_admin_can_send_needinfo_close_proposals_now_for_selected_requests(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_forges_rest import MockForge
+
+    monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
+    mock = MockForge()
+    try:
+        bug = {"id": 5, "summary": "Crash when saving", "status": "NEW", "resolution": "", "creator": "bob@example.org", "keywords": [],
+               "whiteboard": "", "creation_time": "2026-01-01T00:00:00Z", "last_change_time": "2026-01-01T00:00:00Z"}
+        mock.responses.update({("GET", "/rest/bug/5"): {"bugs": [bug]},
+                               ("GET", "/rest/bug/5/comment"): {"bugs": {"5": {"comments": [{"count": 0, "text": "It crashed."}]}}},
+                               ("POST", "/rest/bug/5/comment"): {"id": 1}, ("PUT", "/rest/bug/5"): {"bugs": []}})
+        s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url, "token": "key",
+                                                  "policy": {"ask_missing_info": True, "needinfo_flag": True}})
+        assert s == 200, p
+        web.req("POST", "/hooks/bz", raw=json.dumps({"event": {"action": "create"}, "bug": {"id": 5, "summary": "Crash when saving", "product": "Fedora"}}).encode(),
+                csrf=False, headers={"X-Webhook-Token": p["webhook_secret"]})
+        web.drain()
+        web.req("POST", f"/api/outbox/{web.db.q('SELECT id FROM outbox')[0]['id']}/approve", {})
+        web.drain()
+        sel = [{"project_id": p["id"], "ref": "5"}, {"project_id": p["id"], "ref": "99"}]
+        assert web.req("POST", "/api/needinfo/close", {"items": []})[0] == 400
+        # a reminder that is still pending blocks it; once it is sent the close can follow
+        assert web.req("POST", "/api/needinfo/remind", {"items": sel[:1]})[1]["queued"] == 1
+        web.db.x("UPDATE outbox SET status='pending' WHERE verdict='needinfo_reminder'")
+        assert web.req("POST", "/api/needinfo/close", {"items": sel})[1] == {"queued": 0, "skipped": 2}
+        web.db.x("UPDATE outbox SET status='published' WHERE verdict='needinfo_reminder'")
+        assert web.req("POST", "/api/needinfo/close", {"items": sel})[1] == {"queued": 1, "skipped": 1}
+        assert web.req("POST", "/api/needinfo/close", {"items": sel[:1]})[1] == {"queued": 0, "skipped": 1}  # one close per request
+        web.drain()
+        row = web.db.one("SELECT status, close, decided_by, detail_json FROM outbox WHERE verdict='needinfo_close'")
+        assert (row["status"], row["close"], row["decided_by"]) == ("published", 1, "admin") and '"INCOMPLETE"' in row["detail_json"]
+        assert any(r[1] == "PUT" and "INCOMPLETE" in json.dumps(r[2]) for r in [(0, q["method"], q["json"]) for q in mock.requests])
+        _login_as(web, "view", "viewer")
+        assert web.req("POST", "/api/needinfo/close", {"items": sel[:1]})[0] == 403
+    finally:
+        mock.srv.shutdown()
