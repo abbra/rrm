@@ -409,6 +409,43 @@ class Worker:
                 log.exception("stale close scan failed for %s", project["slug"])
         return made
 
+    def remind_needinfo(self) -> int:
+        """Queue a reminder (then a close) for needinfo requests the reporter has not answered. Never auto-published."""
+        made = 0
+        for project in self.db.list_projects():
+            pol = project["policy"]
+            if not project["enabled"] or not pol["needinfo_flag"] or not (pol["needinfo_remind_days"] or pol["needinfo_close_days"]):
+                continue
+            try:
+                made += self._remind_project(project)
+            except Exception:  # one broken project must not stop the others
+                log.exception("needinfo reminders failed for %s", project["slug"])
+        return made
+
+    def _remind_project(self, project: dict[str, Any]) -> int:
+        pol, pid, made, now = project["policy"], project["id"], 0, datetime.now(timezone.utc)
+        age = lambda ts: (now - datetime.fromisoformat(ts)).total_seconds() / 86400  # noqa: E731
+        for r in self._needinfo_open(project):
+            sent = lambda verdict: self.db.one(  # noqa: E731
+                "SELECT published_at, status FROM outbox WHERE project_id=? AND kind='issue_triage' AND verdict=? AND target_ref=? "
+                "AND json_extract(detail_json, '$.request')=? ORDER BY id DESC", (pid, verdict, r["target_ref"], r["id"]))
+            meta = self.db.one("SELECT target_title, target_url FROM outbox WHERE id=?", (r["id"],))
+            reminder, closing = sent("needinfo_reminder"), sent("needinfo_close")
+            if not reminder and pol["needinfo_remind_days"] and age(r["published_at"]) >= pol["needinfo_remind_days"]:
+                days = int(age(r["published_at"]))
+                self.db.add_outbox(pid, None, "issue_triage", r["target_ref"], title=meta["target_title"], url=meta["target_url"], verdict="needinfo_reminder",
+                                   body=pol["needinfo_remind_message"].replace("{days}", str(days)),
+                                   detail={"request": r["id"], "summary": f"No answer to the needinfo request for {days} days"})
+                made += 1
+            elif reminder and reminder["status"] == "published" and not closing and pol["needinfo_close_days"] \
+                    and age(reminder["published_at"]) >= pol["needinfo_close_days"]:
+                days = int(age(reminder["published_at"]))
+                self.db.add_outbox(pid, None, "issue_triage", r["target_ref"], title=meta["target_title"], url=meta["target_url"], verdict="needinfo_close",
+                                   body=pol["needinfo_close_message"].replace("{days}", str(days)), close=True,
+                                   detail={"request": r["id"], "resolution": "INCOMPLETE", "summary": f"No answer {days} days after the reminder"})
+                made += 1
+        return made
+
     def _maybe_cleanup(self) -> None:
         # Any worker thread may run it; the lock makes sure only one does per interval.
         if time.monotonic() < self._next_cleanup or not self._cleanup_lock.acquire(blocking=False):
@@ -421,6 +458,7 @@ class Worker:
                 self.cleanup()
                 self.nudge_stale()
                 self.close_stale()
+                self.remind_needinfo()
                 self.check_sla()
                 self.escalate()
                 self.send_digests()
@@ -829,7 +867,8 @@ class Worker:
                         result["labels"] = adapter.add_issue_labels(ref, item["labels"])
                         done.append("labels")
                     if item["close"] and "close" not in done:
-                        result["close"] = adapter.close_issue(ref, duplicate_of=item["duplicate_of"])
+                        res_kw = {"resolution": item["detail"]["resolution"]} if (item["detail"] or {}).get("resolution") else {}
+                        result["close"] = adapter.close_issue(ref, duplicate_of=item["duplicate_of"], **res_kw)
                         done.append("close")
             result["done"] = done
             self.db.finish_outbox(item["id"], result=result)

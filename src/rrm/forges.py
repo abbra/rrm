@@ -228,7 +228,7 @@ class ForgeAdapter:
     def add_pr_labels(self, pr_id: str, labels: list[str]) -> dict[str, Any]:
         raise ForgeUnsupported(f"{type(self).__name__} cannot label pull requests")
 
-    def close_issue(self, issue_id: str, duplicate_of: str = "") -> dict[str, Any]:
+    def close_issue(self, issue_id: str, duplicate_of: str = "", resolution: str = "") -> dict[str, Any]:
         raise NotImplementedError
 
     def request_reviewers(self, pr_id: str, handles: list[str]) -> dict[str, Any]:
@@ -517,7 +517,7 @@ class GitHubForgeAdapter(ForgeAdapter):
                    method="POST", payload={"reviewers": handles})
         return {"forge": "github", "via": "rest", "reviewers": handles}
 
-    def close_issue(self, issue_id: str, duplicate_of: str = "") -> dict[str, Any]:
+    def close_issue(self, issue_id: str, duplicate_of: str = "", resolution: str = "") -> dict[str, Any]:
         _http_json(self._issue_api(issue_id), self._api_headers(), method="PATCH", payload={"state": "closed"})
         return {"forge": "github", "via": "rest", "issue_id": issue_id, "state": "closed"}
 
@@ -749,7 +749,7 @@ class GitLabForgeAdapter(ForgeAdapter):
         _http_json(f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}", self._api_headers(), method="PUT", payload={"reviewer_ids": ids})
         return {"forge": "gitlab", "via": "rest", "reviewers": handles}
 
-    def close_issue(self, issue_id: str, duplicate_of: str = "") -> dict[str, Any]:
+    def close_issue(self, issue_id: str, duplicate_of: str = "", resolution: str = "") -> dict[str, Any]:
         _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"state_event": "close"})
         return {"forge": "gitlab", "via": "rest", "issue_id": issue_id, "state": "closed"}
 
@@ -1007,7 +1007,7 @@ class ForgejoForgeAdapter(ForgeAdapter):
                    method="POST", payload={"reviewers": handles})
         return {"forge": "forgejo", "via": "rest", "reviewers": handles}
 
-    def close_issue(self, issue_id: str, duplicate_of: str = "") -> dict[str, Any]:
+    def close_issue(self, issue_id: str, duplicate_of: str = "", resolution: str = "") -> dict[str, Any]:
         _http_json(self._issue_api(issue_id), self._api_headers(), method="PATCH", payload={"state": "closed"})
         return {"forge": "forgejo", "via": "rest", "issue_id": issue_id, "state": "closed"}
 
@@ -1172,7 +1172,7 @@ class BitbucketForgeAdapter(ForgeAdapter):
         return {"forge": "bitbucket", "issue_id": issue_id, "skipped": "bitbucket issues have no labels", "labels": []}
 
     @bitbucket_issues_gone
-    def close_issue(self, issue_id: str, duplicate_of: str = "") -> dict[str, Any]:
+    def close_issue(self, issue_id: str, duplicate_of: str = "", resolution: str = "") -> dict[str, Any]:
         _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"state": "closed"})
         return {"forge": "bitbucket", "via": "rest", "issue_id": issue_id, "state": "closed"}
 
@@ -1291,9 +1291,9 @@ class BugzillaForgeAdapter(ForgeAdapter):
             _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"whiteboard": board})
         return {"forge": "bugzilla", "via": "rest", "issue_id": issue_id, "labels": new}
 
-    def close_issue(self, issue_id: str, duplicate_of: str = "") -> dict[str, Any]:
+    def close_issue(self, issue_id: str, duplicate_of: str = "", resolution: str = "") -> dict[str, Any]:
         dupe = duplicate_of.lstrip("#")
-        body: dict[str, Any] = {"status": "RESOLVED", "resolution": "DUPLICATE", "dupe_of": int(dupe)} if dupe.isdigit() else {"status": "RESOLVED", "resolution": "INVALID"}
+        body: dict[str, Any] = {"status": "RESOLVED", "resolution": "DUPLICATE", "dupe_of": int(dupe)} if dupe.isdigit() else {"status": "RESOLVED", "resolution": resolution or "INVALID"}  # e.g. INCOMPLETE: the reporter never answered
         _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload=body)
         return {"forge": "bugzilla", "via": "rest", "issue_id": issue_id, "resolution": body["resolution"]}
 
