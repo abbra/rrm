@@ -320,7 +320,7 @@ class Worker:
                  f"- SLA breaches raised: {count('json_extract(detail_json, ?) >= ?', '$.sla_alerted', since)}",
                  f"- failed jobs: {failed}",
                  f"- LLM: {use['calls']} calls, {use['i']} tokens in, {use['o']} tokens out"
-                 + (f", about {budget.cost(project['policy'], use['i'], use['o']):.2f}" if project["policy"]["llm_price_in"] or project["policy"]["llm_price_out"] else "")]
+                 + (f", about {budget.cost(project['policy'], use['i'], use['o'], [m for d in self.db.usage_by_day(pid, since[:10]).values() for m in d]):.2f}" if budget.priced(project["policy"]) else "")]
         return "\n".join(lines)
 
     def _least_loaded(self, users: list[str]) -> str:

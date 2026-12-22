@@ -29,7 +29,7 @@ from ..forges import ForgeUnsupported, format_review_markdown
 from ..models import ReviewFinding, ReviewRecord
 from ..topics import TopicClassifier
 from . import totp, webauthn
-from .budget import cost as budget_cost
+from .budget import cost as budget_cost, priced as budget_priced
 from .db import OUTBOX_STATUSES, ROLES, WebDB, now_iso
 from . import scim
 from .ldapauth import LDAP, LDAPDenied, LDAPError
@@ -1386,12 +1386,14 @@ class App:
         p = self._project(pid)
         pol = p["policy"]
         history = self.db.q("SELECT day, calls, tokens_in, tokens_out FROM llm_usage WHERE project_id=? ORDER BY day DESC LIMIT 30", (p["id"],))
+        models = self.db.usage_by_day(p["id"], history[-1]["day"]) if history else {}
         for row in history:
-            row["cost"] = round(budget_cost(pol, row["tokens_in"], row["tokens_out"]), 4)
+            row["cost"] = round(budget_cost(pol, row["tokens_in"], row["tokens_out"], models.get(row["day"], ())), 4)
         today = self.db.usage_today(p["id"])
-        return {"today": {**today, "cost": round(budget_cost(pol, today["tokens_in"], today["tokens_out"]), 4)},
+        by_model = self.db.usage_by_day(p["id"], time.strftime("%Y-%m-%d", time.gmtime())).get(time.strftime("%Y-%m-%d", time.gmtime()), ())
+        return {"today": {**today, "cost": round(budget_cost(pol, today["tokens_in"], today["tokens_out"], by_model), 4)},
                 "limits": {k: pol[k] for k in ("daily_llm_calls", "daily_llm_tokens", "daily_llm_cost")},
-                "priced": bool(pol["llm_price_in"] or pol["llm_price_out"]), "history": history}
+                "priced": budget_priced(pol), "history": history}
 
     def project_threshold(self, c: "Request", pid: str) -> dict[str, Any]:
         p = self._project(pid)

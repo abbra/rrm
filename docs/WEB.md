@@ -399,6 +399,8 @@ With `--public-url` set (the host name becomes the WebAuthn relying-party id and
 
 Set `llm_price_in` and `llm_price_out` (price per million tokens, in whatever currency you use) in the project policy and the usage panel shows spend per day, `/metrics` exposes `rrm_llm_cost_today`, and `daily_llm_cost` caps the day's spend: past it, jobs wait until midnight UTC exactly like the call and token budgets. Cost is computed from the tokens the provider reports, at the prices current when you look (changing a price re-prices history); there is no currency conversion or provider price list.
 
+`llm_prices` (`model: price_in price_out` per line) prices other models on their own, such as the ones in `lens_models`, `synthesis_model` and `second_model`; a model without an entry costs the two default prices. Tokens are recorded per model from the day this was added; earlier usage is priced at the default prices.
+
 ## Process metrics and SLA
 
 The dashboard's "Review process" table shows, per project over 30 days, the median and 90th-percentile hours from a result being queued to an admin's decision (auto-published items are excluded), the median hours from decision to publication, the backlog and its oldest item, and SLA breaches (`GET /api/stats/process?days=N`). Set `sla_hours` in the policy and every result still pending after that long raises one `sla_breach` notification (subscribe a channel to the event; it is checked with the other maintenance work, roughly every cleanup interval). `/metrics` adds `rrm_outbox_oldest_pending_age_seconds` and `rrm_outbox_sla_breached` per project for alerting. The SLA clock is wall time: no business-hours calendar.

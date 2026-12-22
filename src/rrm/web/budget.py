@@ -34,9 +34,29 @@ def tokens_used(raw: Any) -> tuple[int, int]:
     return 0, 0
 
 
-def cost(policy: dict[str, Any], tokens_in: int, tokens_out: int) -> float:
-    """Money for these tokens at the policy's per-million prices (0 when no prices are set)."""
-    return (tokens_in * policy["llm_price_in"] + tokens_out * policy["llm_price_out"]) / 1_000_000
+def price(policy: dict[str, Any], model: str) -> tuple[float, float]:
+    """Per-million (input, output) price of `model`: its `llm_prices` entry, else the project's default prices."""
+    for entry in policy["llm_prices"]:
+        name, _, rest = entry.rpartition(":")  # model names may contain ':' (ollama tags)
+        if name == model:
+            i, o = rest.split()
+            return float(i), float(o)
+    return policy["llm_price_in"], policy["llm_price_out"]
+
+
+def priced(policy: dict[str, Any]) -> bool:
+    return bool(policy["llm_price_in"] or policy["llm_price_out"] or policy["llm_prices"])
+
+
+def cost(policy: dict[str, Any], tokens_in: int, tokens_out: int, by_model: Any = ()) -> float:
+    """Money for these tokens (0 when no prices are set). `by_model` is (model, in, out) rows that are part of the
+    totals and priced for their model; the rest (usage recorded before per-model accounting) is at the default prices."""
+    total = 0.0
+    for model, i, o in by_model:
+        pi, po = price(policy, model)
+        total += i * pi + o * po
+        tokens_in, tokens_out = tokens_in - i, tokens_out - o
+    return (total + max(tokens_in, 0) * policy["llm_price_in"] + max(tokens_out, 0) * policy["llm_price_out"]) / 1_000_000
 
 
 def check(db: Any, project: dict[str, Any]) -> None:
@@ -45,7 +65,7 @@ def check(db: Any, project: dict[str, Any]) -> None:
         raise BudgetExceeded(f"daily LLM budget of {team['daily_llm_tokens']} tokens used up for team {team['name']}; retrying after midnight UTC",
                              seconds_to_midnight())
     pol, use = project["policy"], db.usage_today(project["id"])
-    spent = cost(pol, use["tokens_in"], use["tokens_out"])
+    spent = cost(pol, use["tokens_in"], use["tokens_out"], db.usage_by_day(project["id"], today()).get(today(), ()))
     for key, used, what in (("daily_llm_calls", use["calls"], "calls"), ("daily_llm_tokens", use["tokens_in"] + use["tokens_out"], "tokens"),
                             ("daily_llm_cost", spent, "in cost")):
         if pol[key] is not None and used >= pol[key]:

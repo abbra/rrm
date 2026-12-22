@@ -101,6 +101,10 @@ CREATE TABLE IF NOT EXISTS llm_usage (
     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, day TEXT NOT NULL,
     calls INTEGER NOT NULL DEFAULT 0, tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (project_id, day));
+CREATE TABLE IF NOT EXISTS llm_model_usage (
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, day TEXT NOT NULL, model TEXT NOT NULL,
+    tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (project_id, day, model));
 CREATE TABLE IF NOT EXISTS project_members (
     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, role TEXT NOT NULL,
@@ -936,10 +940,21 @@ class WebDB:
                            (project_id, username)).rowcount)
 
     # ---- LLM usage ---------------------------------------------------------------------
-    def usage_add(self, project_id: int, tokens_in: int, tokens_out: int) -> None:
+    def usage_add(self, project_id: int, tokens_in: int, tokens_out: int, model: str = "") -> None:
+        day = time.strftime("%Y-%m-%d", time.gmtime())
+        self.x("INSERT INTO llm_model_usage(project_id, day, model, tokens_in, tokens_out) VALUES (?,?,?,?,?) "
+               "ON CONFLICT(project_id, day, model) DO UPDATE SET tokens_in=tokens_in+excluded.tokens_in, "
+               "tokens_out=tokens_out+excluded.tokens_out", (project_id, day, model, tokens_in, tokens_out))
         self.x("INSERT INTO llm_usage(project_id, day, calls, tokens_in, tokens_out) VALUES (?,?,1,?,?) "
                "ON CONFLICT(project_id, day) DO UPDATE SET calls=calls+1, tokens_in=tokens_in+excluded.tokens_in, "
                "tokens_out=tokens_out+excluded.tokens_out", (project_id, time.strftime("%Y-%m-%d", time.gmtime()), tokens_in, tokens_out))
+
+    def usage_by_day(self, project_id: int, since: str) -> dict[str, list[tuple[str, int, int]]]:
+        """day -> (model, tokens in, tokens out) rows from `since` (YYYY-MM-DD) on."""
+        out: dict[str, list[tuple[str, int, int]]] = {}
+        for r in self.q("SELECT day, model, tokens_in, tokens_out FROM llm_model_usage WHERE project_id=? AND day>=?", (project_id, since)):
+            out.setdefault(r["day"], []).append((r["model"], r["tokens_in"], r["tokens_out"]))
+        return out
 
     def usage_today(self, project_id: int) -> dict[str, int]:
         r = self.one("SELECT calls, tokens_in, tokens_out FROM llm_usage WHERE project_id=? AND day=?",

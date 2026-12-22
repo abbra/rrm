@@ -10,7 +10,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
-from .budget import check, cost as budget_cost, today as budget_today, tokens_used
+from .budget import check, cost as budget_cost, priced as budget_priced, today as budget_today, tokens_used
 
 from .db import OUTBOX_STATUSES, WebDB
 
@@ -75,7 +75,7 @@ class TimedLLM:
             res = self._inner.chat(*args, **kwargs)
             outcome = "ok"
             if self._budget:
-                    self._budget[0].usage_add(self._budget[1]["id"], *tokens_used(getattr(res, "raw", None)))
+                    self._budget[0].usage_add(self._budget[1]["id"], *tokens_used(getattr(res, "raw", None)), model=str(getattr(self._inner, "model_name", "")))
             return res
         finally:
             took = time.monotonic() - t0
@@ -131,9 +131,9 @@ def render(db: WebDB, counters: WebhookCounters, timings: Timings | None = None)
     use = db.q("SELECT project_id, calls, tokens_in, tokens_out FROM llm_usage WHERE day = ?", (budget_today(),))
     _family(out, "rrm_llm_tokens_today", "gauge", "LLM tokens used today (UTC) by project and direction.",
             [({"project": slugs.get(u["project_id"], ""), "direction": d}, u[f"tokens_{d}"]) for u in use for d in ("in", "out")])
-    priced = {p["id"]: p["policy"] for p in db.list_projects() if p["policy"]["llm_price_in"] or p["policy"]["llm_price_out"]}
+    priced = {p["id"]: p["policy"] for p in db.list_projects() if budget_priced(p["policy"])}
     _family(out, "rrm_llm_cost_today", "gauge", "LLM spend today (UTC) in the policy's price unit, for projects with prices set.",
-            [({"project": slugs.get(u["project_id"], "")}, round(budget_cost(priced[u["project_id"]], u["tokens_in"], u["tokens_out"]), 6)) for u in use if u["project_id"] in priced])
+            [({"project": slugs.get(u["project_id"], "")}, round(budget_cost(priced[u["project_id"]], u["tokens_in"], u["tokens_out"], db.usage_by_day(u["project_id"], budget_today()).get(budget_today(), ())), 6)) for u in use if u["project_id"] in priced])
     now = datetime.now(timezone.utc)
     pend = [(p["slug"], p["policy"]["sla_hours"], [r["created_at"] for r in db.q("SELECT created_at FROM outbox WHERE project_id=? AND status='pending'", (p["id"],))])
             for p in db.list_projects()]

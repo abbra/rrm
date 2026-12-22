@@ -71,6 +71,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "repo_context_bytes": 24000,
     "llm_price_in": 0.0,
     "llm_price_out": 0.0,
+    "llm_prices": [],  # "model: price_in price_out" per million tokens, for models that cost differently from the two prices above
     "daily_llm_cost": None,
     "auto_publish_max_findings": None,  # None: no limit; else PR reviews with more findings wait for a human
     "duplicate_action": "comment",
@@ -152,6 +153,10 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 10**6:
             raise ValueError(f"policy.{key} must be a non-negative number" + (" or null" if key == "daily_llm_cost" else ""))
         out[key] = float(v)
+    out["llm_prices"] = [e.strip() for e in out["llm_prices"]]
+    if len(out["llm_prices"]) > 50 or not all(len(e) <= 200 and re.fullmatch(r"\S+: *\d+(\.\d+)? +\d+(\.\d+)?", e) for e in out["llm_prices"]):
+        raise ValueError("policy.llm_prices must be at most 50 entries of the form `model: price_in price_out`")
+    out["llm_prices"] = [f"{e.rpartition(':')[0]}: {' '.join(e.rpartition(':')[2].split())}" for e in out["llm_prices"]]
     sd = out["suppress_after_dismissals"]
     if isinstance(sd, bool) or not isinstance(sd, int) or not 0 <= sd <= 1000:
         raise ValueError("policy.suppress_after_dismissals must be an integer between 0 and 1000")
@@ -163,7 +168,7 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:
             raise ValueError(f"policy.{key} must be a number between 0 and 1")
         out[key] = float(v)
-    for key in ("ignore_authors", "ignore_labels", "skip_paths", "manual_paths", "ignore_patterns", "cross_project_duplicates", "mail_reply_cc", "priority_rules", "pr_label_rules", "allowed_verdicts", "auto_publish_verdicts", "label_vocabulary", "lenses", "lens_preflight", "lens_models"):
+    for key in ("ignore_authors", "ignore_labels", "skip_paths", "manual_paths", "ignore_patterns", "cross_project_duplicates", "mail_reply_cc", "priority_rules", "pr_label_rules", "allowed_verdicts", "auto_publish_verdicts", "label_vocabulary", "lenses", "lens_preflight", "lens_models", "llm_prices"):
         out[key] = _str_list(out[key], key)
     out["lenses"] = list(dict.fromkeys(out["lenses"]))
     if len(out["lenses"]) > 12 or not all(re.fullmatch(r"[a-z0-9-]{1,64}", n) for n in out["lenses"]):
