@@ -77,11 +77,23 @@ function table(head, rows, empty = 'Nothing to show.') {
   const stack = head.every((x) => typeof x === 'string');
   return h('div', { class: stack ? 'table-wrap stack' : 'table-wrap' }, h('table', null,
     h('thead', null, h('tr', null, head.map((x) => h('th', { scope: 'col' }, x)))),
-    h('tbody', null, rows.map((r) => h('tr', null, r.map((c, i) => {
-      const td = h('td', stack ? { 'data-label': head[i] } : null, c);
-      if (stack && !td.textContent.trim() && !td.querySelector('button, a, input, select, img, svg')) td.dataset.empty = '';
-      return td;
-    }))))));
+    h('tbody', null, rows.map((r) => {
+      const tr = h('tr', null, r.map((c, i) => {
+        const td = h('td', stack ? { 'data-label': head[i] } : null, c);
+        if (stack && !td.textContent.trim() && !td.querySelector('button, a, input, select, img, svg')) td.dataset.empty = '';
+        if (stack && (td.textContent.length > 26 || td.querySelector('button, input, select'))) td.dataset.wide = '';  // long text and controls take the full card width
+        return td;
+      }));
+      if (stack) {  // short cells sit two to a line; one left without a partner takes the whole line
+        let lone = null;
+        for (const td of tr.children) {
+          if (td.hasAttribute('data-empty')) continue;
+          if (td.hasAttribute('data-wide')) { lone?.setAttribute('data-wide', ''); lone = null; } else if (lone) lone = null; else lone = td;
+        }
+        lone?.setAttribute('data-wide', '');
+      }
+      return tr;
+    }))));
 }
 
 function pager(total, offset, go) {
