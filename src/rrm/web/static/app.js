@@ -287,7 +287,7 @@ function showApp() {
   else location.hash = '#/dashboard';
 }
 
-const ROUTES = { dashboard: viewDashboard, workflow: viewWorkflow, queue: viewQueue, projects: viewProjects, jobs: viewJobs, job: viewJob, users: viewUsers, audit: viewAudit, channels: viewChannels };
+const ROUTES = { dashboard: viewDashboard, workflow: viewWorkflow, needinfo: viewNeedinfo, queue: viewQueue, projects: viewProjects, jobs: viewJobs, job: viewJob, users: viewUsers, audit: viewAudit, channels: viewChannels };
 
 async function route(silent = false) {
   if (!state.session.authenticated) return;
@@ -310,6 +310,24 @@ async function route(silent = false) {
   } catch (e) {
     if (token === renderToken) main.replaceChildren(h('p', { class: 'error' }, `Failed to load: ${e.message}`));
   }
+}
+
+// ---------------------------------------------------------------- needinfo
+const NEEDINFO_CLS = { waiting: 'info', 'reminder queued': 'warn', reminded: 'warn', 'close proposed': 'bad', 'reminder failed': 'bad', 'close failed': 'bad', closed: '' };
+async function viewNeedinfo() {
+  const d = await api('GET', '/api/needinfo');
+  const chipsOf = Object.entries(d.counts).map(([k, n]) => `${n} ${k}`);
+  return h('div', null, h('h1', null, 'Needinfo'),
+    h('p', { class: 'muted' }, 'Bugzilla bugs where rrm asked the reporter for information and the flag is still set, oldest request first. A request disappears when the reporter answers or the bug is closed.'),
+    chipsOf.length > 0 && h('p', null, ...chipsOf.map((t) => h('span', { class: 'chip' }, t))),
+    table(['Project', 'Bug', 'Reporter', 'Waiting', 'State', ''], d.items.map((i) => [
+      h('a', { href: `#/projects/${i.project_id}` }, i.project),
+      i.url ? h('a', { href: i.url, target: '_blank', rel: 'noopener noreferrer' }, `#${i.ref} ${i.title}`) : `#${i.ref} ${i.title}`,
+      i.who, `${i.days} d`,
+      badge(i.stage, NEEDINFO_CLS[i.stage] ?? 'warn'),
+      i.stage === 'reminder queued' || i.stage === 'close proposed' ? h('a', { href: `#/queue?status=pending&project=${i.project_id}` }, 'Review') : i.reminds_in != null ? `reminder in ${i.reminds_in} d` : '',
+    ]), 'No open needinfo requests.'),
+    d.total > d.items.length && h('p', { class: 'muted' }, `Showing the ${d.items.length} oldest of ${d.total}.`));
 }
 
 // ---------------------------------------------------------------- workflow

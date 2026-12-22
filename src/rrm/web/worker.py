@@ -21,6 +21,7 @@ from ..reviewer import ReviewEngine
 from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
 from . import backup, consensus, repoctx, replies, sarif
+from . import needinfo as needinfo_mod
 
 from .db import MAX_ATTEMPTS, WebDB, now_iso
 from .metrics import TimedLLM, Timings
@@ -265,7 +266,7 @@ class Worker:
                                       "created_at": it.created_at, "updated_at": it.updated_at, "url": it.url, "body": it.body, "labels": list(it.labels)})
                 feed(ev, first)
         if policy["needinfo_flag"]:  # webhooks may be missing (Bugzilla has none built in): look again at every open request
-            for r in self._needinfo_open(project):
+            for r in needinfo_mod.open_requests(self.db, project):
                 self.db.enqueue_job(pid, "ingest_issue", r["target_ref"])
         if first:  # a project with nothing open still gets its baseline marker
             self.db.record_event(pid, "poll:start", "other", "other", "", "ignored", "polling started")
@@ -425,7 +426,7 @@ class Worker:
     def _remind_project(self, project: dict[str, Any]) -> int:
         pol, pid, made, now = project["policy"], project["id"], 0, datetime.now(timezone.utc)
         age = lambda ts: (now - datetime.fromisoformat(ts)).total_seconds() / 86400  # noqa: E731
-        for r in self._needinfo_open(project):
+        for r in needinfo_mod.open_requests(self.db, project):
             sent = lambda verdict: self.db.one(  # noqa: E731
                 "SELECT published_at, status FROM outbox WHERE project_id=? AND kind='issue_triage' AND verdict=? AND target_ref=? "
                 "AND json_extract(detail_json, '$.request')=? ORDER BY id DESC", (pid, verdict, r["target_ref"], r["id"]))
@@ -679,24 +680,12 @@ class Worker:
             bundle.forums.upsert_many([item])
         return self._release_needinfo(project, item)
 
-    def _needinfo_open(self, project: dict[str, Any], ref: str = "") -> list[dict[str, Any]]:
-        """Published triage results whose needinfo request has not been cleared yet."""
-        rows = self.db.q("SELECT id, target_ref, detail_json, result_json, published_at FROM outbox WHERE project_id=? AND kind='issue_triage' "
-                         "AND status='published' AND detail_json LIKE '%\"needinfo\"%'" + (" AND target_ref=?" if ref else ""),
-                         (project["id"], ref) if ref else (project["id"],))
-        out = []
-        for r in rows:
-            res, who = json.loads(r["result_json"] or "null") or {}, json.loads(r["detail_json"] or "{}").get("needinfo")
-            if who and res.get("needinfo") and not res.get("needinfo_cleared"):
-                out.append({**r, "result": res, "who": who})
-        return out
-
     def _release_needinfo(self, project: dict[str, Any], item: Any) -> str:
         """Remove the needinfo flag we set once the reporter has commented or the bug is closed."""
         if not project["policy"]["needinfo_flag"]:
             return ""
         adapter, cleared = issue_adapter(project), []
-        for r in self._needinfo_open(project, item.external_id):
+        for r in needinfo_mod.open_requests(self.db, project, item.external_id):
             if item.status != "closed" and not adapter.info_answered(item.external_id, r["who"], r["published_at"]):
                 continue
             adapter.clear_info(item.external_id, r["who"])

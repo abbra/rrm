@@ -526,6 +526,8 @@ Both already posted line comments. Now `suggestion` blocks (which they cannot ap
 
 ## Workflow page
 
+`#/needinfo` (API: `GET /api/needinfo`) lists every Bugzilla needinfo request across projects that is still waiting for the reporter, oldest first: bug, reporter, days waiting and state (`waiting`, `reminder queued`, `reminded`, `close proposed`, plus `reminder failed`/`close failed`/`closed`). Queued items link to the review queue. A request leaves the list when the reporter answers or the bug is closed (up to the next hourly check or webhook). At most the 500 oldest are shown.
+
 `#/workflow` (API: `GET /api/workflow`) shows, per project, the path a result takes: analysing, awaiting a decision, publishing, published. Each stage links to the matching queue or job list and lists the project's own rules in plain sentences (who decides, approvals needed, assignment, escalation, SLA, dry run). The rules are read from the policy; there is no separate workflow definition to keep in sync.
 
 "Needs you" lists, most urgent first, results assigned to you, escalated, overdue against the SLA, waiting for your approval, unassigned ones you may pick up (approvers and admins), and failed publications. It shows the 50 most urgent.
