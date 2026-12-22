@@ -3675,3 +3675,72 @@ def test_bugzilla_needinfo_flag_is_set_on_the_reporter_once(web: Harness, monkey
         assert len([r for r in mock.requests if r["method"] == "PUT"]) == len(puts)
     finally:
         mock.srv.shutdown()
+
+
+def test_bugzilla_needinfo_is_cleared_when_the_reporter_answers_or_the_bug_closes(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_forges_rest import MockForge
+
+    monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
+    mock = MockForge()
+    try:
+        bug = {"id": 5, "summary": "Crash when saving", "status": "NEW", "resolution": "", "creator": "bob@example.org", "keywords": [],
+               "whiteboard": "", "creation_time": "2026-01-01T00:00:00Z", "last_change_time": "2026-01-01T00:00:00Z"}
+        asked = {"count": 0, "creator": "bob@example.org", "creation_time": "2026-01-01T00:00:00Z", "text": "It crashed."}
+        flags = [{"id": 77, "name": "needinfo", "status": "?", "requestee": "bob@example.org"}]
+        mock.responses.update({("GET", "/rest/bug/5"): {"bugs": [bug]},
+                               ("GET", "/rest/bug/5/comment"): {"bugs": {"5": {"comments": [asked]}}},
+                               ("POST", "/rest/bug/5/comment"): {"id": 1}, ("PUT", "/rest/bug/5"): {"bugs": []}})
+        s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url,
+                                                  "token": "key", "policy": {"ask_missing_info": True, "needinfo_flag": True}})
+        hook = lambda action: web.req("POST", "/hooks/bz", raw=json.dumps({"event": {"action": action}, "bug": {"id": 5, "summary": "Crash when saving", "product": "Fedora"}}).encode(),  # noqa: E731
+                                      csrf=False, headers={"X-Webhook-Token": p["webhook_secret"]})
+        hook("create")
+        web.drain()
+        item = web.db.q("SELECT * FROM outbox")[0]
+        web.req("POST", f"/api/outbox/{item['id']}/approve", {})
+        web.drain()
+        mock.responses[("GET", "/rest/bug/5")] = {"bugs": [{**bug, "flags": flags}]}  # the flag now exists on the bug
+        flag_puts = lambda: [r["json"] for r in mock.requests if r["method"] == "PUT" and r["json"] and "id" in r["json"].get("flags", [{}])[0]]  # noqa: E731
+
+        hook("modify")  # a change that is not an answer leaves the flag alone
+        web.drain()
+        assert not flag_puts() and "needinfo_cleared" not in json.loads(web.db.q("SELECT result_json FROM outbox")[0]["result_json"])
+
+        mock.responses[("GET", "/rest/bug/5/comment")] = {"bugs": {"5": {"comments": [asked, {**asked, "count": 1, "creation_time": "2099-01-01T00:00:00Z"}]}}}
+        hook("comment")  # the reporter answered
+        web.drain()
+        assert flag_puts() == [{"flags": [{"id": 77, "status": "X"}]}]
+        assert "needinfo_cleared" in json.loads(web.db.q("SELECT result_json FROM outbox")[0]["result_json"])
+        hook("modify")
+        web.drain()
+        assert len(flag_puts()) == 1  # cleared once
+    finally:
+        mock.srv.shutdown()
+
+
+def test_bugzilla_needinfo_is_cleared_when_the_bug_is_closed_and_found_by_polling(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_forges_rest import MockForge
+
+    monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
+    mock = MockForge()
+    try:
+        bug = {"id": 5, "summary": "Crash when saving", "status": "NEW", "resolution": "", "creator": "bob@example.org", "keywords": [],
+               "whiteboard": "", "creation_time": "2026-01-01T00:00:00Z", "last_change_time": "2026-01-01T00:00:00Z"}
+        mock.responses.update({("GET", "/rest/bug/5"): {"bugs": [bug]},
+                               ("GET", "/rest/bug/5/comment"): {"bugs": {"5": {"comments": [{"count": 0, "creator": "bob@example.org", "creation_time": "2026-01-01T00:00:00Z", "text": "x"}]}}},
+                               ("POST", "/rest/bug/5/comment"): {"id": 1}, ("PUT", "/rest/bug/5"): {"bugs": []}})
+        s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url,
+                                                  "token": "key", "policy": {"ask_missing_info": True, "needinfo_flag": True}})
+        web.req("POST", "/hooks/bz", raw=json.dumps({"event": {"action": "create"}, "bug": {"id": 5, "summary": "Crash when saving", "product": "Fedora"}}).encode(),
+                csrf=False, headers={"X-Webhook-Token": p["webhook_secret"]})
+        web.drain()
+        web.req("POST", f"/api/outbox/{web.db.q('SELECT id FROM outbox')[0]['id']}/approve", {})
+        web.drain()
+        mock.responses[("GET", "/rest/bug/5")] = {"bugs": [{**bug, "status": "RESOLVED", "resolution": "FIXED",
+                                                            "flags": [{"id": 9, "name": "needinfo", "status": "?", "requestee": "bob@example.org"}]}]}
+        mock.responses[("GET", "/rest/bug")] = {"bugs": []}
+        web.worker.poll_project(web.db.get_project(p["id"]))  # no webhook arrived: polling looks at the open request
+        web.drain()
+        assert {"flags": [{"id": 9, "status": "X"}]} in [r["json"] for r in mock.requests if r["method"] == "PUT"]
+    finally:
+        mock.srv.shutdown()
