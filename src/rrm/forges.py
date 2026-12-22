@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import difflib
+import http.client
 import json
 import os
 import re
@@ -1181,31 +1182,119 @@ class BitbucketForgeAdapter(ForgeAdapter):
 
 
 class BugzillaForgeAdapter(ForgeAdapter):
-    """Bugzilla REST API (5.0+): bugs are issues. repo = product; host = base URL; token = API key.
+    """Bugzilla REST and JSON-RPC APIs (5.0+): bugs are issues. repo = product; host = base URL; token = API key.
 
-    # shortcut: issues only (no pull requests), the labels are whiteboard tags, and the description costs one request per bug."""
+    Issues only (no pull requests); labels are whiteboard tags."""
 
     forge_name = "bugzilla"
     _CLOSED = ("RESOLVED", "VERIFIED", "CLOSED")
     _FIELDS = "id,summary,status,resolution,creator,creation_time,last_change_time,keywords,whiteboard,product"
 
+    _endpoint = ""
+    _ROUTES = {
+        "Bugzilla.parameters": ("GET", "parameters"),
+        "Bugzilla.version": ("GET", "version"),
+        "Product.get": ("GET", "product"),
+        "Bug.search": ("GET", "bug"),
+        "Bug.get": ("GET", "bug/{}"),
+        "Bug.comments": ("GET", "bug/{}/comment"),
+        "Bug.add_comment": ("POST", "bug/{}/comment"),
+        "Bug.update": ("PUT", "bug/{}"),
+    }
+
     def _base(self) -> str:
-        if not self.host.startswith(("http://", "https://")):
-            raise RuntimeError("bugzilla needs the server URL as the host (https://...)")
+        url = urllib.parse.urlsplit(self.host)
+        if url.scheme not in ("https", "http") or not url.hostname or url.username is not None or url.query or url.fragment:
+            raise RuntimeError("Bugzilla needs the server URL without credentials, query or fragment (https://...)")
         return self.host.rstrip("/")
 
-    def _api_base(self) -> str:
-        return f"{self._base()}/rest"
+    def _send(self, endpoint: str, operation: str, issue_id: str = "", **params: Any) -> dict[str, Any]:
+        method, route = self._ROUTES[operation]
+        url = f"{self._base()}/{endpoint}"
+        if endpoint == "jsonrpc.cgi":
+            # Stock Bugzilla 5.x ignores the API-key header. JSON-RPC keeps the key out of URLs and access logs.
+            if issue_id:
+                if operation == "Bug.add_comment":
+                    params["id"] = issue_id
+                else:
+                    params["ids"] = [issue_id, *params.get("ids", [])]
+            if "include_fields" in params:
+                params["include_fields"] = params["include_fields"].split(",")
+            params["Bugzilla_api_key"] = self.token
+            params = {"method": operation, "params": [params], "id": 1}
+            method = "POST"
+        else:
+            url += "/" + route.format(urllib.parse.quote(str(issue_id), safe=""))
+            if method == "GET" and params:
+                url += "?" + urllib.parse.urlencode(params, doseq=True, quote_via=urllib.parse.quote)
+        data = None if method == "GET" else json.dumps(params).encode()
+        headers = {"User-Agent": "rrm/0.1", "Accept": "application/json", "Content-Type": "application/json"}
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        if self.token and endpoint != "jsonrpc.cgi":
+            req.add_unredirected_header("X-BUGZILLA-API-KEY", self.token)
+        if method == "GET":
+            raw = _urlopen_retry(req)
+        else:
+            with urlguard.urlopen(req, timeout=30) as resp:
+                raw = resp.read()
+        result = json.loads(raw)
+        if not isinstance(result, dict):
+            raise RuntimeError("Invalid Bugzilla response")
+        if result.get("error"):
+            err = result["error"]
+            code = err.get("code") if isinstance(err, dict) else result.get("code")
+            if code == 306:
+                raise RuntimeError("Bugzilla says the API key is invalid or revoked. Enter a new key, or clear it for public access.")
+            raise RuntimeError("Bugzilla rejected the request. Check the API key and permissions.")
+        if endpoint == "jsonrpc.cgi":
+            result = result.get("result")
+            if not isinstance(result, dict):
+                raise RuntimeError("Invalid Bugzilla JSON-RPC response")
+        return result
 
-    def _api_headers(self) -> dict[str, str]:
-        key = self.token or os.environ.get("BUGZILLA_API_KEY", "")
-        h = {"User-Agent": "rrm/0.1", "Accept": "application/json", "Content-Type": "application/json"}
-        if key:
-            h["X-BUGZILLA-API-KEY"] = key
-        return h
+    def _discover(self, operation: str, issue_id: str = "", **params: Any) -> dict[str, Any]:
+        endpoint = "rest"
+        try:
+            result = self._send(endpoint, operation, issue_id, **params)
+        except urllib.error.HTTPError as err:
+            if err.code != 404:
+                raise
+            endpoint = "rest.cgi"
+            result = self._send(endpoint, operation, issue_id, **params)
+        if self.token:
+            # Only logged-in users see defaultpriority. Public products alone prove nothing about the key.
+            if result.get("parameters") == {}:
+                endpoint = "jsonrpc.cgi"
+                result = self._send(endpoint, operation, issue_id, **params)
+            if not isinstance(result.get("parameters"), dict) or "defaultpriority" not in result["parameters"]:
+                raise RuntimeError("Bugzilla could not verify the API key")
+        self._endpoint = endpoint
+        return result
 
-    def _issue_api(self, issue_id: str, suffix: str = "") -> str:
-        return f"{self._api_base()}/bug/{urllib.parse.quote(str(issue_id), safe='')}{suffix}"
+    def _call(self, operation: str, issue_id: str = "", **params: Any) -> dict[str, Any]:
+        try:
+            if not self._endpoint:
+                # The first anonymous read doubles as discovery. Never probe with a write.
+                if self.token:
+                    self._discover("Bugzilla.parameters", include_fields="defaultpriority")
+                elif self._ROUTES[operation][0] == "GET":
+                    return self._discover(operation, issue_id, **params)
+                else:
+                    self._discover("Bugzilla.version")
+            return self._send(self._endpoint, operation, issue_id, **params)
+        except urllib.error.HTTPError as err:
+            hint = " Check the API key and permissions." if err.code in (401, 403) else ""
+            raise RuntimeError(f"Bugzilla returned HTTP {err.code}.{hint}") from None
+        except (OSError, ValueError, http.client.HTTPException):
+            raise RuntimeError("Cannot reach the Bugzilla API or read its response. Check the server URL.") from None
+
+    def bugzilla_products(self) -> list[str]:
+        products = self._call("Product.get", type="selectable", include_fields="name").get("products")
+        if not isinstance(products, list) or not all(
+            isinstance(p, dict) and isinstance(p.get("name"), str) and p["name"].strip() for p in products
+        ):
+            raise RuntimeError("Invalid Bugzilla product list")
+        return sorted((p["name"] for p in products), key=str.casefold)
 
     @staticmethod
     def _tags(whiteboard: str) -> list[str]:
@@ -1223,62 +1312,78 @@ class BugzillaForgeAdapter(ForgeAdapter):
             topics=classifier.classify(text=f"{title}\n{body}", labels=labels),
         )
 
-    def _description(self, bug_id: Any) -> str:
-        comments = _http_json(self._issue_api(str(bug_id), "/comment"), self._api_headers()).get("bugs", {}).get(str(bug_id), {}).get("comments") or []
-        return str(comments[0].get("text") or "") if comments else ""
+    def _items(self, bugs: list[dict[str, Any]], classifier: TopicClassifier) -> list[ForumItem]:
+        # Bugzilla accepts additional ids alongside the first one in the REST path.
+        ids = [str(b["id"]) for b in bugs]
+        comments = self._call("Bug.comments", ids[0], ids=ids[1:], include_fields="text")["bugs"]
+        items = []
+        for bug, bug_id in zip(bugs, ids):
+            rows = comments[bug_id]["comments"]
+            items.append(self.issue_item(bug, str(rows[0].get("text") or "") if rows else "", classifier))
+        return items
 
     def fetch_issue(self, issue_id: str, classifier: TopicClassifier) -> ForumItem:
-        res = _http_json(self._issue_api(issue_id) + f"?include_fields={self._FIELDS}", self._api_headers())
-        bugs = res.get("bugs") or []
+        bugs = self._call("Bug.get", issue_id, include_fields=self._FIELDS)["bugs"]
         if not bugs:
             raise RuntimeError(f"bugzilla returned no bug {issue_id}")
-        return self.issue_item(bugs[0], self._description(bugs[0]["id"]), classifier)
+        return self._items(bugs, classifier)[0]
 
-    def fetch_issues(self, classifier: TopicClassifier, *, state: str = "all", limit: int = 50) -> list[ForumItem]:
-        per_page = min(limit, 100)
-        status = {"open": "&status=__open__", "closed": "&status=__closed__"}.get(state, "")
-        product = f"&product={urllib.parse.quote(self.repo)}" if self.repo else ""
-        bugs: list[dict[str, Any]] = []
-        while len(bugs) < limit:
-            batch = _http_json(f"{self._api_base()}/bug?include_fields={self._FIELDS}&order=bug_id%20DESC&limit={per_page}&offset={len(bugs)}{product}{status}",
-                               self._api_headers()).get("bugs") or []
-            bugs.extend(batch)
-            if len(batch) < per_page:
+    def fetch_issues(self, classifier: TopicClassifier, *, state: str = "all", limit: int = 50,
+                     statuses: list[str] | None = None, assignees: list[str] | None = None) -> list[ForumItem]:
+        filters: dict[str, Any] = {}
+        if state in ("open", "closed"):
+            filters["status"] = f"__{state}__"
+        if statuses:
+            filters["status"] = statuses
+        if assignees:
+            filters["assigned_to"] = assignees
+        if self.repo:
+            filters["product"] = self.repo
+        items: list[ForumItem] = []
+        while len(items) < limit:
+            size = min(limit - len(items), 100)
+            batch = self._call("Bug.search", include_fields=self._FIELDS, order="bug_id DESC", limit=size,
+                               offset=len(items), **filters)["bugs"]
+            if not batch:
                 break
-        return [self.issue_item(b, self._description(b["id"]), classifier) for b in bugs[:limit]]
+            if len(batch) > size:
+                del batch[size:]
+            items.extend(self._items(batch, classifier))
+            if len(batch) < size:
+                break
+        return items
 
     def request_info(self, issue_id: str, who: str) -> dict[str, Any]:
         """Set `needinfo?` on `who`, unless that person already has an open request on the bug."""
-        bugs = _http_json(self._issue_api(issue_id) + "?include_fields=flags", self._api_headers()).get("bugs") or []
+        bugs = self._call("Bug.get", issue_id, include_fields="flags")["bugs"]
         if any(f.get("name") == "needinfo" and f.get("status") == "?" and f.get("requestee") == who for f in (bugs[0].get("flags") or [] if bugs else [])):
             return {"forge": "bugzilla", "issue_id": issue_id, "skipped": "needinfo already requested"}
-        _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT",
-                   payload={"flags": [{"name": "needinfo", "status": "?", "requestee": who, "new": True}]})
-        return {"forge": "bugzilla", "via": "rest", "issue_id": issue_id, "needinfo": who}
+        self._call("Bug.update", issue_id, flags=[{"name": "needinfo", "status": "?", "requestee": who, "new": True}])
+        return {"forge": "bugzilla", "via": self._endpoint.removesuffix(".cgi"), "issue_id": issue_id, "needinfo": who}
 
     def reassign_info(self, issue_id: str, old: str, new: str) -> dict[str, Any]:
         """Move the open needinfo request of `old` to `new` in one update (no new flag when `new` already has one)."""
-        bugs = _http_json(self._issue_api(issue_id) + "?include_fields=flags", self._api_headers()).get("bugs") or []
+        bugs = self._call("Bug.get", issue_id, include_fields="flags")["bugs"]
         flags = [f for f in (bugs[0].get("flags") or [] if bugs else []) if f.get("name") == "needinfo" and f.get("status") == "?"]
         change = [{"id": f["id"], "status": "X"} for f in flags if f.get("requestee") == old]
         if not any(f.get("requestee") == new for f in flags):
             change.append({"name": "needinfo", "status": "?", "requestee": new, "new": True})
         if change:
-            _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"flags": change})
+            self._call("Bug.update", issue_id, flags=change)
         return {"forge": "bugzilla", "issue_id": issue_id, "needinfo": new, "from": old}
 
     def info_answered(self, issue_id: str, who: str, since: str) -> bool:
         """True when `who` commented on the bug after the ISO time `since`."""
         t0 = datetime.fromisoformat(since)
-        comments = _http_json(self._issue_api(issue_id, "/comment"), self._api_headers()).get("bugs", {}).get(str(issue_id), {}).get("comments") or []
+        comments = self._call("Bug.comments", issue_id)["bugs"][str(issue_id)]["comments"]
         return any(c.get("creator") == who and datetime.fromisoformat(str(c.get("creation_time") or "1970-01-01T00:00:00Z")) > t0 for c in comments)
 
     def clear_info(self, issue_id: str, who: str) -> dict[str, Any]:
         """Remove (status `X`) every open needinfo request addressed to `who`; Bugzilla may already have cleared it."""
-        bugs = _http_json(self._issue_api(issue_id) + "?include_fields=flags", self._api_headers()).get("bugs") or []
+        bugs = self._call("Bug.get", issue_id, include_fields="flags")["bugs"]
         ids = [f["id"] for f in (bugs[0].get("flags") or [] if bugs else []) if f.get("name") == "needinfo" and f.get("status") == "?" and f.get("requestee") == who]
         if ids:
-            _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"flags": [{"id": i, "status": "X"} for i in ids]})
+            self._call("Bug.update", issue_id, flags=[{"id": i, "status": "X"} for i in ids])
         return {"forge": "bugzilla", "issue_id": issue_id, "cleared": len(ids)}
 
     def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
@@ -1293,24 +1398,24 @@ class BugzillaForgeAdapter(ForgeAdapter):
         raise ForgeUnsupported("Bugzilla webhooks are set up by an administrator; the settings page shows how")
 
     def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
-        res = _http_json(self._issue_api(issue_id, "/comment"), self._api_headers(), method="POST", payload={"comment": body})
-        return {"forge": "bugzilla", "via": "rest", "issue_id": issue_id, "id": res.get("id")}
+        res = self._call("Bug.add_comment", issue_id, comment=body)
+        return {"forge": "bugzilla", "via": self._endpoint.removesuffix(".cgi"), "issue_id": issue_id, "id": res.get("id")}
 
     def add_issue_labels(self, issue_id: str, labels: list[str]) -> dict[str, Any]:
-        bug = (_http_json(self._issue_api(issue_id) + "?include_fields=whiteboard", self._api_headers()).get("bugs") or [{}])[0]
+        bug = (self._call("Bug.get", issue_id, include_fields="whiteboard")["bugs"] or [{}])[0]
         board = str(bug.get("whiteboard") or "")
         new = [l for l in labels if l not in self._tags(board)]
         if new:
             tags = " ".join(f"[{label.replace('[', '').replace(']', '')}]" for label in new)
             board = (board + " " + tags).strip()
-            _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"whiteboard": board})
-        return {"forge": "bugzilla", "via": "rest", "issue_id": issue_id, "labels": new}
+            self._call("Bug.update", issue_id, whiteboard=board)
+        return {"forge": "bugzilla", "via": self._endpoint.removesuffix(".cgi"), "issue_id": issue_id, "labels": new}
 
     def close_issue(self, issue_id: str, duplicate_of: str = "", resolution: str = "") -> dict[str, Any]:
         dupe = duplicate_of.lstrip("#")
         body: dict[str, Any] = {"status": "RESOLVED", "resolution": "DUPLICATE", "dupe_of": int(dupe)} if dupe.isdigit() else {"status": "RESOLVED", "resolution": resolution or "INVALID"}  # e.g. INCOMPLETE: the reporter never answered
-        _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload=body)
-        return {"forge": "bugzilla", "via": "rest", "issue_id": issue_id, "resolution": body["resolution"]}
+        self._call("Bug.update", issue_id, **body)
+        return {"forge": "bugzilla", "via": self._endpoint.removesuffix(".cgi"), "issue_id": issue_id, "resolution": body["resolution"]}
 
 
 class _ReviewOnlyAdapter(ForgeAdapter):

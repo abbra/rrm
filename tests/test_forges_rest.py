@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import urllib.parse
 from urllib.parse import parse_qs, urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -21,7 +22,9 @@ class MockForge:
 
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
-        self.responses: dict[tuple[str, str], Any] = {}
+        self.responses: dict[tuple[str, str], Any] = {
+            ("GET", "/rest/parameters"): {"parameters": {"defaultpriority": "P3"}},
+        }
         self.failures: list[tuple[int, dict[str, str]]] = []  # consumed first, one per request
         outer = self
 
@@ -546,23 +549,138 @@ def test_gerrit_and_azure_show_suggestions_as_plain_code_and_gerrit_falls_back_w
     assert "```suggestion" not in mock.sent()[0][2]["comments"][0]["content"]
 
 
+def test_configured_bugzilla_cli_uses_environment_key_even_without_cli_tools(mock: MockForge, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm.cli import main
+    from rrm.config import ForgeEndpoint, RRMConfig
+
+    monkeypatch.setenv("BUGZILLA_API_KEY", "cli-key")
+    cfg = RRMConfig(data_dir=tmp_path, forges={"issues": ForgeEndpoint("bugzilla", repo="Samba", host=mock.url, use_cli=False)})
+    cfg.save()
+    mock.responses["GET", "/rest/bug"] = {"bugs": []}
+    assert main(["--data-dir", str(tmp_path), "ingest", "forge"]) == 0
+    assert mock.requests[-1]["headers"]["X-Bugzilla-Api-Key"] == "cli-key"
+
+
+def test_bugzilla_fetch_issues_filters_by_status_and_owner(mock: MockForge) -> None:
+    mock.responses["GET", "/rest/bug"] = {"bugs": []}
+    bz = create_forge_adapter("bugzilla", repo="Samba 4.1 and newer", host=mock.url, use_cli=False)
+    bz.fetch_issues(TopicClassifier(), state="open", limit=5, statuses=["NEW", "UNCONFIRMED"], assignees=["qa@example.org"])
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(mock.requests[-1]["path"]).query)
+    assert query["status"] == ["NEW", "UNCONFIRMED"] and query["assigned_to"] == ["qa@example.org"]
+    assert query["product"] == ["Samba 4.1 and newer"]
+
+
+def test_bugzilla_anonymous_discovery_reuses_cgi_without_server_key(mock: MockForge, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BUGZILLA_API_KEY", "not-for-this-host")
+    product = "Samba 4.1 and newer"
+    mock.responses.update({
+        ("GET", "/bz/rest.cgi/product"): {"products": [{"name": "TDB"}, {"name": product}]},
+        ("GET", "/bz/rest.cgi/bug"): {"bugs": [{"id": 42, "summary": "Example"}]},
+        ("GET", "/bz/rest.cgi/bug/42/comment"): {"bugs": {"42": {"comments": []}}},
+    })
+    bz = create_forge_adapter("bugzilla", repo=product, host=mock.url + "/bz/", use_cli=False)
+    assert bz.bugzilla_products() == [product, "TDB"]
+    assert bz.fetch_issues(TopicClassifier(), state="closed", limit=1)[0].url == mock.url + "/bz/show_bug.cgi?id=42"
+    first, second, listing, comments = mock.requests
+    assert first["path"] == "/bz/rest/product?type=selectable&include_fields=name"
+    assert second["path"] == "/bz/rest.cgi/product?type=selectable&include_fields=name"
+    assert listing["path"].startswith("/bz/rest.cgi/bug?") and "status=__closed__" in listing["path"]
+    assert comments["path"].startswith("/bz/rest.cgi/bug/42/comment?")
+    assert "not-for-this-host" not in str(mock.requests)
+
+
+def test_bugzilla_detects_cgi_before_writes_and_never_replays_them(mock: MockForge) -> None:
+    del mock.responses["GET", "/rest/parameters"]
+    mock.responses.update({
+        ("GET", "/rest.cgi/parameters"): {"parameters": {"defaultpriority": "P3"}},
+        ("PUT", "/rest.cgi/bug/3"): {"bugs": []},
+        ("GET", "/rest.cgi/bug/3"): {"bugs": [{"id": 3, "flags": []}]},
+    })
+    bz = adapter("bugzilla", mock, "Samba")
+    bz.close_issue("3")
+    bz.request_info("3", "user@example.org")
+    with pytest.raises(RuntimeError, match="404"):
+        bz.post_issue_comment("3", "not replayed")
+    assert [(r["method"], r["path"].split("?")[0]) for r in mock.requests] == [
+        ("GET", "/rest/parameters"), ("GET", "/rest.cgi/parameters"), ("PUT", "/rest.cgi/bug/3"),
+        ("GET", "/rest.cgi/bug/3"), ("PUT", "/rest.cgi/bug/3"), ("POST", "/rest.cgi/bug/3/comment"),
+    ]
+    assert all(r["headers"]["X-Bugzilla-Api-Key"] == "tok-123" for r in mock.requests)
+
+
+def test_bugzilla_write_first_probes_once_and_never_retries_rate_limited_comments(mock: MockForge, sleeps: list[float]) -> None:
+    mock.responses["GET", "/rest/version"] = {"version": "5.2"}
+    mock.responses["POST", "/rest/bug/3/comment"] = {"id": 14}
+    bz = create_forge_adapter("bugzilla", host=mock.url, use_cli=False)
+    assert bz.post_issue_comment("3", "hello")["id"] == 14
+    mock.failures.append((429, {}))
+    with pytest.raises(RuntimeError, match="429"):
+        bz.post_issue_comment("3", "do not retry")
+    assert [r["path"] for r in mock.requests] == ["/rest/version", "/rest/bug/3/comment", "/rest/bug/3/comment"]
+    assert sleeps == []
+
+
+def test_bugzilla_ignored_key_header_uses_authenticated_rpc_without_url_secrets(mock: MockForge) -> None:
+    mock.responses["GET", "/rest/parameters"] = {"parameters": {}}
+    replies = iter([
+        {"parameters": {"defaultpriority": "P3"}}, {"products": [{"name": "Samba"}]},
+        {"bugs": [{"id": 5}, {"id": 7}]}, {"bugs": {"5": {"comments": []}, "7": {"comments": [{"text": "Body"}]}}},
+        {"id": 99}, {"bugs": []},
+    ])
+    mock.responses["POST", "/jsonrpc.cgi"] = lambda q: {"result": next(replies), "error": None}
+    bz = adapter("bugzilla", mock, "Samba")
+    assert bz.bugzilla_products() == ["Samba"]
+    assert [i.body for i in bz.fetch_issues(TopicClassifier(), limit=2)] == ["", "Body"]
+    assert bz.post_issue_comment("7", "Reply")["id"] == 99
+    bz.close_issue("7")
+    assert all("tok-123" not in r["path"] for r in mock.requests)
+    calls = [r["json"] for r in mock.requests[1:]]
+    assert [c["method"] for c in calls] == [
+        "Bugzilla.parameters", "Product.get", "Bug.search", "Bug.comments", "Bug.add_comment", "Bug.update",
+    ]
+    assert all(c["params"][0]["Bugzilla_api_key"] == "tok-123" for c in calls)
+    assert calls[3]["params"][0]["ids"] == ["5", "7"]
+    assert calls[4]["params"][0]["id"] == "7" and calls[4]["params"][0]["comment"] == "Reply"
+    assert calls[5]["params"][0]["ids"] == ["7"]
+
+
+def test_bugzilla_does_not_accept_anonymous_or_echo_failed_key(mock: MockForge) -> None:
+    mock.responses["GET", "/rest/parameters"] = {"parameters": {}}
+    mock.responses["GET", "/rest/product"] = {"products": [{"name": "Public"}]}
+    for response in ({"error": {"message": "tok-123"}}, {"result": {"parameters": {}}}):
+        mock.responses["POST", "/jsonrpc.cgi"] = response
+        with pytest.raises(RuntimeError, match="API key") as err:
+            adapter("bugzilla", mock, "").bugzilla_products()
+        assert "tok-123" not in str(err.value)
+    assert not any("/product" in r["path"] for r in mock.requests)
+
+
+def test_bugzilla_does_not_forward_key_on_redirect(mock: MockForge) -> None:
+    mock.failures.append((302, {"Location": mock.url + "/other"}))
+    with pytest.raises(RuntimeError):
+        adapter("bugzilla", mock, "").bugzilla_products()
+    assert mock.requests[1]["path"] == "/other" and "X-Bugzilla-Api-Key" not in mock.requests[1]["headers"]
+
+
 def test_bugzilla_lists_reads_comments_labels_and_closes_bugs(mock: MockForge) -> None:
     bug = {"id": 5, "summary": "Crash on start", "status": "NEW", "resolution": "", "creator": "bob@example.org", "keywords": ["regression"],
            "whiteboard": "[old]", "creation_time": "2026-01-01T00:00:00Z", "last_change_time": "2026-01-02T00:00:00Z"}
     mock.responses.update({
         ("GET", "/rest/bug"): lambda q: {"bugs": [bug, {**bug, "id": 6, "status": "RESOLVED", "resolution": "FIXED"}]},
         ("GET", "/rest/bug/5"): {"bugs": [bug]},
-        ("GET", "/rest/bug/5/comment"): {"bugs": {"5": {"comments": [{"count": 0, "text": "It crashes."}, {"count": 1, "text": "me too"}]}}},
-        ("GET", "/rest/bug/6/comment"): {"bugs": {"6": {"comments": []}}},
+        ("GET", "/rest/bug/5/comment"): {"bugs": {"5": {"comments": [{"count": 0, "text": "It crashes."}, {"count": 1, "text": "me too"}]},
+                                                 "6": {"comments": [{"text": "Second bug."}]}}},
         ("POST", "/rest/bug/5/comment"): {"id": 77},
         ("PUT", "/rest/bug/5"): {"bugs": []},
     })
     bz = create_forge_adapter("bugzilla", repo="Red Hat Linux", host=mock.url, token="key-1", use_cli=False)
     got = bz.fetch_issues(TopicClassifier(), state="open", limit=10)
-    assert [(i.external_id, i.status, i.body) for i in got] == [("5", "open", "It crashes."), ("6", "closed", "")]
+    assert [(i.external_id, i.status, i.body) for i in got] == [("5", "open", "It crashes."), ("6", "closed", "Second bug.")]
     assert got[0].labels == ["regression", "old"] and got[0].source_kind == "bugzilla_issue"
     assert got[0].url == f"{mock.url}/show_bug.cgi?id=5"
-    listing = mock.requests[0]
+    probe, listing, comments = mock.requests
+    assert probe["path"] == "/rest/parameters?include_fields=defaultpriority"
+    assert comments["path"] == "/rest/bug/5/comment?ids=6&include_fields=text"
     assert "product=Red%20Hat%20Linux" in listing["path"] and "status=__open__" in listing["path"]
     assert listing["headers"]["X-Bugzilla-Api-Key"] == "key-1"
     assert bz.fetch_issue("5", TopicClassifier()).title == "Crash on start"
