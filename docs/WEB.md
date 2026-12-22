@@ -163,6 +163,8 @@ Every bulk redeliver endpoint (`redeliver-all|range|selected|failed|ignored`) ac
 
 `podman build --format docker -f deploy/Containerfile -t rrm-web .` then e.g. `podman run -d -p 8080:8080 -v rrmdata:/data -e RRM_ADMIN_PASSWORD=… rrm-web rrm --data-dir /data web serve --host 0.0.0.0 --port 8080 --admin-user admin` (the default CMD omits `--admin-user`; create the first admin in the browser instead if you prefer). The image runs as a non-root user, reports `healthy` through `/healthz`, and stops cleanly on SIGTERM. `/data` holds the databases and `secret.key`; back both up together (`web backup`).
 
+**Fedora and Quadlet.** `deploy/Containerfile.fedora` builds the same image on `registry.fedoraproject.org/fedora` (`--build-arg FEDORA=45`; Python and OpenSSL from the distribution, the app in a venv). `deploy/quadlet/` holds a podman Quadlet unit (`rrm.container`, plus `rrm-data.volume` for `/data`) that runs it as a rootless systemd user service: read-only root, no capabilities, published on `127.0.0.1:8080`, the volume relabelled with `:Z` for SELinux, its own health check, and the first admin's password from a podman secret. The install steps are in the header of `rrm.container`: build the image as `localhost/rrm-web`, create the `rrm-admin-password` secret, copy the two files to `~/.config/containers/systemd/`, then `systemctl --user daemon-reload && systemctl --user start rrm`. It was run this way on Fedora 45 (podman 6.2); SELinux was permissive there, so `:Z` has not been tried under enforcing mode.
+
 ### Checked against real forges
 
 Read-only, unauthenticated issue listing through the REST adapters was run against GitHub (`cli/cli`), GitLab.com (`gitlab-org/gitlab-runner`), Codeberg/Forgejo (`forgejo/forgejo`) and Bitbucket Cloud. This found that GitHub's REST API returns `comments` as a count (fixed). Bitbucket Cloud answers its issue-tracker API with `CHANGE-3071 - Functionality has been deprecated` (HTTP 410): pull-request review is unaffected, but issue triage/sync on Bitbucket projects is reported as `ForgeUnsupported` ("Bitbucket Cloud has retired its issue API"): such jobs are skipped without retries, and **Test connection** says so while still reporting the connection as OK. Posting, webhooks, 2FA, SMTP and LLM calls were not exercised against live services.
@@ -323,7 +325,7 @@ For a server the forge cannot reach (no public webhook URL), set the policy `pol
 
 ## Container smoke test
 
-`deploy/smoke.sh` builds `deploy/Containerfile` with podman or docker, starts it, and checks `/healthz`, the admin login, project creation, a signed webhook and that `openssl` (needed for GitHub App signing) is in the image. It needs a container runtime and network for the base image, so it is not part of the pytest suite.
+`deploy/smoke.sh` builds `deploy/Containerfile` (or the file named in `CONTAINERFILE`, e.g. `deploy/Containerfile.fedora`) with podman or docker, starts it, and checks `/healthz`, the admin login, project creation, a signed webhook and that `openssl` (needed for GitHub App signing) is in the image. It needs a container runtime and network for the base image, so it is not part of the pytest suite. When podman's Quadlet generator is installed it also checks that `deploy/quadlet/` generates `rrm.service`.
 
 ## Incremental re-review
 

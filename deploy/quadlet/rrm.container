@@ -1,0 +1,32 @@
+# Podman Quadlet (podman >= 4.4; Fedora ships it). Rootless install:
+#   podman build -f deploy/Containerfile.fedora -t localhost/rrm-web .
+#   printf '%s' 'a-long-admin-password' | podman secret create rrm-admin-password -
+#   mkdir -p ~/.config/containers/systemd && cp deploy/quadlet/rrm.container deploy/quadlet/rrm-data.volume ~/.config/containers/systemd/
+#   systemctl --user daemon-reload && systemctl --user start rrm      (loginctl enable-linger $USER keeps it running after logout)
+# The admin password only creates the first admin on an empty data volume. Put a TLS reverse proxy in front for anything but localhost.
+[Unit]
+Description=rrm web admin and webhook backend
+After=network-online.target
+
+[Container]
+Image=localhost/rrm-web:latest
+ContainerName=rrm
+PublishPort=127.0.0.1:8080:8080
+# :Z relabels the volume for SELinux (enforcing on Fedora)
+Volume=rrm-data.volume:/data:Z
+Secret=rrm-admin-password,type=env,target=RRM_ADMIN_PASSWORD
+Exec=rrm --data-dir /data web serve --host 0.0.0.0 --port 8080 --admin-user admin
+ReadOnly=true
+Tmpfs=/tmp
+NoNewPrivileges=true
+DropCapability=ALL
+HealthCmd=python3 -c "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"
+HealthInterval=30s
+HealthStartPeriod=10s
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=60
+
+[Install]
+WantedBy=default.target

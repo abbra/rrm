@@ -1,10 +1,12 @@
 #!/bin/sh
 # Build the image, start it, and check health, login, project creation and a signed webhook. Needs podman or docker.
+# CONTAINERFILE=deploy/Containerfile.fedora ./deploy/smoke.sh   tests the Fedora image (default: deploy/Containerfile).
+# If podman's Quadlet generator is installed, deploy/quadlet/*.container is also checked for syntax.
 set -eu
 CT=$(command -v podman || command -v docker)
 cd "$(dirname "$0")/.."
 PORT=${PORT:-18090}
-$CT build --format docker -t rrm-web-smoke -f deploy/Containerfile . >/dev/null
+$CT build --format docker -t rrm-web-smoke -f "${CONTAINERFILE:-deploy/Containerfile}" . >/dev/null
 $CT rm -f rrm-smoke >/dev/null 2>&1 || true
 trap '$CT rm -f rrm-smoke >/dev/null 2>&1' EXIT
 $CT run -d --name rrm-smoke -p 127.0.0.1:$PORT:8080 -e RRM_ADMIN_PASSWORD=smoke-password-1 rrm-web-smoke \
@@ -20,4 +22,10 @@ SIG=$(printf %s "$BODY" | openssl dgst -sha256 -hmac "$SECRET" | sed 's/.*= //')
 curl -sf -H "X-GitHub-Event: ping" -H "X-GitHub-Delivery: smoke-1" -H "X-Hub-Signature-256: sha256=$SIG" -d "$BODY" http://127.0.0.1:$PORT/hooks/smoke | grep -q ignored
 curl -sf http://127.0.0.1:$PORT/metrics >/dev/null 2>&1 || true
 $CT exec rrm-smoke openssl version >/dev/null  # GitHub App signing needs it
+GEN=/usr/lib/systemd/system-generators/podman-system-generator
+if [ -x "$GEN" ]; then
+  Q=$(mktemp -d); cp deploy/quadlet/* "$Q"
+  QUADLET_UNIT_DIRS="$Q" "$GEN" --user --dryrun 2>&1 | grep -q 'rrm.service' || { echo "Quadlet files do not generate rrm.service" >&2; rm -rf "$Q"; exit 1; }
+  rm -rf "$Q"
+fi
 echo "container smoke test passed"

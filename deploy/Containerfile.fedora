@@ -1,0 +1,18 @@
+# Same service as deploy/Containerfile, on Fedora (Python and OpenSSL from the distribution). Build:
+#   podman build -f deploy/Containerfile.fedora -t localhost/rrm-web .      (--build-arg FEDORA=45 picks the release)
+ARG FEDORA=45
+FROM registry.fedoraproject.org/fedora:${FEDORA}
+RUN dnf -y --setopt=install_weak_deps=False install python3 openssl && dnf clean all
+WORKDIR /app
+COPY pyproject.toml README.md ./
+COPY src ./src
+RUN python3 -m venv /opt/rrm && /opt/rrm/bin/pip install --no-cache-dir . && rm -rf /app
+ENV PATH=/opt/rrm/bin:$PATH
+RUN useradd -r -u 10001 rrm && mkdir /data /backups && chown rrm /data /backups
+USER rrm
+VOLUME /data
+EXPOSE 8080
+# HEALTHCHECK is dropped from OCI-format images; the Quadlet unit sets its own HealthCmd. With `podman build --format docker` it is kept.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+CMD ["rrm", "--data-dir", "/data", "web", "serve", "--host", "0.0.0.0", "--port", "8080"]
