@@ -44,6 +44,11 @@ SUGGESTION_RULE = ("When the fix is to replace exactly the one line a finding po
 log = logging.getLogger("rrm.web.worker")
 
 
+def _utc(ts: str) -> datetime:
+    t = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
 class JobSkipped(Exception):
     """Job finished without producing output; the message is kept as a note."""
 
@@ -321,14 +326,18 @@ class Worker:
             if not project["enabled"] or hours <= 0 or not to:
                 continue
             cutoff = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - hours * 3600))
-            for r in self.db.q("SELECT id, target_ref, target_title, target_url, assignee FROM outbox WHERE project_id=? AND status='pending' "
-                               "AND created_at < ? AND json_extract(detail_json, '$.escalated') IS NULL LIMIT 100", (project["id"], cutoff)):
-                who = self._least_loaded([u for u in to if u != r["assignee"]] or to)
-                self.db.x("UPDATE outbox SET assignee=?, detail_json = json_set(detail_json, '$.escalated', ?) WHERE id=?", (who, now_iso(), r["id"]))
-                self.notifier.emit("escalated", project, f"[{project['slug']}] escalated to {who or 'nobody (no active user)'}",
-                                   f"{r['target_title'] or r['target_ref']}\nPending more than {hours} h; was assigned to {r['assignee'] or 'nobody'}\n{r['target_url']}",
-                                   {"outbox_id": r["id"], "ref": r["target_ref"], "url": r["target_url"]})
-                made += 1
+            try:
+                for r in self.db.q("SELECT id, target_ref, target_title, target_url, assignee FROM outbox WHERE project_id=? AND status='pending' "
+                                   "AND created_at < ? AND json_extract(detail_json, '$.escalated') IS NULL LIMIT 100", (project["id"], cutoff)):
+                    who = self._least_loaded([u for u in to if u != r["assignee"]] or to)
+                    self.db.x("UPDATE outbox SET assignee=?, detail_json = json_set(detail_json, '$.escalated', ?) WHERE id=?", (who, now_iso(), r["id"]))
+                    self.db.audit("worker", "escalated", f"{project['slug']} #{r['target_ref']} -> {who or 'nobody'}")
+                    self.notifier.emit("escalated", project, f"[{project['slug']}] escalated to {who or 'nobody (no active user)'}",
+                                       f"{r['target_title'] or r['target_ref']}\nPending more than {hours} h; was assigned to {r['assignee'] or 'nobody'}\n{r['target_url']}",
+                                       {"outbox_id": r["id"], "ref": r["target_ref"], "url": r["target_url"]})
+                    made += 1
+            except Exception:  # one broken project must not stop the others
+                log.exception("escalation failed for %s", project["slug"])
         return made
 
     def check_sla(self) -> int:
@@ -339,13 +348,17 @@ class Worker:
             if not project["enabled"] or hours <= 0:
                 continue
             cutoff = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - hours * 3600))
-            for r in self.db.q("SELECT id, kind, target_ref, target_title, target_url, created_at FROM outbox WHERE project_id=? AND status='pending' "
-                               "AND created_at < ? AND json_extract(detail_json, '$.sla_alerted') IS NULL LIMIT 100", (project["id"], cutoff)):
-                self.db.x("UPDATE outbox SET detail_json = json_set(detail_json, '$.sla_alerted', ?) WHERE id=?", (now_iso(), r["id"]))
-                self.notifier.emit("sla_breach", project, f"[{project['slug']}] waiting more than {hours} h for a decision",
-                                   f"{r['target_title'] or r['target_ref']}\nQueued since {r['created_at']}\n{r['target_url']}",
-                                   {"outbox_id": r["id"], "ref": r["target_ref"], "url": r["target_url"]})
-                made += 1
+            try:
+                for r in self.db.q("SELECT id, kind, target_ref, target_title, target_url, created_at FROM outbox WHERE project_id=? AND status='pending' "
+                                   "AND created_at < ? AND json_extract(detail_json, '$.sla_alerted') IS NULL LIMIT 100", (project["id"], cutoff)):
+                    self.db.x("UPDATE outbox SET detail_json = json_set(detail_json, '$.sla_alerted', ?) WHERE id=?", (now_iso(), r["id"]))
+                    self.db.audit("worker", "sla_breach", f"{project['slug']} #{r['target_ref']}")
+                    self.notifier.emit("sla_breach", project, f"[{project['slug']}] waiting more than {hours} h for a decision",
+                                       f"{r['target_title'] or r['target_ref']}\nQueued since {r['created_at']}\n{r['target_url']}",
+                                       {"outbox_id": r["id"], "ref": r["target_ref"], "url": r["target_url"]})
+                    made += 1
+            except Exception:  # one broken project must not stop the others
+                log.exception("SLA check failed for %s", project["slug"])
         return made
 
     def nudge_stale(self) -> int:
@@ -379,6 +392,7 @@ class Worker:
                                body=policy["stale_message"].replace("{days}", str(days)),
                                labels=[policy["stale_label"]] if policy["stale_label"] else [],
                                detail={"summary": f"No activity for {days}+ days"})
+            self.db.audit("worker", "stale_nudge", f"{project['slug']} #{ref}")
             made += 1
         return made
 
@@ -405,6 +419,7 @@ class Worker:
                     self.db.add_outbox(project["id"], None, "issue_triage", ref, title=r["title"], url=r["url"], verdict="stale_close",
                                        body=project["policy"]["stale_close_message"].replace("{days}", str(days)), close=True,
                                        detail={"summary": f"No activity for {days}+ days after a reminder"})
+                    self.db.audit("worker", "stale_close", f"{project['slug']} #{ref}")
                     made += 1
             except Exception:  # one broken project must not stop the others
                 log.exception("stale close scan failed for %s", project["slug"])
@@ -437,6 +452,7 @@ class Worker:
                 self.db.add_outbox(pid, None, "issue_triage", r["target_ref"], title=meta["target_title"], url=meta["target_url"], verdict="needinfo_reminder",
                                    body=pol["needinfo_remind_message"].replace("{days}", str(days)),
                                    detail={"request": r["id"], "summary": f"No answer to the needinfo request for {days} days"})
+                self.db.audit("worker", "needinfo_reminder", f"{project['slug']} #{r['target_ref']}")
                 made += 1
             elif reminder and reminder["status"] == "published" and not closing and pol["needinfo_close_days"] \
                     and age(reminder["published_at"]) >= pol["needinfo_close_days"]:
@@ -444,6 +460,7 @@ class Worker:
                 self.db.add_outbox(pid, None, "issue_triage", r["target_ref"], title=meta["target_title"], url=meta["target_url"], verdict="needinfo_close",
                                    body=pol["needinfo_close_message"].replace("{days}", str(days)), close=True,
                                    detail={"request": r["id"], "resolution": "INCOMPLETE", "summary": f"No answer {days} days after the reminder"})
+                self.db.audit("worker", "needinfo_close", f"{project['slug']} #{r['target_ref']}")
                 made += 1
         return made
 
@@ -678,7 +695,23 @@ class Worker:
         item = self._issue_from_job(project, job, TopicClassifier(cfg.topic_rules))
         with StoreBundle(cfg) as bundle:
             bundle.forums.upsert_many([item])
-        return self._release_needinfo(project, item)
+        out = self._release_needinfo(project, item)
+        self._retire_followups(project, item)
+        return out
+
+    def _retire_followups(self, project: dict[str, Any], item: Any) -> None:
+        """Drop queued reminders the issue has outlived: a stale nudge once anyone is active or the issue closes,
+        a needinfo reminder once the request is cleared or the issue closes."""
+        closed, open_req = item.status == "closed", bool(needinfo_mod.open_requests(self.db, project, item.external_id))
+        for r in self.db.q("SELECT id, verdict, created_at FROM outbox WHERE project_id=? AND kind='issue_triage' AND target_ref=? AND status='pending' "
+                           "AND verdict IN ('stale','stale_close','needinfo_reminder','needinfo_close')", (project["id"], item.external_id)):
+            if r["verdict"].startswith("stale"):
+                done = closed or _utc(item.updated_at) >= _utc(r["created_at"])
+            else:
+                done = closed or not open_req
+            if done:
+                self.db.x("UPDATE outbox SET status='dropped', decided_by='system (issue changed)', decided_at=? WHERE id=?", (now_iso(), r["id"]))
+                self.db.audit("worker", "followup_retired", f"{project['slug']} #{item.external_id} ({r['verdict']})")
 
     def _release_needinfo(self, project: dict[str, Any], item: Any) -> str:
         """Remove the needinfo flag we set once the reporter has commented or the bug is closed."""

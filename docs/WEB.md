@@ -361,7 +361,7 @@ With `suggest_reviewers` above 0 and `assign_reviewers` on, publishing a PR revi
 
 - `spam_action` (`off`, `label`, `close`): a new issue with spam vocabulary, or three or more links and little text, is not duplicate-checked. It gets a silent queue item (verdict `spam`) that applies `spam_label` and, with `close`, closes the issue. These items are never auto-published, so an admin always confirms. It is a heuristic with no model behind it; expect false positives on link-heavy reports.
 - `priority_rules`: entries `label:keyword|keyword`, for example `priority-high:crash|data loss`. The first rule whose keyword occurs in the title or body adds its label to the triage result.
-- `stale_close_days`: an open issue that was nudged (stale reminder published) and is still idle after this many days gets a close proposal (verdict `stale_close`, message `stale_close_message`). Never auto-published; once per idle period.
+- `stale_close_days`: an open issue that was nudged (stale reminder published) and is still idle after this many days gets a close proposal (verdict `stale_close`, message `stale_close_message`). Never auto-published; once per idle period. A queued reminder or close proposal is dropped (`decided_by` "system (issue changed)", audit `followup_retired`) when the issue gets activity or closes; needinfo reminders are dropped when the issue closes or the request is cleared. The new-project wizard asks for the stale and escalation settings; the audit log records `stale_nudge`, `stale_close`, `needinfo_reminder`, `needinfo_close`, `escalated` and `sla_breach`.
 
 ## Patches by e-mail
 
@@ -477,7 +477,7 @@ With `track_replies` (off by default), a comment by the pull request's own autho
 
 `assign_to` (usernames) gives each new pending result to the listed active user with the fewest pending items (ties: first listed); unknown or deactivated names are skipped. Anyone with the approver role can reassign a pending or failed item from its details ("Assign to me" / "Assign to…", `POST /api/outbox/<id>/assign {"assignee": "name"}`, empty to unassign; audited as `outbox_assign`). The queue filters on **Assigned** (`assignee=me|none|<user>`). Assignment is routing only: it does not restrict who may approve.
 
-`escalate_to` and `escalate_after_hours` hand an item still pending after that long to the least-loaded user of `escalate_to` and raise one `escalated` notification (a new channel event) for it; this runs with the other maintenance work, so it is checked roughly every cleanup interval. Each item escalates once. Not covered: CODEOWNERS-aware routing, on-call calendars, out-of-office handling.
+`escalate_to` and `escalate_after_hours` hand an item still pending after that long to the least-loaded user of `escalate_to` and raise one `escalated` notification (a new channel event) for it; this runs with the other maintenance work, so it is checked roughly every cleanup interval. Each item escalates once. The queue list shows quorum progress ("1 of 2 approvals") on pending items. The wizard asks for approvals, closing approvals, escalation and the SLA. Not covered: CODEOWNERS-aware routing, on-call calendars, out-of-office handling.
 
 ## Approval quorum
 

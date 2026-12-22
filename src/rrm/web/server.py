@@ -1226,7 +1226,17 @@ class App:
             where.append("x.assignee = ?")
             params.append("" if who == "none" else c.user["username"] if who == "me" else who)
         page = self._page("outbox", where, params, c, "x.*", "x.id DESC")
-        page["items"] = [self._outbox_public(self.db.outbox_row(r)) for r in page["items"]]
+        rows = [self.db.outbox_row(r) for r in page["items"]]
+        policies: dict[int, dict[str, Any]] = {}
+        page["items"] = []
+        for r in rows:
+            out = self._outbox_public(r)
+            if r["status"] == "pending":  # quorum progress, so the list shows "1 of 2" without opening the item
+                pol = policies.setdefault(r["project_id"], self.db.get_project(r["project_id"])["policy"])
+                need = max(pol["approvals_required"], pol["close_approvals_required"] if r["close"] else 1)
+                if need > 1:
+                    out["approvals"] = [len(r["detail"].get("approvals", [])), need]
+            page["items"].append(out)
         return page
 
     DIFF_MAX = 300_000  # characters sent to the browser

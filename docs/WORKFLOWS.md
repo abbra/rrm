@@ -55,7 +55,8 @@ Each row names where it lives. Tick all that apply; state in the commit message 
 ### 4. Web UI
 - [ ] **New-project wizard** (`projectWizard`): a step only if the workflow needs more than one answer; otherwise a field in an existing step. A step that does not apply to the chosen forge uses `skip()`. Defaults must be safe and are written into the created policy only when the step applies.
 - [ ] **Edit wizard** (`viewProject`): the same options, same wording, in free mode. Each option lives in exactly one place; never duplicate it in the policy sections.
-- [ ] **Dashboard view**: a route in `ROUTES`, a sidebar link in `index.html`, a table via `table()` (so it stacks on phones) with project, item, who, age and **state**, linking to the queue for items that need action. Empty state sentence included.
+- [ ] **Dashboard view**: when the workflow has states of its own beyond the queue (waiting, reminded), a route in `ROUTES`, a sidebar link in `index.html`, a table via `table()` (so it stacks on phones) with project, item, who, age and **state**, linking to the queue for items that need action. Empty state sentence included.
+- [ ] A workflow whose only states are queue states (a pending, approved or dropped item: stale nudges, escalation, approval quorum) needs no page of its own: the Workflow page and the queue list must show them (a badge for quorum progress, "escalated", "overdue"), and the audit log must record each automatic step.
 - [ ] No inline styles, no `innerHTML` with data; new classes in `style.css`.
 - [ ] The **Workflow page** (`workflow.py`) shows the new queue states in its stage counts and "Needs you" list. A new `verdict` that needs a human must appear there.
 - [ ] Strings: English only unless the string is in an existing translated surface; if it is, add `de`, `fr`, `es`.
@@ -91,3 +92,18 @@ A pull request or change set for a workflow must answer, in its description:
 ## Reference implementation
 
 The Bugzilla needinfo workflow meets this list: policy `needinfo_*`, adapter `request_info` / `info_answered` / `clear_info`, worker `remind_needinfo`, `needinfo.py` and `GET /api/needinfo`, wizard and edit-wizard **Needinfo** steps, the `#/needinfo` dashboard, and the tests `test_bugzilla_needinfo_*` and `test_bugzilla_unanswered_needinfo_*`.
+
+## Status of the older workflows
+
+Checked against this list; gaps found and fixed in the same change set.
+
+| Workflow | Gap found | Fix |
+|---|---|---|
+| Stale nudges and close | Queued reminders stayed pending after the issue got activity or closed | `_retire_followups` drops them (also for needinfo reminders); audit `followup_retired` |
+| Stale nudges and close | Not asked in the new-project wizard; no audit entries | Wizard fields; audit `stale_nudge`, `stale_close` |
+| Escalation | One failing project stopped the scan for the rest; no audit entry; not in the wizard | Per-project `try/except`, audit `escalated`, wizard fields |
+| SLA alert | Same isolation gap, no audit entry | Same fix, audit `sla_breach` |
+| Approval quorum | Progress only visible inside an item; closing quorum not in the wizard | "N of M approvals" badge in the queue list; wizard field |
+| Needinfo reminders | No audit entries | `needinfo_reminder`, `needinfo_close` |
+
+Not changed: a stale reminder is also retired by `triage_issue` supersession as before; retiring runs on `ingest_issue` jobs only, so an issue that is closed without a webhook or poll keeps its reminder until the next sync.
