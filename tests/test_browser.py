@@ -412,4 +412,4 @@ def test_needinfo_dashboard_has_project_reporter_and_state_filters(web: Harness,
     assert "BZ" in chrome.eval("document.querySelector('.filters select').innerText")
     assert chrome.eval("document.querySelector('.filters a[download]').getAttribute('href')") == "/api/needinfo/export?who=zed"  # follows the filters
     assert "No open needinfo requests" in chrome.eval("document.querySelector('main, #main').innerText")
-    assert chrome.eval("[...document.querySelectorAll('button')].some((b) => b.textContent === 'Send reminder to selected')")
+    assert chrome.eval("[...document.querySelectorAll('button')].some((b) => b.textContent === 'Drop pending reminders')")

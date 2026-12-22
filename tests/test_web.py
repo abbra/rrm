@@ -3925,3 +3925,17 @@ def test_admin_can_send_needinfo_reminders_now_for_selected_requests(web: Harnes
         assert web.req("POST", "/api/needinfo/remind", {"items": sel[:1]})[0] == 403
     finally:
         mock.srv.shutdown()
+
+
+def test_admin_can_drop_pending_needinfo_reminders_and_close_proposals(web: Harness) -> None:
+    p = make_project(web)
+    for ref, verdict in (("5", "needinfo_reminder"), ("6", "needinfo_close"), ("7", "other")):
+        web.db.add_outbox(p["id"], None, "issue_triage", ref, title="t", verdict=verdict, body="b", detail={"request": 1})
+    sel = [{"project_id": p["id"], "ref": r} for r in ("5", "6", "7", "8")]
+    assert web.req("POST", "/api/needinfo/drop", {"items": []})[0] == 400
+    assert web.req("POST", "/api/needinfo/drop", {"items": sel})[1] == {"dropped": 2, "skipped": 2}  # 7 is not a needinfo item, 8 has nothing
+    rows = {r["target_ref"]: (r["status"], r["decided_by"]) for r in web.db.q("SELECT target_ref, status, decided_by FROM outbox")}
+    assert rows == {"5": ("dropped", "admin"), "6": ("dropped", "admin"), "7": ("pending", "")}
+    assert web.req("POST", "/api/needinfo/drop", {"items": sel[:2]})[1] == {"dropped": 0, "skipped": 2}  # nothing pending any more
+    _login_as(web, "view", "viewer")
+    assert web.req("POST", "/api/needinfo/drop", {"items": sel[:1]})[0] == 403
