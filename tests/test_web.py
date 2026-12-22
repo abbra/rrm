@@ -3977,3 +3977,43 @@ def test_admin_can_send_needinfo_close_proposals_now_for_selected_requests(web: 
         assert web.req("POST", "/api/needinfo/close", {"items": sel[:1]})[0] == 403
     finally:
         mock.srv.shutdown()
+
+
+def test_admin_can_reassign_needinfo_requests_to_another_person(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_forges_rest import MockForge
+
+    monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
+    mock = MockForge()
+    try:
+        bug = {"id": 5, "summary": "Crash when saving", "status": "NEW", "resolution": "", "creator": "bob@example.org", "keywords": [],
+               "whiteboard": "", "creation_time": "2026-01-01T00:00:00Z", "last_change_time": "2026-01-01T00:00:00Z"}
+        flags = [{"id": 77, "name": "needinfo", "status": "?", "requestee": "bob@example.org"}]
+        mock.responses.update({("GET", "/rest/bug/5"): {"bugs": [{**bug, "flags": flags}]},
+                               ("GET", "/rest/bug/5/comment"): {"bugs": {"5": {"comments": [{"count": 0, "text": "It crashed."}]}}},
+                               ("POST", "/rest/bug/5/comment"): {"id": 1}, ("PUT", "/rest/bug/5"): {"bugs": []}})
+        s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url, "token": "key",
+                                                  "policy": {"ask_missing_info": True, "needinfo_flag": True}})
+        assert s == 200, p
+        web.req("POST", "/hooks/bz", raw=json.dumps({"event": {"action": "create"}, "bug": {"id": 5, "summary": "Crash when saving", "product": "Fedora"}}).encode(),
+                csrf=False, headers={"X-Webhook-Token": p["webhook_secret"]})
+        web.drain()
+        web.req("POST", f"/api/outbox/{web.db.q('SELECT id FROM outbox')[0]['id']}/approve", {})
+        web.drain()
+        sel = [{"project_id": p["id"], "ref": "5"}, {"project_id": p["id"], "ref": "99"}]
+        assert web.req("POST", "/api/needinfo/reassign", {"items": sel, "who": "has space"})[0] == 400
+        assert web.req("POST", "/api/needinfo/reassign", {"items": sel[:1], "who": "bob@example.org"})[1]["reassigned"] == 0  # already theirs
+        mock.requests.clear()
+        s, r = web.req("POST", "/api/needinfo/reassign", {"items": sel, "who": "carol@example.org"})
+        assert (s, r) == (200, {"reassigned": 1, "skipped": 1, "errors": []})
+        put = next(q for q in mock.requests if q["method"] == "PUT")
+        assert put["json"]["flags"] == [{"id": 77, "status": "X"}, {"name": "needinfo", "status": "?", "requestee": "carol@example.org", "new": True}]
+        assert [i["who"] for i in web.req("GET", "/api/needinfo")[1]["items"]] == ["carol@example.org"]
+        assert any(a["action"] == "needinfo_reassign" for a in web.req("GET", "/api/audit")[1]["items"])
+        mock.failures.append((400, {}))  # tracker refuses the update: reported, nothing changes
+        r = web.req("POST", "/api/needinfo/reassign", {"items": sel[:1], "who": "nobody@example.org"})[1]
+        assert r["reassigned"] == 0 and len(r["errors"]) == 1
+        assert [i["who"] for i in web.req("GET", "/api/needinfo")[1]["items"]] == ["carol@example.org"]
+        _login_as(web, "view", "viewer")
+        assert web.req("POST", "/api/needinfo/reassign", {"items": sel[:1], "who": "x@y"})[0] == 403
+    finally:
+        mock.srv.shutdown()
