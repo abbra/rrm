@@ -983,19 +983,23 @@ function wizard(steps, rv, { createLabel, onRefresh, submit, free = false }) {
   let reached = free ? steps.length - 1 : 0;
   const panels = steps.map((s) => h('section', { class: 'wizard-step', hidden: true }, h('h2', null, s.title), ...s.body));
   const nav = h('ol', { class: 'stepper' });
-  const back = btn('Back', () => show(cur - 1));
+  // A step with skip() true is left out of the stepper and passed over by Back/Next (its answers do not apply).
+  const live = () => steps.map((s, i) => i).filter((i) => !steps[i].skip?.());
+  const after = () => live().find((i) => i > cur);
+  const before = () => live().filter((i) => i < cur).pop();
+  const back = btn('Back', () => show(before()));
   const next = h('button', { type: 'submit', class: 'btn primary' });
-  const fwd = btn('Next', () => show(cur + 1));
+  const fwd = btn('Next', () => show(after()));
   const refresh = () => {
     onRefresh?.(cur);
     for (const [el, cond] of rv.blocks) el.hidden = !cond();
-    const last = cur === steps.length - 1;
+    const last = after() === undefined;
     next.textContent = free || last ? createLabel : 'Next';
-    next.disabled = free ? !steps.every((s) => s.ok()) : !steps[cur].ok();
+    next.disabled = free ? !steps.every((s) => s.skip?.() || s.ok()) : !steps[cur].ok();
     fwd.hidden = !free || last;
-    back.hidden = cur === 0;
-    nav.replaceChildren(...steps.map((s, i) => h('li', { class: i === cur ? 'current' : i <= reached ? 'done' : '' },
-      i <= reached && i !== cur ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); show(i); } }, s.title) : h('span', null, s.title))));
+    back.hidden = before() === undefined;
+    nav.replaceChildren(...live().map((i) => h('li', { class: i === cur ? 'current' : i <= reached ? 'done' : '' },
+      i <= reached && i !== cur ? h('a', { href: '#', onclick: (e) => { e.preventDefault(); show(i); } }, steps[i].title) : h('span', null, steps[i].title))));
   };
   const show = (i) => {
     cur = i;
@@ -1004,7 +1008,7 @@ function wizard(steps, rv, { createLabel, onRefresh, submit, free = false }) {
     refresh();
   };
   const form = h('form', { class: 'wizard', onsubmit: guard(async () => {
-    if (!free && cur < steps.length - 1) { show(cur + 1); return; }
+    if (!free && after() !== undefined) { show(after()); return; }
     await submit();
   }) }, nav, ...panels, h('div', { class: 'row' }, back, fwd, next));
   form.addEventListener('input', refresh);
@@ -1041,6 +1045,8 @@ function projectWizard(teams) {
     installId: inp('text', '', { inputmode: 'numeric' }),
     appKey: h('textarea', { rows: 4, class: 'mono', autocomplete: 'off', spellcheck: 'false', placeholder: '-----BEGIN RSA PRIVATE KEY-----' }),
     reviewPrs: cbox(true), triage: cbox(true),
+    askInfo: cbox(true), needinfo: cbox(true),
+    remindDays: inp('number', '7', { min: '0', max: '3650' }), closeDays: inp('number', '7', { min: '0', max: '3650' }),
     mode: sel([['manual', 'A person approves every result'], ['auto', 'Publish confident results automatically']], 'manual'),
     minConf: inp('number', '0.9', { min: '0', max: '1', step: '0.05' }),
     assign: inp('text', '', { placeholder: 'ann, bob' }),
@@ -1085,6 +1091,14 @@ function projectWizard(teams) {
         field('Assign new results to', c.assign, 'Usernames, comma separated; the one with the fewest pending items gets the next. Blank: nobody.'),
         field('Approvals needed', c.approvals, 'Different approvers needed before a result is published.'),
         field('Answer within (hours)', c.sla, '0: no deadline. Late results are flagged and notified.')))] },
+    { title: 'Needinfo', skip: () => !(c.forge.value === 'bugzilla' && c.triage.checked), ok: () => true, body: [
+      h('p', { class: 'muted' }, 'Bug reports that lack a version, steps or logs can be answered with a request for them.'),
+      checkField('Ask reporters for missing information', c.askInfo, 'Adds a comment listing what is missing.'),
+      when_(() => c.askInfo.checked, checkField('Also set the Bugzilla needinfo flag on the reporter', c.needinfo,
+        'The request shows in their Bugzilla dashboard. rrm removes the flag when they answer or the bug is closed.')),
+      when_(() => c.askInfo.checked && c.needinfo.checked, h('div', { class: 'fields' },
+        field('Remind after (days)', c.remindDays, 'A reminder is queued for approval when the reporter has not answered. 0: never.'),
+        field('Propose closing after (days)', c.closeDays, 'Days after the reminder was published; the bug is resolved as INCOMPLETE once an approver agrees. 0: never.')))] },
     { title: 'Model', ok: () => true, body: [
       h('p', { class: 'muted' }, 'Which model writes the reviews?'),
       field('Provider', c.provider, 'heuristic needs no model or key and gives simple, rule-based results.'),
@@ -1100,6 +1114,7 @@ function projectWizard(teams) {
       h('p', { class: 'help' }, 'Setup in the forge (after the project is created):'), howto] },
   ];
 
+  const needinfoOn = () => c.forge.value === 'bugzilla' && c.triage.checked && c.askInfo.checked;
   const row = (k, v) => [h('dt', null, k), h('dd', null, v)];
   const paintSummary = () => {
     const decides = c.mode.value === 'auto' ? `automatic from ${c.minConf.value} confidence` : 'a person approves';
@@ -1107,6 +1122,7 @@ function projectWizard(teams) {
     summary.replaceChildren(
       ...row('Repository', `${c.forge.value}: ${c.host.value.trim() ? `${c.host.value.trim()} ` : ''}${c.repo.value.trim()}`),
       ...row('Handles', `${handles || 'nothing'}; ${decides}`),
+      ...(needinfoOn() ? row('Needinfo', c.needinfo.checked ? `flag, remind after ${+c.remindDays.value || 0} d, close ${+c.closeDays.value || 0} d after the reminder` : 'comment only') : []),
       ...row('Model', c.provider.value + (c.model.value.trim() ? ` (${c.model.value.trim()})` : '')),
       ...row('Credentials', c.useApp.checked ? 'GitHub App' : c.token.value ? 'token entered' : 'no token yet (add it on the project page)'));
     urlOut.textContent = `${base}/hooks/${c.slug.value.trim()}`;
@@ -1121,7 +1137,9 @@ function projectWizard(teams) {
       llm: { provider: c.provider.value, model: c.model.value.trim(), base_url: c.baseUrl.value.trim() },
       policy: { ...DEFAULT_POLICY, review_prs: c.reviewPrs.checked, triage_issues: c.triage.checked,
         publish: { pr_review: mode, issue_triage: mode }, auto_publish_min_confidence: +c.minConf.value,
-        assign_to: parseList(c.assign.value), approvals_required: +c.approvals.value || 1, sla_hours: +c.sla.value || 0 },
+        assign_to: parseList(c.assign.value), approvals_required: +c.approvals.value || 1, sla_hours: +c.sla.value || 0,
+        ...(needinfoOn() ? { ask_missing_info: true, needinfo_flag: c.needinfo.checked,
+          needinfo_remind_days: c.needinfo.checked ? +c.remindDays.value || 0 : 0, needinfo_close_days: c.needinfo.checked ? +c.closeDays.value || 0 : 0 } : {}) },
     };
     if (c.token.value && !c.useApp.checked) body.token = c.token.value;
     if (c.useApp.checked) body.github_app = { app_id: c.appId.value.trim(), installation_id: c.installId.value.trim(), private_key: c.appKey.value.trim() };
