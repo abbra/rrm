@@ -1301,7 +1301,8 @@ class BugzillaForgeAdapter(ForgeAdapter):
         board = str(bug.get("whiteboard") or "")
         new = [l for l in labels if l not in self._tags(board)]
         if new:
-            board = (board + " " + " ".join(f"[{re.sub(r'[\[\]]', '', l)}]" for l in new)).strip()
+            tags = " ".join(f"[{label.replace('[', '').replace(']', '')}]" for label in new)
+            board = (board + " " + tags).strip()
             _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"whiteboard": board})
         return {"forge": "bugzilla", "via": "rest", "issue_id": issue_id, "labels": new}
 
