@@ -3771,17 +3771,22 @@ def test_bugzilla_unanswered_needinfo_gets_a_reminder_then_an_incomplete_close(w
         verdicts = lambda: [r["verdict"] for r in web.db.q("SELECT verdict FROM outbox ORDER BY id")]  # noqa: E731
         ago = lambda days: (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()  # noqa: E731
 
+        stages = lambda: [(i["ref"], i["who"], i["stage"]) for i in web.req("GET", "/api/needinfo")[1]["items"]]  # noqa: E731
+        assert stages() == [("5", "bob@example.org", "waiting")]
         assert web.worker.remind_needinfo() == 0  # too early
         web.db.x("UPDATE outbox SET published_at=? WHERE id=?", (ago(8), asked))
         assert web.worker.remind_needinfo() == 1 and web.worker.remind_needinfo() == 0  # one reminder per request
         reminder = web.db.q("SELECT id, status FROM outbox WHERE verdict='needinfo_reminder'")[0]
         assert reminder["status"] == "pending"
+        assert stages() == [("5", "bob@example.org", "reminder queued")]
         assert web.worker.remind_needinfo() == 0  # no close before the reminder went out
         web.req("POST", f"/api/outbox/{reminder['id']}/approve", {})
         web.drain()
         assert web.worker.remind_needinfo() == 0  # the reminder is fresh
+        assert stages()[0][2] == "reminded"
         web.db.x("UPDATE outbox SET published_at=? WHERE id=?", (ago(6), reminder["id"]))
         assert web.worker.remind_needinfo() == 1 and web.worker.remind_needinfo() == 0
+        assert stages()[0][2] == "close proposed"
         close = web.db.q("SELECT id FROM outbox WHERE verdict='needinfo_close'")[0]["id"]
         web.req("POST", f"/api/outbox/{close}/approve", {})
         web.drain()
