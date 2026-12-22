@@ -256,6 +256,7 @@ class App:
         r("GET", "/api/needinfo", self.needinfo_list)
         r("GET", "/api/needinfo/export", self.needinfo_export)
         r("POST", "/api/needinfo/remind", self.needinfo_remind)
+        r("POST", "/api/needinfo/drop", self.needinfo_drop)
         r("GET", "/api/projects", lambda c: {"items": [self.project_public(p, reveal=self._can(c, p["id"], "admin")) for p in self.db.list_projects()]})
         r("POST", "/api/projects", self.project_create)
         r("POST", "/api/projects/import", self.project_import)
@@ -971,6 +972,25 @@ class App:
             self._decide(c, oid, "approve")
             queued += 1
         return {"queued": queued, "skipped": skipped}
+
+    def needinfo_drop(self, c: "Request") -> dict[str, Any]:
+        """Drop the pending reminders and close proposals of the selected requests (the request goes back to waiting)."""
+        items = c.json().get("items")
+        if not isinstance(items, list) or not items or not all(isinstance(i, dict) and isinstance(i.get("project_id"), int) and isinstance(i.get("ref"), str) for i in items):
+            raise ApiError(400, "items must be a non-empty list of {project_id, ref}")
+        dropped = skipped = 0
+        for i in items[:200]:
+            rows = self.db.q("SELECT id FROM outbox WHERE project_id=? AND kind='issue_triage' AND target_ref=? AND status='pending' "
+                             "AND verdict IN ('needinfo_reminder','needinfo_close')", (i["project_id"], i["ref"]))
+            for r in rows:
+                try:
+                    self.db.decide_outbox(r["id"], "dropped", c.user["username"])
+                except (LookupError, ValueError):
+                    continue  # decided meanwhile
+                self.db.audit(c.user["username"], "outbox_drop", str(r["id"]))
+                dropped += 1
+            skipped += not rows
+        return {"dropped": dropped, "skipped": skipped}
 
     def needinfo_export(self, c: "Request") -> Text:
         """The (filtered) open needinfo requests as CSV; reporter addresses are personal data, so admins only."""
@@ -1738,7 +1758,7 @@ def required_role(method: str, path: str) -> str:
     """Least role allowed to call this endpoint: viewers read, approvers also decide on the outbox, admins do the rest."""
     if path in ("/api/session", "/api/password", "/api/logout") or path.startswith("/api/me/"):
         return "viewer"  # everyone manages their own account
-    if path.startswith(("/api/audit", "/api/channels", "/api/needinfo/export", "/api/needinfo/remind")):
+    if path.startswith(("/api/audit", "/api/channels", "/api/needinfo/export", "/api/needinfo/remind", "/api/needinfo/drop")):
         return "admin"
     if method in ("GET", "HEAD"):
         return "viewer"

@@ -330,14 +330,22 @@ async function viewNeedinfo(q) {
   const admin = state.session.role === 'admin';
   const checks = [];
   const pick = (i) => {
-    if (i.stage !== 'waiting') return '';
+    if (!['waiting', 'reminder queued', 'close proposed'].includes(i.stage)) return '';
     const c = cbox(false, { 'aria-label': `Select #${i.ref}` });
     checks.push([c, i]);
     return c;
   };
-  const allBox = cbox(false, { 'aria-label': 'Select all waiting requests', onchange: () => checks.forEach(([c]) => { c.checked = allBox.checked; }) });
+  const allBox = cbox(false, { 'aria-label': 'Select all requests that can be acted on', onchange: () => checks.forEach(([c]) => { c.checked = allBox.checked; }) });
+  const picked = (ok) => checks.filter(([c, i]) => c.checked && ok(i)).map(([, i]) => ({ project_id: i.project_id, ref: i.ref }));
+  const drop = btn('Drop pending reminders', async () => {
+    const items = picked((i) => i.stage !== 'waiting');
+    if (!items.length) throw new Error('Select at least one request with a pending reminder or close proposal');
+    const r = await api('POST', '/api/needinfo/drop', { items });
+    toast(`${r.dropped} dropped${r.skipped ? `, ${r.skipped} skipped` : ''}`, 'ok');
+    await route();
+  }, 'small');
   const remind = btn('Send reminder to selected', async () => {
-    const items = checks.filter(([c]) => c.checked).map(([, i]) => ({ project_id: i.project_id, ref: i.ref }));
+    const items = picked((i) => i.stage === 'waiting');
     if (!items.length) throw new Error('Select at least one waiting request');
     const r = await api('POST', '/api/needinfo/remind', { items });
     toast(`${r.queued} reminder(s) approved for publishing${r.skipped ? `, ${r.skipped} skipped` : ''}`, 'ok');
@@ -347,7 +355,7 @@ async function viewNeedinfo(q) {
     h('p', { class: 'muted' }, 'Bugzilla bugs where rrm asked the reporter for information and the flag is still set, oldest request first. A request disappears when the reporter answers or the bug is closed.'),
     filters,
     chipsOf.length > 0 && h('p', null, ...chipsOf.map((t) => h('span', { class: 'chip' }, t))),
-    admin && h('p', null, h('label', null, allBox, 'Select all waiting'), ' ', remind),
+    admin && h('p', null, h('label', null, allBox, 'Select all'), ' ', remind, ' ', drop),
     table([...(admin ? ['Select'] : []), 'Project', 'Bug', 'Reporter', 'Waiting', 'State', ''], d.items.map((i) => [
       ...(admin ? [pick(i)] : []),
       h('a', { href: `#/projects/${i.project_id}` }, i.project),
