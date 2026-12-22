@@ -438,6 +438,23 @@ class Worker:
                 log.exception("needinfo reminders failed for %s", project["slug"])
         return made
 
+    def _queue_reminder(self, project: dict[str, Any], r: dict[str, Any], meta: dict[str, Any], actor: str) -> int:
+        days = int((datetime.now(timezone.utc) - datetime.fromisoformat(r["published_at"])).total_seconds() / 86400)
+        oid = self.db.add_outbox(project["id"], None, "issue_triage", r["target_ref"], title=meta["target_title"], url=meta["target_url"], verdict="needinfo_reminder",
+                                 body=project["policy"]["needinfo_remind_message"].replace("{days}", str(days)),
+                                 detail={"request": r["id"], "summary": f"No answer to the needinfo request for {days} days"})
+        self.db.audit(actor, "needinfo_reminder", f"{project['slug']} #{r['target_ref']}")
+        return oid
+
+    def remind_now(self, project: dict[str, Any], ref: str, actor: str) -> int | None:
+        """Queue a reminder for one open request regardless of the schedule; None when it has one pending or sent already."""
+        for r in needinfo_mod.open_requests(self.db, project, ref):
+            if self.db.one("SELECT 1 FROM outbox WHERE project_id=? AND kind='issue_triage' AND target_ref=? AND status != 'dropped' "
+                           "AND verdict IN ('needinfo_reminder','needinfo_close') AND json_extract(detail_json, '$.request')=?", (project["id"], ref, r["id"])):
+                return None
+            return self._queue_reminder(project, r, self.db.one("SELECT target_title, target_url FROM outbox WHERE id=?", (r["id"],)), actor)
+        return None
+
     def _remind_project(self, project: dict[str, Any]) -> int:
         pol, pid, made, now = project["policy"], project["id"], 0, datetime.now(timezone.utc)
         age = lambda ts: (now - datetime.fromisoformat(ts)).total_seconds() / 86400  # noqa: E731
@@ -448,11 +465,7 @@ class Worker:
             meta = self.db.one("SELECT target_title, target_url FROM outbox WHERE id=?", (r["id"],))
             reminder, closing = sent("needinfo_reminder"), sent("needinfo_close")
             if not reminder and pol["needinfo_remind_days"] and age(r["published_at"]) >= pol["needinfo_remind_days"]:
-                days = int(age(r["published_at"]))
-                self.db.add_outbox(pid, None, "issue_triage", r["target_ref"], title=meta["target_title"], url=meta["target_url"], verdict="needinfo_reminder",
-                                   body=pol["needinfo_remind_message"].replace("{days}", str(days)),
-                                   detail={"request": r["id"], "summary": f"No answer to the needinfo request for {days} days"})
-                self.db.audit("worker", "needinfo_reminder", f"{project['slug']} #{r['target_ref']}")
+                self._queue_reminder(project, r, meta, "worker")
                 made += 1
             elif reminder and reminder["status"] == "published" and not closing and pol["needinfo_close_days"] \
                     and age(reminder["published_at"]) >= pol["needinfo_close_days"]:

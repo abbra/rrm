@@ -327,11 +327,29 @@ async function viewNeedinfo(q) {
     h('label', null, 'State', sel([['', 'All'], ...NEEDINFO_STAGES.map((s) => [s, `${s}${d.counts[s] ? ` (${d.counts[s]})` : ''}`])], stage, { onchange: (e) => go2({ stage: e.target.value }) })),
     searchBox(who, (v) => go2({ who: v }), 'Reporter'),
     state.session.role === 'admin' && h('a', { class: 'btn small', href: `/api/needinfo/export${qs({ project_id: project, who, stage })}`, download: '' }, 'Export CSV'));
+  const admin = state.session.role === 'admin';
+  const checks = [];
+  const pick = (i) => {
+    if (i.stage !== 'waiting') return '';
+    const c = cbox(false, { 'aria-label': `Select #${i.ref}` });
+    checks.push([c, i]);
+    return c;
+  };
+  const allBox = cbox(false, { 'aria-label': 'Select all waiting requests', onchange: () => checks.forEach(([c]) => { c.checked = allBox.checked; }) });
+  const remind = btn('Send reminder to selected', async () => {
+    const items = checks.filter(([c]) => c.checked).map(([, i]) => ({ project_id: i.project_id, ref: i.ref }));
+    if (!items.length) throw new Error('Select at least one waiting request');
+    const r = await api('POST', '/api/needinfo/remind', { items });
+    toast(`${r.queued} reminder(s) approved for publishing${r.skipped ? `, ${r.skipped} skipped` : ''}`, 'ok');
+    await route();
+  }, 'small');
   return h('div', null, h('h1', null, 'Needinfo'),
     h('p', { class: 'muted' }, 'Bugzilla bugs where rrm asked the reporter for information and the flag is still set, oldest request first. A request disappears when the reporter answers or the bug is closed.'),
     filters,
     chipsOf.length > 0 && h('p', null, ...chipsOf.map((t) => h('span', { class: 'chip' }, t))),
-    table(['Project', 'Bug', 'Reporter', 'Waiting', 'State', ''], d.items.map((i) => [
+    admin && h('p', null, h('label', null, allBox, 'Select all waiting'), ' ', remind),
+    table([...(admin ? ['Select'] : []), 'Project', 'Bug', 'Reporter', 'Waiting', 'State', ''], d.items.map((i) => [
+      ...(admin ? [pick(i)] : []),
       h('a', { href: `#/projects/${i.project_id}` }, i.project),
       i.url ? h('a', { href: i.url, target: '_blank', rel: 'noopener noreferrer' }, `#${i.ref} ${i.title}`) : `#${i.ref} ${i.title}`,
       i.who, `${i.days} d`,

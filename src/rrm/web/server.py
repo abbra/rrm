@@ -255,6 +255,7 @@ class App:
         r("GET", "/api/workflow", lambda c: workflow.build(self.db, c.user))
         r("GET", "/api/needinfo", self.needinfo_list)
         r("GET", "/api/needinfo/export", self.needinfo_export)
+        r("POST", "/api/needinfo/remind", self.needinfo_remind)
         r("GET", "/api/projects", lambda c: {"items": [self.project_public(p, reveal=self._can(c, p["id"], "admin")) for p in self.db.list_projects()]})
         r("POST", "/api/projects", self.project_create)
         r("POST", "/api/projects/import", self.project_import)
@@ -952,6 +953,24 @@ class App:
         if pid and not pid.isdigit():
             raise ApiError(400, "project_id must be a number")
         return needinfo.build(self.db, int(pid) if pid else None, c.query.get("who", "").strip(), c.query.get("stage", ""))
+
+    def needinfo_remind(self, c: "Request") -> dict[str, Any]:
+        """Queue and approve a reminder now for the selected open requests; publishing still goes through the worker (and dry run)."""
+        items = c.json().get("items")
+        if not isinstance(items, list) or not items or not all(isinstance(i, dict) and isinstance(i.get("project_id"), int) and isinstance(i.get("ref"), str) for i in items):
+            raise ApiError(400, "items must be a non-empty list of {project_id, ref}")
+        if not self.worker:
+            raise ApiError(409, "background worker is not running")
+        queued = skipped = 0
+        for i in items[:200]:
+            project = self.db.get_project(i["project_id"])
+            oid = self.worker.remind_now(project, i["ref"], c.user["username"]) if project else None
+            if oid is None:
+                skipped += 1
+                continue
+            self._decide(c, oid, "approve")
+            queued += 1
+        return {"queued": queued, "skipped": skipped}
 
     def needinfo_export(self, c: "Request") -> Text:
         """The (filtered) open needinfo requests as CSV; reporter addresses are personal data, so admins only."""
@@ -1719,7 +1738,7 @@ def required_role(method: str, path: str) -> str:
     """Least role allowed to call this endpoint: viewers read, approvers also decide on the outbox, admins do the rest."""
     if path in ("/api/session", "/api/password", "/api/logout") or path.startswith("/api/me/"):
         return "viewer"  # everyone manages their own account
-    if path.startswith(("/api/audit", "/api/channels", "/api/needinfo/export")):
+    if path.startswith(("/api/audit", "/api/channels", "/api/needinfo/export", "/api/needinfo/remind")):
         return "admin"
     if method in ("GET", "HEAD"):
         return "viewer"
