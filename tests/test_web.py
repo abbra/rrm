@@ -4121,3 +4121,23 @@ def test_lens_policy_is_validated_and_a_review_runs_once_per_lens(web: Harness, 
     assert len(asked) == 2  # lenses run in parallel, so no fixed order
     assert any("Look only for security" in a for a in asked) and any("Look only at tests" in a for a in asked)
     assert web.db.q("SELECT * FROM outbox WHERE project_id = ?", (p["id"],))
+
+
+def test_lens_models_are_validated_and_requested_per_lens(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm.web import worker as wk
+    from rrm.web.policy import normalize_policy
+
+    for bad in ({"lenses": ["tests"], "lens_models": ["security: m"]}, {"lens_models": ["tests: m"]}, {"lenses": ["tests"], "lens_models": ["tests"]},
+                {"synthesis_model": "x" * 101}):
+        with pytest.raises(ValueError):
+            normalize_policy(bad)
+    assert normalize_policy({"lenses": ["tests"], "lens_models": ["tests:  big-model "]})["lens_models"] == ["tests: big-model"]
+
+    models: list[str] = []
+    real = wk.project_llm
+    monkeypatch.setattr(wk, "project_llm", lambda project, model="": (models.append(model), real(project, model))[1])
+    p = make_project(web, lenses=["security", "tests"], lens_models=["tests: big-model"], synthesis_model="small-model")
+    web.hook(p, "pull_request", pr_payload(33), "lens3")
+    web.drain()
+    assert "big-model" in models and models.count("") >= 1 and (models.count("small-model") == 1)
+

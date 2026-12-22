@@ -208,3 +208,21 @@ def test_review_with_synthesis_takes_the_synthesised_summary_and_order(tmp_path:
     rec = review(tmp_path, client, ["security"], synthesis=True)
     assert rec.summary == "Overall: fix the second" and [f.severity for f in rec.findings] == ["high", "low"]
     assert len(client.calls) == 3
+
+
+def test_lens_and_synthesis_models_are_used_for_their_own_calls(tmp_path: Path) -> None:
+    findings = [_f("a.py", 1, "low", "first issue"), _f("a.py", 2, "high", "second problem here")]
+    replies = {"Look only for security": {"verdict": "comment", "summary": "s", "findings": findings},
+               "Look only at tests": {"verdict": "comment", "summary": "t", "findings": []},
+               "You merge duplicate": {"groups": []}, "You are the lead reviewer": {"summary": "S", "order": ["f0", "f1"]}}
+
+    def named(model: str) -> Scripted:
+        c = Scripted(replies)
+        c.model_name = model
+        return c
+
+    main, sec, synth = named("main"), named("sec-model"), named("synth-model")
+    review(tmp_path, main, ["security", "tests"], synthesis=True, lens_clients={"security": sec}, synthesis_client=synth)
+    assert [c["system"][:20] for c in sec.calls] == [main.calls[0]["system"][:20]] and "security" in sec.calls[0]["system"]
+    assert len(main.calls) == 1 and "Look only at tests" in main.calls[0]["system"]  # the other lens keeps the project's model
+    assert len(synth.calls) == 2 and "You merge duplicate" in synth.calls[0]["system"] and "lead reviewer" in synth.calls[1]["system"]
