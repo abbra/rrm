@@ -3810,6 +3810,9 @@ def test_bugzilla_unanswered_needinfo_gets_a_reminder_then_an_incomplete_close(w
         assert note({"note": " "})[0] == 400 and note({"note": "x" * 1001})[0] == 400
         assert note({"note": " customer on holiday "})[1] == {"noted": 1, "skipped": 1}
         assert [a["detail"] for a in web.req("GET", "/api/audit?q=needinfo_note")[1]["items"]] == ["bz #5: customer on holiday"]
+        shown = web.req("GET", f"/api/needinfo/notes?items={p['id']}:5,{p['id']}:99")[1]
+        assert [(n["ref"], n["actor"], n["note"]) for n in shown["items"]] == [("5", "admin", "customer on holiday")]
+        assert web.req("GET", "/api/needinfo/notes?items=x")[0] == 400 and web.req("GET", "/api/needinfo/notes?items=9999:5")[0] == 400
         reminder = web.db.q("SELECT id, status FROM outbox WHERE verdict='needinfo_reminder'")[0]
         assert reminder["status"] == "pending"
         assert stages() == [("5", "bob@example.org", "reminder queued")]
@@ -3988,6 +3991,7 @@ def test_admin_can_send_needinfo_close_proposals_now_for_selected_requests(web: 
         _login_as(web, "view", "viewer")
         assert web.req("POST", "/api/needinfo/close", {"items": sel[:1]})[0] == 403
         assert web.req("POST", "/api/needinfo/note", {"items": sel[:1], "note": "x"})[0] == 403
+        assert web.req("GET", f"/api/needinfo/notes?items={p['id']}:5")[0] == 403
     finally:
         mock.srv.shutdown()
 
