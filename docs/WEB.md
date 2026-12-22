@@ -313,16 +313,16 @@ The permission lists follow the forges' documentation and the calls rrm makes; t
 
 ## Running with FreeIPA
 
-`deploy/freeipa/rrm-ipa-install` sets rrm up on a host enrolled in a FreeIPA realm (`ipa-client-install` done, `kinit admin` valid). It reads realm, base DN and IPA server from `/etc/ipa/default.conf` and then:
+`deploy/freeipa/rrm-ipa-install` sets rrm up on a FreeIPA **client**, a host enrolled with `ipa-client-install` (do not run it on an IPA server) with a valid `kinit admin`. It reads realm, base DN and the `server` entry from `/etc/ipa/default.conf` and then:
 
 - creates the IPA groups `rrm-admins`, `rrm-approvers`, `rrm-viewers` (`--group-prefix` changes the names; `--admin-user UID`, repeatable, adds members to the first);
 - creates the service `HTTP/<fqdn>` and asks the IPA CA, through certmonger (`ipa-getcert`), for the web server's certificate; certmonger renews it and restarts `rrm-web` (`--tls-cert/--tls-key` use your own instead; `--skip-ipa` makes no IPA calls at all);
-- creates the `rrm` user, optionally installs rrm from a source tree into `/opt/rrm` (`--source DIR`), and writes `/etc/systemd/system/rrm-web.service` with HTTPS on `--port` (9443: an IPA server runs Dogtag on 8443), `--public-url`, and LDAP sign-in: `ldaps://<ipa server>`, user DN `uid={user},cn=users,cn=accounts,<basedn>`, CA `/etc/ipa/ca.crt`, and a role map from the three groups (users in none of them sign in as viewers);
+- creates the `rrm` user, optionally installs rrm from a source tree into `/opt/rrm` (`--source DIR`), and writes `/etc/systemd/system/rrm-web.service` with HTTPS on `--port` (9443), `--public-url`, and LDAP sign-in: `ldaps://<ipa server>`, user DN `uid={user},cn=users,cn=accounts,<basedn>`, CA `/etc/ipa/ca.crt`, and a role map from the three groups (users in none of them sign in as viewers);
 - writes `/etc/rrm/rrm.env` (mode 0600) with a random password for a local break-glass admin `rrm-admin`, created on first start, and enables the service (`--firewall` also opens the port).
 
 `--dry-run` prints every command and file instead; `--root DIR` puts the files under DIR. Running it again keeps what exists (groups, service, certificate, the password).
 
-Limits: it installs no packages, and it does not create or change IPA users. The certificate is signed by the realm's CA, so a forge outside the realm will not trust the webhook endpoint; put a proxy with a public certificate in front, or use polling. The tests run it against fake `ipa`/`ipa-getcert`/`systemctl` and check that `rrm web serve` parses the generated command line; it was also run once on an IPA master in a ci-freeipa container (Fedora 45): the service started with a certificate from the IPA CA, an IPA user signed in over LDAP, and `rrm-admins` / `rrm-approvers` membership gave the admin / approver role. Not tried: a separate IPA client host, replicas, `--firewall`, certificate renewal, SELinux enforcing.
+Limits: it installs no packages, and it does not create or change IPA users. The certificate is signed by the realm's CA, so a forge outside the realm will not trust the webhook endpoint; put a proxy with a public certificate in front, or use polling. The tests run it against fake `ipa`/`ipa-getcert`/`systemctl` and check that `rrm web serve` parses the generated command line; it was also run on an enrolled client (Fedora 45 containers from ci-freeipa, master and client separate): the service started with a certificate from the IPA CA, IPA users signed in over LDAP, and `rrm-admins` membership gave admin and no group gave viewer. A rerun changed nothing. Not tried: replicas, `--firewall`, certificate renewal, `rrm-approvers` on a client, SELinux enforcing.
 
 ## Single sign-on (OpenID Connect)
 

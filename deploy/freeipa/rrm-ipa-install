@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install rrm on a FreeIPA-enrolled host and wire it to the realm:
+# Install rrm on a FreeIPA *client* (a host enrolled with ipa-client-install, not an IPA server) and wire it to the realm:
 #   - LDAP sign-in against the IPA server (ldaps, the realm's CA), roles from IPA groups rrm-admins / rrm-approvers / rrm-viewers
 #   - a certificate for the web server from the IPA CA, requested and renewed by certmonger
 #   - a systemd unit (rrm-web.service) running as the `rrm` user, HTTPS on --port
@@ -13,7 +13,7 @@ Usage: rrm-ipa-install [options]
   --source DIR        pip-install rrm from DIR into /opt/rrm (default: use --rrm-bin as is)
   --rrm-bin PATH      rrm executable (default /opt/rrm/bin/rrm if present, else rrm from PATH)
   --fqdn NAME         name of this host and of the web service (default: hostname -f)
-  --port N            HTTPS port (default 9443; 8443 is Dogtag on an IPA server)
+  --port N            HTTPS port (default 9443)
   --admin-user UID    IPA user to add to rrm-admins (repeatable)
   --group-prefix P    IPA group names are <P>admins, <P>approvers, <P>viewers (default rrm-)
   --firewall          open the port in firewalld
@@ -45,7 +45,7 @@ case $PORT in ''|*[!0-9]*) die "--port must be a number";; esac
 IPACONF=$ROOT/etc/ipa/default.conf
 [ -r "$IPACONF" ] || die "$IPACONF not found: enrol this host first (ipa-client-install)"
 conf() { sed -n "s/^$1[[:space:]]*=[[:space:]]*//p" "$IPACONF" | head -1; }
-REALM=$(conf realm); BASEDN=$(conf basedn); SERVER=$(conf host)
+REALM=$(conf realm); BASEDN=$(conf basedn); SERVER=$(conf server)
 [ -n "$REALM" ] && [ -n "$BASEDN" ] && [ -n "$SERVER" ] || die "realm, basedn or IPA server missing in $IPACONF"
 [ -n "$FQDN" ] || FQDN=$(hostname -f)
 CA=/etc/ipa/ca.crt
