@@ -86,6 +86,9 @@ DEFAULT_POLICY: dict[str, Any] = {
     "dry_run": False,
     "poll_minutes": 0,  # 0: rely on webhooks; else also list open PRs/issues this often (for servers the forge cannot reach)
     "sync_hours": 0,  # 0: only manual sync; else re-sync the issue memory this often (checked on the hourly tick)
+    "triage_statuses": [],  # Bugzilla: polling triages only bugs in these statuses (e.g. NEW, UNCONFIRMED); empty: every open bug
+    "triage_assignees": [],  # Bugzilla: only bugs assigned to one of these logins (the default owner means "unassigned"); empty: anyone
+    "poll_batch": 10,  # most issues one poll queues for triage; the rest wait for the next poll (bounds model cost)
     "stale_days": 0,  # 0: never nudge; else propose a reminder on open issues idle this long
     "stale_message": "This issue has had no activity for {days} days. Is it still relevant? If so, please add an update; otherwise it may be closed.",
     "stale_label": "stale",
@@ -167,7 +170,7 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     for key, allowed in _ENUMS.items():
         if out[key] not in allowed:
             raise ValueError(f"policy.{key} must be one of {', '.join(allowed)}")
-    for key, lo, hi in (("window_days", 1, 3650), ("suggest_reviewers", 0, 10), ("max_diff_bytes", 1_000, 10_000_000), ("stale_days", 0, 3650), ("stale_close_days", 0, 3650), ("needinfo_remind_days", 0, 3650), ("needinfo_close_days", 0, 3650), ("sync_hours", 0, 8760), ("poll_minutes", 0, 1440), ("sla_hours", 0, 8760), ("repo_context_bytes", 1000, 200000), ("approvals_required", 1, 5), ("close_approvals_required", 1, 5)):
+    for key, lo, hi in (("window_days", 1, 3650), ("suggest_reviewers", 0, 10), ("max_diff_bytes", 1_000, 10_000_000), ("stale_days", 0, 3650), ("stale_close_days", 0, 3650), ("needinfo_remind_days", 0, 3650), ("needinfo_close_days", 0, 3650), ("sync_hours", 0, 8760), ("poll_minutes", 0, 1440), ("poll_batch", 1, 100), ("sla_hours", 0, 8760), ("repo_context_bytes", 1000, 200000), ("approvals_required", 1, 5), ("close_approvals_required", 1, 5)):
         if isinstance(out[key], bool) or not isinstance(out[key], int) or not lo <= out[key] <= hi:
             raise ValueError(f"policy.{key} must be an integer between {lo} and {hi}")
     rd = out["retention_days"]
@@ -199,8 +202,9 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:
             raise ValueError(f"policy.{key} must be a number between 0 and 1")
         out[key] = float(v)
-    for key in ("ignore_authors", "ignore_labels", "skip_paths", "manual_paths", "ignore_patterns", "cross_project_duplicates", "mail_reply_cc", "priority_rules", "pr_label_rules", "allowed_verdicts", "auto_publish_verdicts", "label_vocabulary", "lenses", "lens_preflight", "lens_models", "llm_prices"):
+    for key in ("ignore_authors", "ignore_labels", "skip_paths", "manual_paths", "ignore_patterns", "cross_project_duplicates", "mail_reply_cc", "priority_rules", "pr_label_rules", "triage_statuses", "triage_assignees", "allowed_verdicts", "auto_publish_verdicts", "label_vocabulary", "lenses", "lens_preflight", "lens_models", "llm_prices"):
         out[key] = _str_list(out[key], key)
+    out["triage_statuses"] = [s.upper() for s in out["triage_statuses"]]
     out["lenses"] = list(dict.fromkeys(out["lenses"]))
     if len(out["lenses"]) > 12 or not all(re.fullmatch(r"[a-z0-9-]{1,64}", n) for n in out["lenses"]):
         raise ValueError("policy.lenses must be at most 12 names of lowercase letters, digits and dashes")

@@ -14,7 +14,9 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import urlsplit
 
+from .. import urlguard
 from .policy import DEFAULT_POLICY, normalize_policy, normalize_preset
 from .secretbox import SecretBox
 
@@ -25,6 +27,22 @@ OUTBOX_STATUSES = ("pending", "approved", "publishing", "published", "dropped", 
 DELIVERY_KEEP = 500
 MAX_ATTEMPTS = 3
 ROLES = ('viewer', 'approver', 'admin')  # ascending privilege
+
+
+def same_forge(slot: dict[str, Any], forge: str, host: str) -> bool:
+    """A stored token belongs to one forge and base URL, including any installation path."""
+    return slot["forge"] == forge and slot["host"].rstrip("/") == host.rstrip("/")
+
+
+def validate_bugzilla_host(host: str) -> None:
+    try:
+        urlguard.check(host, resolve=False)
+        parts = urlsplit(host)
+        if not host.startswith(("http://", "https://")) or parts.username is not None or re.search(r"[\s?#]", host):
+            raise ValueError
+    except ValueError:
+        raise ValueError("enter the Bugzilla server URL without credentials or a query (https://bugzilla.example.org)") from None
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -586,7 +604,7 @@ class WebDB:
         }
 
     def save_project(self, data: dict[str, Any], project_id: int | None = None) -> int:
-        """Create (project_id None) or update a project. Empty token / llm.api_key keep stored values."""
+        """Empty tokens keep the stored values only on the same forge and server."""
         existing = self.get_project(project_id) if project_id else None
         if project_id and not existing:
             raise LookupError("project not found")
@@ -600,14 +618,20 @@ class WebDB:
         forge = "forgejo" if forge == "gitea" else forge  # same API and webhooks
         if forge not in FORGES:
             raise ValueError(f"forge must be one of {', '.join(FORGES)}")
-        repo = str(data.get("repo", existing["repo"] if existing else "")).strip().strip("/")
+        repo = str(data.get("repo", existing["repo"] if existing else "") or "").strip()
         host = str(data.get("host", existing["host"] if existing else "")).strip()
-        if forge == "bugzilla":  # repo is the product, e.g. "Fedora"
-            if not repo or not host.startswith(("http://", "https://")):
-                raise ValueError("bugzilla needs a product as the repo and the server URL as the host (https://bugzilla.example.org)")
-        elif not repo or repo.count("/") < 1:
-            raise ValueError("repo must look like owner/name (or group/project)")
+        if forge == "bugzilla":
+            validate_bugzilla_host(host)
+            if not repo:
+                raise ValueError("Bugzilla needs a product name")
+        else:
+            repo = repo.strip("/")
+            if "/" not in repo:
+                raise ValueError("repo must look like owner/name (or group/project)")
         tracker = existing["tracker"] if existing else None
+        if tracker:
+            tracker["token"] = tracker.pop("ref")  # re-seal the reference, not its resolved value
+        old_tracker = dict(tracker) if tracker else None
         if "tracker" in data:
             t = data["tracker"] or {}
             if not t.get("forge"):
@@ -615,15 +639,20 @@ class WebDB:
             else:
                 tf = str(t["forge"]).lower()
                 tf = "forgejo" if tf == "gitea" else tf
-                trepo, thost = str(t.get("repo", "")).strip().strip("/"), str(t.get("host", "")).strip()
+                trepo, thost = str(t.get("repo") or "").strip(), str(t.get("host", "")).strip()
                 if tf not in FORGES:
                     raise ValueError(f"tracker.forge must be one of {', '.join(FORGES)}")
                 if tf == "bugzilla":
-                    if not trepo or not thost.startswith(("http://", "https://")):
-                        raise ValueError("a bugzilla tracker needs a product as the repo and the server URL as the host")
-                elif not trepo or trepo.count("/") < 1:
-                    raise ValueError("tracker.repo must look like owner/name (or group/project)")
-                keep = tracker["ref"] if tracker and tracker["forge"] == tf else ""
+                    validate_bugzilla_host(thost)
+                    if not trepo:
+                        raise ValueError("a Bugzilla tracker needs a product name")
+                else:
+                    trepo = trepo.strip("/")
+                    if "/" not in trepo:
+                        raise ValueError("tracker.repo must look like owner/name (or group/project)")
+                # Moving the project's home between the two slots (issues and pull requests on different forges) keeps its token.
+                keep = (tracker["token"] if tracker and same_forge(tracker, tf, thost)
+                        else existing["refs"]["token"] if existing and same_forge(existing, tf, thost) else "")
                 tracker = {"forge": tf, "repo": trepo, "host": thost, "token": str(t.get("token") or "") or keep}
         llm_in = data.get("llm") or {}
         llm = {**existing["llm"], "api_key": existing["refs"]["api_key"]} if existing else {"provider": "heuristic", "model": "", "base_url": "", "api_key": ""}
@@ -651,7 +680,8 @@ class WebDB:
         if llm["provider"] not in ("heuristic", "openai", "anthropic", "ollama"):
             raise ValueError("llm.provider must be heuristic|openai|anthropic|ollama")
         policy = normalize_policy(data["policy"] if "policy" in data else (existing["policy"] if existing else None))
-        token = str(data.get("token") or "") or (existing["refs"]["token"] if existing else "")
+        token = str(data.get("token") or "") or (existing["refs"]["token"] if existing and same_forge(existing, forge, host)
+                                                 else old_tracker["token"] if old_tracker and same_forge(old_tracker, forge, host) else "")
         secret = str(data.get("webhook_secret") or "") or (existing["refs"]["webhook_secret"] if existing else secrets.token_hex(16))
         if len(secret) < 8:
             raise ValueError("webhook_secret must be at least 8 characters")
