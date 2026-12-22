@@ -52,9 +52,9 @@ class SQLiteBaseStore:
         self.read_only = read_only
         if not read_only:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.conn = sqlite3.connect(str(self.path))
+            self.conn = sqlite3.connect(str(self.path), check_same_thread=False)  # lens threads read it; the engine serializes them
         else:
-            self.conn = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True)
+            self.conn = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         if not read_only:
             self.conn.execute("PRAGMA journal_mode=WAL")

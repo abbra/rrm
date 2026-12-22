@@ -44,7 +44,7 @@ def configure_logging(fmt: str) -> None:
 def serve(data_dir: str | Path, *, host: str, port: int, public_url: str = "", workers: int = 1,
           secure_cookies: bool = False, admin_user: str = "", metrics_token: str = "", retention_days: int = 90, audit_retention_days: int = 365,
           tls_cert: str = "", tls_key: str = "", trusted_proxies: tuple[str, ...] = (), log_format: str = "text",
-          backup_dir: str = "", backup_hours: float = 24.0, backup_keep: int = 7, backup_command: str = "", skills_dirs: tuple[str, ...] = (), skills_cwd: str = "", skill_timeout: int = 30, preflight_timeout: int = 600, oidc_issuer: str = "", oidc_client_id: str = "",
+          backup_dir: str = "", backup_hours: float = 24.0, backup_keep: int = 7, backup_command: str = "", skills_dirs: tuple[str, ...] = (), skills_cwd: str = "", skill_timeout: int = 30, preflight_timeout: int = 600, lens_concurrency: int = 3, oidc_issuer: str = "", oidc_client_id: str = "",
           oidc_default_role: str = "viewer", oidc_allowed_domain: str = "", oidc_role_claim: str = "",
           oidc_role_map: str = "", ldap_url: str = "", ldap_user_dn: str = "", ldap_starttls: bool = False,
           ldap_default_role: str = "viewer", ldap_role_map: str = "", ldap_ca_file: str = "",
@@ -80,7 +80,7 @@ def serve(data_dir: str | Path, *, host: str, port: int, public_url: str = "", w
         logging.getLogger("rrm.web").info("created admin user %r from --admin-user/RRM_ADMIN_PASSWORD", admin_user)
     worker = Worker(db, root, retention_days=retention_days, audit_retention_days=audit_retention_days,
                     backup_dir=backup_dir, backup_hours=backup_hours, backup_keep=backup_keep, backup_command=backup_command,
-                    skills_dirs=skills_dirs, skills_cwd=skills_cwd, skill_timeout=skill_timeout, preflight_timeout=preflight_timeout)
+                    skills_dirs=skills_dirs, skills_cwd=skills_cwd, skill_timeout=skill_timeout, preflight_timeout=preflight_timeout, lens_concurrency=lens_concurrency)
     app = App(db, root, public_url=public_url, secure_cookies=secure_cookies or bool(tls_cert), worker=worker,
               trusted_proxies=trusted_proxies, oidc=oidc, ldap=ldap, scim_default_role=scim_default_role,
               scim_token=scim_token or os.environ.get("RRM_SCIM_TOKEN", ""),

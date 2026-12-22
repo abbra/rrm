@@ -63,6 +63,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "second_model": "",  # model name (same provider and key) that reviews again; only findings both agree on are kept
     "lenses": [],  # built-in lenses (correctness, security, tests, api-compat, performance, maintainability) or installed skills; each reviews the PR from its angle
     "lens_preflight": [],  # "skill: script [args]": a script of that skill runs before the lens's first model round and its output is given to the model as fact
+    "lens_synthesis": True,  # with lenses: also merge duplicate findings and write the summary with the model (two more calls)
     "suggested_changes": False,  # ask for one-click ```suggestion fixes on line comments (GitHub, GitLab; Forgejo shows them as code)
     "repo_context": False,  # also show the model the changed files as they are at the PR head (and likely test files)
     "repo_context_bytes": 24000,
@@ -98,7 +99,7 @@ DEFAULT_POLICY: dict[str, Any] = {
 }
 
 _BOOLS = ("review_prs", "review_on_update", "triage_issues", "skip_draft_prs", "triage_labels", "labels_from_history",
-          "comment_on_non_duplicates", "dry_run", "pr_memory", "assign_reviewers", "check_linked_issues", "require_linked_issue", "ci_context", "patch_hygiene", "require_signoff", "incremental_review", "inline_comments", "chunk_large_diffs", "review_commands", "ask_missing_info", "needinfo_flag", "repo_context", "suggested_changes", "link_prs_to_issues", "track_replies")
+          "comment_on_non_duplicates", "dry_run", "pr_memory", "assign_reviewers", "check_linked_issues", "require_linked_issue", "ci_context", "patch_hygiene", "require_signoff", "incremental_review", "inline_comments", "chunk_large_diffs", "lens_synthesis", "review_commands", "ask_missing_info", "needinfo_flag", "repo_context", "suggested_changes", "link_prs_to_issues", "track_replies")
 _ENUMS = {
     "review_mode": ("context", "tools", "hybrid"),
     "duplicate_action": ("comment", "comment_label", "comment_close"),

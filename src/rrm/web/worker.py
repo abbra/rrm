@@ -149,10 +149,10 @@ class Worker:
     def __init__(self, db: WebDB, root: Path, *, poll_interval: float = 2.0, retention_days: int = 0,
                  audit_retention_days: int = 0, cleanup_interval: float = 3600.0,
                  backup_dir: str = "", backup_hours: float = 24.0, backup_keep: int = 7, backup_command: str = "",
-                 skills_dirs: tuple[str, ...] = (), skills_cwd: str = "", skill_timeout: int = 30, preflight_timeout: int = 600) -> None:
+                 skills_dirs: tuple[str, ...] = (), skills_cwd: str = "", skill_timeout: int = 30, preflight_timeout: int = 600, lens_concurrency: int = 3) -> None:
         self.db, self.root, self.poll_interval = db, Path(root), poll_interval
         self.skills_dirs, self.skills_cwd = skills_dirs, skills_cwd
-        self.skill_timeout, self.preflight_timeout = skill_timeout, preflight_timeout
+        self.skill_timeout, self.preflight_timeout, self.lens_concurrency = skill_timeout, preflight_timeout, lens_concurrency
         self.retention_days, self.audit_retention_days = retention_days, audit_retention_days
         self.cleanup_interval, self._next_cleanup = cleanup_interval, 0.0
         self._next_poll: dict[int, float] = {}
@@ -726,7 +726,9 @@ class Worker:
         with StoreBundle(cfg) as bundle:
             record = ReviewEngine(bundle, self._llm(project)).review(
                 submission, mode=policy["review_mode"], window_days=policy["window_days"],
-                guidelines=guidelines, chunk=policy["chunk_large_diffs"], context=context, lenses=lenses, run=run)
+                guidelines=guidelines, chunk=policy["chunk_large_diffs"], context=context, lenses=lenses, run=run,
+                concurrency=self.lens_concurrency, synthesis=policy["lens_synthesis"],
+                thread_init=lambda: setattr(self._job_log.local, "job_id", job["id"]))
             unconfirmed: list[ReviewFinding] = []
             if policy["second_model"]:
                 second = ReviewEngine(bundle, self._llm(project, policy["second_model"])).review(
