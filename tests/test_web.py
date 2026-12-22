@@ -4115,8 +4115,9 @@ def test_lens_policy_is_validated_and_a_review_runs_once_per_lens(web: Harness, 
             return self.inner.chat(messages, **kw)
 
     monkeypatch.setattr(wk, "project_llm", lambda project, model="": Spy(real(project, model)))
-    p = make_project(web, lenses=["security", "tests"])
+    p = make_project(web, lenses=["security", "tests"], lens_synthesis=False)
     web.hook(p, "pull_request", pr_payload(31), "lens1")
     web.drain()
-    assert len(asked) == 2 and "Look only for security" in asked[0] and "Look only at tests" in asked[1]
+    assert len(asked) == 2  # lenses run in parallel, so no fixed order
+    assert any("Look only for security" in a for a in asked) and any("Look only at tests" in a for a in asked)
     assert web.db.q("SELECT * FROM outbox WHERE project_id = ?", (p["id"],))
