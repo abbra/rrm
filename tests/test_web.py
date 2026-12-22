@@ -4239,3 +4239,8 @@ def test_presets_export_and_import_between_servers(web: Harness) -> None:
 
     _login_as(web, "viewer2", "viewer")
     assert web.req("POST", "/api/presets/import", {"presets": doc})[0] == 403
+
+
+def test_ldap_role_map_option_takes_group_dns():
+    from rrm.web.ldapauth import parse_role_map
+    assert parse_role_map("cn=admins,ou=g,dc=x=admin;cn=devs,ou=g,dc=x=approver;") == {"cn=admins,ou=g,dc=x": "admin", "cn=devs,ou=g,dc=x": "approver"}

@@ -53,7 +53,7 @@ def test_install_writes_a_unit_rrm_accepts_and_calls_ipa(env):
     req = next(x for x in c if x.startswith("ipa-getcert request"))
     assert "-K HTTP/rrm.example.test" in req and "-D rrm.example.test" in req and "-f /etc/rrm/tls/server.crt" in req and "-o rrm" in req
     assert "try-restart rrm-web.service" in req
-    assert "firewall-cmd --permanent --add-port=8443/tcp" in c and "systemctl enable --now rrm-web.service" in c and any(x.startswith("useradd") for x in c)
+    assert "firewall-cmd --permanent --add-port=9443/tcp" in c and "systemctl enable --now rrm-web.service" in c and any(x.startswith("useradd") for x in c)
     # key directory must be reachable by the service user
     assert "chgrp rrm " + str(env.root / "etc/rrm/tls") in c
 
@@ -62,12 +62,12 @@ def test_install_writes_a_unit_rrm_accepts_and_calls_ipa(env):
     argv = shlex.split(exec_line)
     assert argv[0] == "/opt/rrm/bin/rrm"
     a = build_parser().parse_args(argv[1:])  # every option name and value is one rrm knows
-    assert (a.port, a.tls_cert, a.tls_key, a.ldap_url) == (8443, "/etc/rrm/tls/server.crt", "/etc/rrm/tls/server.key", "ldaps://ipa1.example.test")
+    assert (a.port, a.tls_cert, a.tls_key, a.ldap_url) == (9443, "/etc/rrm/tls/server.crt", "/etc/rrm/tls/server.key", "ldaps://ipa1.example.test")
     assert a.ldap_user_dn == "uid={user},cn=users,cn=accounts,dc=example,dc=test" and a.ldap_ca_file == "/etc/ipa/ca.crt"
     assert a.ldap_role_map == ("cn=rrm-admins,cn=groups,cn=accounts,dc=example,dc=test=admin;"
                                "cn=rrm-approvers,cn=groups,cn=accounts,dc=example,dc=test=approver;"
                                "cn=rrm-viewers,cn=groups,cn=accounts,dc=example,dc=test=viewer")
-    assert a.public_url == "https://rrm.example.test:8443" and a.admin_user == "rrm-admin"
+    assert a.public_url == "https://rrm.example.test:9443" and a.admin_user == "rrm-admin"
     envf = env.root / "etc/rrm/rrm.env"
     assert re.fullmatch(r"RRM_ADMIN_PASSWORD=[0-9a-f]{48}\n", envf.read_text()) and envf.stat().st_mode & 0o777 == 0o600
 
