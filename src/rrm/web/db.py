@@ -20,7 +20,7 @@ from .secretbox import SecretBox
 
 SESSION_TTL = timedelta(days=7)
 SLUG_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-")
-FORGES = ("github", "gitlab", "forgejo", "bitbucket", "gerrit", "azure")
+FORGES = ("github", "gitlab", "forgejo", "bitbucket", "bugzilla", "gerrit", "azure")
 OUTBOX_STATUSES = ("pending", "approved", "publishing", "published", "dropped", "failed")
 DELIVERY_KEEP = 500
 MAX_ATTEMPTS = 3
@@ -586,9 +586,12 @@ class WebDB:
         if forge not in FORGES:
             raise ValueError(f"forge must be one of {', '.join(FORGES)}")
         repo = str(data.get("repo", existing["repo"] if existing else "")).strip().strip("/")
-        if not repo or repo.count("/") < 1:
-            raise ValueError("repo must look like owner/name (or group/project)")
         host = str(data.get("host", existing["host"] if existing else "")).strip()
+        if forge == "bugzilla":  # repo is the product, e.g. "Fedora"
+            if not repo or not host.startswith(("http://", "https://")):
+                raise ValueError("bugzilla needs a product as the repo and the server URL as the host (https://bugzilla.example.org)")
+        elif not repo or repo.count("/") < 1:
+            raise ValueError("repo must look like owner/name (or group/project)")
         llm_in = data.get("llm") or {}
         llm = {**existing["llm"], "api_key": existing["refs"]["api_key"]} if existing else {"provider": "heuristic", "model": "", "base_url": "", "api_key": ""}
         for k in ("provider", "model", "base_url"):

@@ -228,7 +228,7 @@ class ForgeAdapter:
     def add_pr_labels(self, pr_id: str, labels: list[str]) -> dict[str, Any]:
         raise ForgeUnsupported(f"{type(self).__name__} cannot label pull requests")
 
-    def close_issue(self, issue_id: str) -> dict[str, Any]:
+    def close_issue(self, issue_id: str, duplicate_of: str = "") -> dict[str, Any]:
         raise NotImplementedError
 
     def request_reviewers(self, pr_id: str, handles: list[str]) -> dict[str, Any]:
@@ -511,7 +511,7 @@ class GitHubForgeAdapter(ForgeAdapter):
                    method="POST", payload={"reviewers": handles})
         return {"forge": "github", "via": "rest", "reviewers": handles}
 
-    def close_issue(self, issue_id: str) -> dict[str, Any]:
+    def close_issue(self, issue_id: str, duplicate_of: str = "") -> dict[str, Any]:
         _http_json(self._issue_api(issue_id), self._api_headers(), method="PATCH", payload={"state": "closed"})
         return {"forge": "github", "via": "rest", "issue_id": issue_id, "state": "closed"}
 
@@ -743,7 +743,7 @@ class GitLabForgeAdapter(ForgeAdapter):
         _http_json(f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}", self._api_headers(), method="PUT", payload={"reviewer_ids": ids})
         return {"forge": "gitlab", "via": "rest", "reviewers": handles}
 
-    def close_issue(self, issue_id: str) -> dict[str, Any]:
+    def close_issue(self, issue_id: str, duplicate_of: str = "") -> dict[str, Any]:
         _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"state_event": "close"})
         return {"forge": "gitlab", "via": "rest", "issue_id": issue_id, "state": "closed"}
 
@@ -1001,7 +1001,7 @@ class ForgejoForgeAdapter(ForgeAdapter):
                    method="POST", payload={"reviewers": handles})
         return {"forge": "forgejo", "via": "rest", "reviewers": handles}
 
-    def close_issue(self, issue_id: str) -> dict[str, Any]:
+    def close_issue(self, issue_id: str, duplicate_of: str = "") -> dict[str, Any]:
         _http_json(self._issue_api(issue_id), self._api_headers(), method="PATCH", payload={"state": "closed"})
         return {"forge": "forgejo", "via": "rest", "issue_id": issue_id, "state": "closed"}
 
@@ -1166,9 +1166,107 @@ class BitbucketForgeAdapter(ForgeAdapter):
         return {"forge": "bitbucket", "issue_id": issue_id, "skipped": "bitbucket issues have no labels", "labels": []}
 
     @bitbucket_issues_gone
-    def close_issue(self, issue_id: str) -> dict[str, Any]:
+    def close_issue(self, issue_id: str, duplicate_of: str = "") -> dict[str, Any]:
         _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"state": "closed"})
         return {"forge": "bitbucket", "via": "rest", "issue_id": issue_id, "state": "closed"}
+
+
+class BugzillaForgeAdapter(ForgeAdapter):
+    """Bugzilla REST API (5.0+): bugs are issues. repo = product; host = base URL; token = API key.
+
+    # shortcut: issues only (no pull requests), the labels are whiteboard tags, and the description costs one request per bug."""
+
+    forge_name = "bugzilla"
+    _CLOSED = ("RESOLVED", "VERIFIED", "CLOSED")
+    _FIELDS = "id,summary,status,resolution,creator,creation_time,last_change_time,keywords,whiteboard,product"
+
+    def _base(self) -> str:
+        if not self.host.startswith(("http://", "https://")):
+            raise RuntimeError("bugzilla needs the server URL as the host (https://...)")
+        return self.host.rstrip("/")
+
+    def _api_base(self) -> str:
+        return f"{self._base()}/rest"
+
+    def _api_headers(self) -> dict[str, str]:
+        key = self.token or os.environ.get("BUGZILLA_API_KEY", "")
+        h = {"User-Agent": "rrm/0.1", "Accept": "application/json", "Content-Type": "application/json"}
+        if key:
+            h["X-BUGZILLA-API-KEY"] = key
+        return h
+
+    def _issue_api(self, issue_id: str, suffix: str = "") -> str:
+        return f"{self._api_base()}/bug/{urllib.parse.quote(str(issue_id), safe='')}{suffix}"
+
+    @staticmethod
+    def _tags(whiteboard: str) -> list[str]:
+        return re.findall(r"\[([^\[\]]+)\]", whiteboard)
+
+    def issue_item(self, bug: dict[str, Any], body: str, classifier: TopicClassifier) -> ForumItem:
+        title = str(bug.get("summary") or "")
+        labels = [str(k) for k in bug.get("keywords") or []] + self._tags(str(bug.get("whiteboard") or ""))
+        closed = bool(bug.get("resolution")) or str(bug.get("status") or "").upper() in self._CLOSED
+        return ForumItem(
+            source_kind="bugzilla_issue", external_id=str(bug["id"]), title=title, author=str(bug.get("creator") or ""),
+            status="closed" if closed else "open",
+            created_at=str(bug.get("creation_time") or _now_iso()), updated_at=str(bug.get("last_change_time") or bug.get("creation_time") or _now_iso()),
+            url=f"{self._base()}/show_bug.cgi?id={bug['id']}", body=body, labels=labels,
+            topics=classifier.classify(text=f"{title}\n{body}", labels=labels),
+        )
+
+    def _description(self, bug_id: Any) -> str:
+        comments = _http_json(self._issue_api(str(bug_id), "/comment"), self._api_headers()).get("bugs", {}).get(str(bug_id), {}).get("comments") or []
+        return str(comments[0].get("text") or "") if comments else ""
+
+    def fetch_issue(self, issue_id: str, classifier: TopicClassifier) -> ForumItem:
+        res = _http_json(self._issue_api(issue_id) + f"?include_fields={self._FIELDS}", self._api_headers())
+        bugs = res.get("bugs") or []
+        if not bugs:
+            raise RuntimeError(f"bugzilla returned no bug {issue_id}")
+        return self.issue_item(bugs[0], self._description(bugs[0]["id"]), classifier)
+
+    def fetch_issues(self, classifier: TopicClassifier, *, state: str = "all", limit: int = 50) -> list[ForumItem]:
+        per_page = min(limit, 100)
+        status = {"open": "&status=__open__", "closed": "&status=__closed__"}.get(state, "")
+        product = f"&product={urllib.parse.quote(self.repo)}" if self.repo else ""
+        bugs: list[dict[str, Any]] = []
+        while len(bugs) < limit:
+            batch = _http_json(f"{self._api_base()}/bug?include_fields={self._FIELDS}&order=bug_id%20DESC&limit={per_page}&offset={len(bugs)}{product}{status}",
+                               self._api_headers()).get("bugs") or []
+            bugs.extend(batch)
+            if len(batch) < per_page:
+                break
+        return [self.issue_item(b, self._description(b["id"]), classifier) for b in bugs[:limit]]
+
+    def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
+        return []  # no pull requests; lets polling cover the issues
+
+    def fetch_submission(self, pr_id: str, classifier: TopicClassifier) -> Submission:
+        raise ForgeUnsupported("bugzilla has no pull requests; it is supported for issue triage only")
+
+    fetch_commits = fetch_ci = fetch_file = post_review_body = request_reviewers = add_pr_labels = fetch_submission  # type: ignore[assignment]
+
+    def _hooks_api(self) -> str:
+        raise ForgeUnsupported("Bugzilla webhooks are set up by an administrator; the settings page shows how")
+
+    def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
+        res = _http_json(self._issue_api(issue_id, "/comment"), self._api_headers(), method="POST", payload={"comment": body})
+        return {"forge": "bugzilla", "via": "rest", "issue_id": issue_id, "id": res.get("id")}
+
+    def add_issue_labels(self, issue_id: str, labels: list[str]) -> dict[str, Any]:
+        bug = (_http_json(self._issue_api(issue_id) + "?include_fields=whiteboard", self._api_headers()).get("bugs") or [{}])[0]
+        board = str(bug.get("whiteboard") or "")
+        new = [l for l in labels if l not in self._tags(board)]
+        if new:
+            board = (board + " " + " ".join(f"[{re.sub(r'[\[\]]', '', l)}]" for l in new)).strip()
+            _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"whiteboard": board})
+        return {"forge": "bugzilla", "via": "rest", "issue_id": issue_id, "labels": new}
+
+    def close_issue(self, issue_id: str, duplicate_of: str = "") -> dict[str, Any]:
+        dupe = duplicate_of.lstrip("#")
+        body: dict[str, Any] = {"status": "RESOLVED", "resolution": "DUPLICATE", "dupe_of": int(dupe)} if dupe.isdigit() else {"status": "RESOLVED", "resolution": "INVALID"}
+        _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload=body)
+        return {"forge": "bugzilla", "via": "rest", "issue_id": issue_id, "resolution": body["resolution"]}
 
 
 class _ReviewOnlyAdapter(ForgeAdapter):
@@ -1398,8 +1496,10 @@ def create_forge_adapter(
         return ForgejoForgeAdapter(repo=repo, host=host, remote=remote, cwd=cwd, token=token, use_cli=use_cli)
     if name == "bitbucket":
         return BitbucketForgeAdapter(repo=repo, host=host, remote=remote, cwd=cwd, token=token, use_cli=use_cli)
+    if name == "bugzilla":
+        return BugzillaForgeAdapter(repo=repo, host=host, remote=remote, cwd=cwd, token=token, use_cli=use_cli)
     if name == "gerrit":
         return GerritForgeAdapter(repo=repo, host=host, remote=remote, cwd=cwd, token=token, use_cli=use_cli)
     if name in ("azure", "azuredevops"):
         return AzureDevOpsForgeAdapter(repo=repo, host=host, remote=remote, cwd=cwd, token=token, use_cli=use_cli)
-    raise ValueError(f"Unsupported forge: {forge!r} (expected github|gh, gitlab|glab, forgejo|fj|gitea, bitbucket, gerrit, azure)")
+    raise ValueError(f"Unsupported forge: {forge!r} (expected github|gh, gitlab|glab, forgejo|fj|gitea, bitbucket, bugzilla, gerrit, azure)")

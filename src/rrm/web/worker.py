@@ -74,6 +74,8 @@ def fetch_issue_item(adapter: ForgeAdapter, project: dict[str, Any], ref: str, c
     """Fetch one issue over REST and normalise it (used for manually enqueued triage jobs)."""
     from ..forges import _http_json  # noqa: PLC0415  (shared REST helper)
 
+    if project["forge"] == "bugzilla":
+        return adapter.fetch_issue(ref, classifier)  # type: ignore[attr-defined]
     fetch = _http_json if project["forge"] != "bitbucket" else bitbucket_issues_gone(_http_json)
     raw = fetch(adapter._issue_api(ref), adapter._api_headers())  # type: ignore[attr-defined]
     if project["forge"] == "bitbucket":
@@ -776,7 +778,7 @@ class Worker:
                         result["labels"] = adapter.add_issue_labels(ref, item["labels"])
                         done.append("labels")
                     if item["close"] and "close" not in done:
-                        result["close"] = adapter.close_issue(ref)
+                        result["close"] = adapter.close_issue(ref, duplicate_of=item["duplicate_of"])
                         done.append("close")
             result["done"] = done
             self.db.finish_outbox(item["id"], result=result)

@@ -3,7 +3,7 @@
 `rrm web serve` runs three things in one process (stdlib only, no extra dependencies):
 
 1. an admin web UI (`/`) and JSON API (`/api/*`),
-2. webhook endpoints (`/hooks/<project-slug>`) for GitHub, GitLab, Forgejo/Gitea and Bitbucket Cloud,
+2. webhook endpoints (`/hooks/<project-slug>`) for GitHub, GitLab, Forgejo/Gitea, Bitbucket Cloud and Bugzilla (issues only),
 3. a background worker that reviews PRs and triages issues, then queues the results in an **outbox**.
 
 Nothing is posted to a forge until an administrator approves it, unless the project policy explicitly allows auto-publishing.
@@ -116,6 +116,12 @@ A channel of kind `webhook` POSTs JSON (`event`, `project`, `subject`, `text`, i
 ### Bitbucket and Gitea
 
 Projects may use forge `bitbucket` (Bitbucket Cloud REST 2.0; token is a repository/workspace access token sent as a Bearer token; webhook secret is verified via `X-Hub-Signature`; events `pullrequest:created|updated|fulfilled|rejected` and `issue:created|updated`). Bitbucket issues have no labels, so label actions are skipped when publishing. Forge `gitea` is accepted and stored as `forgejo` (same API and webhook format).
+
+### Bugzilla
+
+Forge `bugzilla` triages bugs (issues only: no pull-request review). `repo` is the **product** (for example `Fedora`), `host` the server URL (required, `https://bugzilla.example.org`), and the token a Bugzilla API key (Preferences → API Keys) of an account that may comment on and edit the bugs (REST API of Bugzilla 5.0+, key sent as `X-BUGZILLA-API-KEY`). Publishing a triage result adds a comment; labels are written to the bug's *whiteboard* as `[label]` tags (keywords are read as labels but not written, because Bugzilla only accepts predefined ones); closing resolves the bug as `DUPLICATE` (with `dupe_of` when the duplicate is a bug of this server) or else `INVALID`.
+
+Bugzilla has no built-in webhooks. Either set `poll_minutes` (the worker then lists the open bugs of the product), or have an administrator point a webhook for `bug.create` and `bug.modify` at `/hooks/<slug>` with the webhook secret in the header `X-Webhook-Token`. Payloads for another product are ignored. The bug text is always read over REST, one extra request per bug when listing.
 
 ### Forge rate limits
 

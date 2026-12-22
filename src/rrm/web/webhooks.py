@@ -42,7 +42,7 @@ def _hmac_hex(secret: str, body: bytes) -> str:
 def verify_signature(forge: str, headers: Mapping[str, str], body: bytes, secret: str) -> None:
     """Raise WebhookError(401) unless the delivery is authentic for `secret`."""
     h = {k.lower(): v for k, v in headers.items()}
-    if forge in ("gitlab", "gerrit", "azure"):
+    if forge in ("gitlab", "gerrit", "azure", "bugzilla"):
         supplied = h.get("x-gitlab-token") or h.get("x-webhook-token") or ""
         if not supplied and h.get("authorization", "").lower().startswith("basic "):  # Azure service hooks: any user name, secret as password
             try:
@@ -101,6 +101,8 @@ def parse_event(forge: str, headers: Mapping[str, str], body: bytes) -> WebhookE
         return _parse_gitlab(h, data, body)
     if forge == "bitbucket":
         return _parse_bitbucket(h, data, body)
+    if forge == "bugzilla":
+        return _parse_bugzilla(data, body)
     if forge == "gerrit":
         return _parse_gerrit(data, body)
     if forge == "azure":
@@ -179,6 +181,21 @@ def _parse_gerrit(data: dict[str, Any], body: bytes) -> WebhookEvent:
         ev = _command(delivery, ref, data.get("comment"), author, kind)
         return dataclasses.replace(ev, repo=repo) if ev.kind == "command" else ev
     return WebhookEvent("other", "other", delivery, raw_event=kind)
+
+
+def _parse_bugzilla(data: dict[str, Any], body: bytes) -> WebhookEvent:
+    """Bugzilla webhook payloads: `{"event": {"action": create|modify|comment, ...}, "bug": {...}}`. The body is fetched over REST."""
+    def name(v: Any) -> str:
+        return str(v.get("name") or v.get("login") or "") if isinstance(v, dict) else str(v or "")
+
+    delivery = hashlib.sha256(body).hexdigest()
+    action, bug = str((data.get("event") or {}).get("action") or ""), data.get("bug") or {}
+    if action not in ("create", "modify") or not bug.get("id"):
+        return WebhookEvent("other", "other", delivery, raw_event=action)
+    closed = bool(name(bug.get("resolution"))) or name(bug.get("status")).upper() in ("RESOLVED", "VERIFIED", "CLOSED")
+    return WebhookEvent("issue", "closed" if closed else "opened" if action == "create" else "edited", delivery, ref=str(bug["id"]),
+                        title=str(bug.get("summary") or ""), author=name(bug.get("creator")).lower(), raw_event=f"bug.{action}",
+                        repo=name(bug.get("product")))
 
 
 def _parse_azure(data: dict[str, Any], body: bytes) -> WebhookEvent:

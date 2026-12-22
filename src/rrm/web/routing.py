@@ -11,7 +11,7 @@ from ..storage.sync import StoreBundle
 from .triage import similarity
 
 # A forge login is the best handle to @-mention; fall back to the display name the contributor was stored under.
-_LOGIN_ALIASES = ("github", "gitlab", "forgejo", "bitbucket", "gerrit", "azure")
+_LOGIN_ALIASES = ("github", "gitlab", "forgejo", "bitbucket", "bugzilla", "gerrit", "azure")
 
 
 def suggest_reviewers(bundle: StoreBundle, sub: Submission, *, exclude: list[str], limit: int) -> list[dict[str, object]]:

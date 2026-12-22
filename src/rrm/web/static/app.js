@@ -747,7 +747,7 @@ async function outboxDetail(id, reload) {
 }
 
 // ---------------------------------------------------------------- projects
-const FORGES = ['github', 'gitlab', 'forgejo', 'bitbucket', 'gerrit', 'azure'];
+const FORGES = ['github', 'gitlab', 'forgejo', 'bitbucket', 'bugzilla', 'gerrit', 'azure'];
 const PROVIDERS = ['heuristic', 'openai', 'anthropic', 'ollama'];
 const VERDICTS = ['approve', 'comment', 'request_changes'];
 const DEFAULT_POLICY = {
@@ -960,6 +960,7 @@ const HOWTO = {
   github: ['Repository → Settings → Webhooks → Add webhook.', 'Payload URL: the URL above. Content type: application/json.', 'Secret: the webhook secret above.', 'Events: "Let me select individual events" → Pull requests and Issues.'],
   forgejo: ['Repository → Settings → Webhooks → Add webhook → Forgejo.', 'Target URL: the URL above. POST content type: application/json.', 'Secret: the webhook secret above.', 'Trigger on: custom events → Pull request and Issues.'],
   bitbucket: ['Repository → Repository settings → Webhooks → Add webhook.', 'URL: the URL above.', 'Secret: the webhook secret above (Bitbucket signs with X-Hub-Signature).', 'Triggers: Pull request (created, updated, merged, declined) and Issue (created, updated).'],
+  bugzilla: ['Bugzilla has no built-in webhooks. Either rely on polling (set "Poll every N minutes" on the project page) or have an administrator add a webhook for bug.create and bug.modify to the URL above.', 'Authentication: send the webhook secret above in the header X-Webhook-Token (Bugzilla cannot sign requests; a reverse proxy can add it).', 'Token field: a Bugzilla API key (Preferences → API Keys) of an account that may comment on and edit the bugs.'],
   gerrit: ['Install the Gerrit webhooks plugin and add a remote for this project (projects/All-Projects/webhooks.config or the project webhooks.config).', 'URL: the URL above.', 'The plugin cannot sign requests: let a reverse proxy add the header X-Webhook-Token with the webhook secret above.', 'Events: patchset-created, change-merged, change-abandoned, comment-added. Token field: user:HTTP-password. Host: the Gerrit base URL.'],
   azure: ['Project settings → Service hooks → Create subscription → Web Hooks.', 'URL: the URL above. Basic authentication password: the webhook secret above (any user name).', 'Events: Pull request created, Pull request updated and Pull request commented on. Repository must be set to this one.', 'Token field: a personal access token (Code read & write). Host: https://dev.azure.com/<organisation>. Repository: project/repository.'],
   gitlab: ['Project → Settings → Webhooks → Add new webhook.', 'URL: the URL above (GitLab always sends JSON).', 'Secret token: the webhook secret above.', 'Triggers: Merge request events and Issues events.'],
@@ -1025,7 +1026,7 @@ function projectWizard(teams) {
   let nameTouched = false;
   const c = {
     forge: sel(FORGES, 'github'),
-    repo: inp('text', '', { placeholder: 'owner/name or group/project', autocomplete: 'off' }),
+    repo: inp('text', '', { placeholder: 'owner/name, group/project or Bugzilla product', autocomplete: 'off' }),
     slug: inp('text', '', { autocomplete: 'off', maxlength: '40' }),
     name: inp('text', ''),
     host: inp('text', '', { placeholder: 'git.example.org' }),
@@ -1060,10 +1061,10 @@ function projectWizard(teams) {
   const steps = [
     { title: 'Repository', ok: () => hasRepo() && c.slug.value.trim() && c.name.value.trim(), body: [
       h('p', { class: 'muted' }, 'Which repository should be watched?'),
-      field('Forge', c.forge), field('Repository', c.repo, 'owner/name (GitHub, Forgejo) or group/project (GitLab).'),
+      field('Forge', c.forge), field('Repository', c.repo, 'owner/name (GitHub, Forgejo), group/project (GitLab) or the product (Bugzilla).'),
       when_(() => hasRepo(), h('div', { class: 'fields' },
         field('Name', c.name), field('Slug', c.slug, 'Used in the webhook URL; 1-40 characters of a-z, 0-9 and "-". Cannot be changed later.')),
-      when_(() => c.forge.value !== 'github', field('Host', c.host, 'Only for self-hosted forges; blank for the public host.')),
+      when_(() => c.forge.value !== 'github', field('Host', c.host, 'Only for self-hosted forges; blank for the public host. Bugzilla: the server URL, required.')),
       when_(() => !c.useApp.checked, field('Forge token', c.token, 'Needed to read PRs and issues and to publish. You can also add it later on the project page.')),
       when_(() => c.forge.value === 'github', checkField('Use a GitHub App instead of a token', c.useApp)),
       when_(() => c.forge.value === 'github' && c.useApp.checked, h('div', { class: 'fields' },
@@ -1151,7 +1152,7 @@ async function viewProject(id) {
     slug: inp('text', p.slug, { required: true, readonly: true, autocomplete: 'off' }),
     name: inp('text', p.name, { required: true }),
     forge: sel(FORGES, p.forge),
-    repo: inp('text', p.repo, { required: true, placeholder: 'owner/name or group/project' }),
+    repo: inp('text', p.repo, { required: true, placeholder: 'owner/name, group/project or Bugzilla product' }),
     host: inp('text', p.host, { placeholder: 'git.example.org (blank for the public host)' }),
     enabled: cbox(p.enabled),
     bot: inp('text', p.bot_login),
@@ -1193,8 +1194,8 @@ async function viewProject(id) {
   const steps = [
     { title: 'Repository', ok: () => c.name.value.trim() && c.repo.value.trim(), body: [
       h('div', { class: 'fields' }, field('Name', c.name), field('Slug', c.slug, 'Immutable.'),
-        field('Forge', c.forge), field('Repository', c.repo, 'owner/name (GitHub, Forgejo) or group/project (GitLab).')),
-      when_(() => c.forge.value !== 'github' || c.host.value.trim() !== '', field('Host', c.host, 'Only for self-hosted forges.')),
+        field('Forge', c.forge), field('Repository', c.repo, 'owner/name (GitHub, Forgejo), group/project (GitLab) or the product (Bugzilla).')),
+      when_(() => c.forge.value !== 'github' || c.host.value.trim() !== '', field('Host', c.host, 'Only for self-hosted forges. Bugzilla: the server URL, required.')),
       teams.length > 0 && field('Team', c.team, 'The team\'s members get their team role on this project; its project quota and daily token budget apply.'),
       field('Bot login', c.bot, 'Account the bot posts as; its own activity is ignored.'),
       checkField('Enabled', c.enabled, 'Disabled projects reject webhooks.')] },
