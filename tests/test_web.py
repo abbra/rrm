@@ -4207,3 +4207,35 @@ def test_model_presets_are_validated_saved_by_name_and_admin_only(web: Harness) 
     assert web.req("DELETE", f"/api/presets/{saved['id']}")[0] == 200 and web.req("DELETE", f"/api/presets/{saved['id']}")[0] == 404
     assert web.req("GET", "/api/presets")[1]["items"] == [] and "preset_delete" in [r["action"] for r in web.db.q("SELECT action FROM audit")]
 
+
+
+def test_presets_export_and_import_between_servers(web: Harness) -> None:
+    a = {"name": "Careful", "description": "d", "llm": {"provider": "anthropic", "model": "big"}, "policy": {"lenses": ["security"]}}
+    b = {"name": "Local", "llm": {"provider": "ollama", "model": "llama3:8b", "base_url": "http://gpu:11434"}, "policy": {}}
+    for p in (a, b):
+        assert web.req("POST", "/api/presets", p)[0] == 200
+    s, doc = web.req("GET", "/api/presets/export")
+    assert s == 200 and doc["format"] == "rrm-presets/1" and [p["name"] for p in doc["presets"]] == ["Careful", "Local"]
+    assert all(set(p) == {"name", "description", "llm", "policy"} for p in doc["presets"]) and "api_key" not in json.dumps(doc)
+
+    # another server: starts empty, gets both; a second import skips them, overwrite replaces
+    for p in web.req("GET", "/api/presets")[1]["items"]:
+        web.req("DELETE", f"/api/presets/{p['id']}")
+    assert web.req("POST", "/api/presets/import", {"presets": doc})[1] == {"created": 2, "updated": 0, "skipped": 0}
+    doc["presets"][0]["description"] = "changed"
+    assert web.req("POST", "/api/presets/import", {"presets": doc})[1] == {"created": 0, "updated": 0, "skipped": 2}
+    assert next(p for p in web.req("GET", "/api/presets")[1]["items"] if p["name"] == "Careful")["description"] == "d"
+    assert web.req("POST", "/api/presets/import", {"presets": doc, "overwrite": True})[1] == {"created": 0, "updated": 2, "skipped": 0}
+    assert next(p for p in web.req("GET", "/api/presets")[1]["items"] if p["name"] == "Careful")["description"] == "changed"
+
+    # all or nothing; wrong format; too many; keys never imported
+    bad = {"format": "rrm-presets/1", "presets": [{**b, "name": "New"}, {**a, "llm": {"api_key": "sk-1"}}]}
+    assert web.req("POST", "/api/presets/import", {"presets": bad})[0] == 400
+    assert "New" not in [p["name"] for p in web.req("GET", "/api/presets")[1]["items"]]
+    assert web.req("POST", "/api/presets/import", {"presets": {"format": "other", "presets": []}})[0] == 400
+    assert web.req("POST", "/api/presets/import", {"presets": {"format": "rrm-presets/1", "presets": [b] * 101}})[0] == 400
+    actions = [r["action"] for r in web.db.q("SELECT action FROM audit")]
+    assert "preset_export" in actions and actions.count("preset_import") == 3
+
+    _login_as(web, "viewer2", "viewer")
+    assert web.req("POST", "/api/presets/import", {"presets": doc})[0] == 403
