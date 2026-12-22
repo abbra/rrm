@@ -175,6 +175,38 @@ def test_new_project_wizard_reveals_steps_and_creates_the_project(web: Harness, 
     assert made["repo"] == "acme/Widgets Core" and pol["publish"] == {"pr_review": "auto", "issue_triage": "auto"}
 
 
+def test_bugzilla_wizard_has_a_needinfo_step_that_other_forges_skip(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/projects/new")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('form.wizard') !== null")
+    steps = lambda: chrome.eval("[...document.querySelectorAll('.stepper li')].map((l) => l.innerText).join()")  # noqa: E731
+    fill = lambda sel, v: chrome.eval(f"(() => {{ const e = document.querySelector({json.dumps(sel)}); e.value = {json.dumps(v)}; "  # noqa: E731
+                                      "e.dispatchEvent(new Event('input', {bubbles: true})); e.dispatchEvent(new Event('change', {bubbles: true})); })()")
+    submit = "document.querySelector('form.wizard button[type=submit]').click()"
+    assert steps() == "Repository,What it does,Model,Connect"
+    chrome.eval("(() => { const s = document.querySelector('.wizard-step select'); s.value = 'bugzilla'; s.dispatchEvent(new Event('change', {bubbles: true})); })()")
+    assert steps() == "Repository,What it does,Needinfo,Model,Connect"
+    fill("input[placeholder='owner/name, group/project or Bugzilla product']", "Fedora")
+    fill("input[placeholder='git.example.org']", "https://bugzilla.example.org")
+    chrome.eval(submit)
+    chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'What it does'")
+    chrome.eval(submit)
+    chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'Needinfo'")
+    chrome.eval(submit)
+    chrome.eval(submit)
+    chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'Connect'")
+    chrome.eval(submit)
+    chrome.wait_for("location.hash.startsWith('#/projects/') && location.hash !== '#/projects/new'")
+    made = next(x for x in web.req("GET", "/api/projects")[1]["items"] if x["repo"] == "Fedora")
+    pol = web.req("GET", f"/api/projects/{made['id']}")[1]["policy"]
+    assert made["forge"] == "bugzilla" and pol["ask_missing_info"] and pol["needinfo_flag"]
+    assert (pol["needinfo_remind_days"], pol["needinfo_close_days"]) == (7, 7)
+
+
 def test_add_user_and_channel_wizards(web: Harness, chrome: CDP) -> None:  # noqa: F811
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
