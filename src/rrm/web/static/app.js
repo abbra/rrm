@@ -922,20 +922,11 @@ const POLICY_SECTIONS = [
     ['track_replies', 'bool', 'Learn from author replies', 'A comment by the pull request author that says fixed or won\'t fix updates the review memory (GitHub and Forgejo).'],
     ['link_prs_to_issues', 'bool', 'Link related PRs on issues', 'A triaged issue gets a note naming reviewed pull requests that say they fix it or whose wording is close to it.'],
     ['pr_label_rules', 'list', 'PR label rules', 'Comma-separated rules label:glob|glob, e.g. area/docs:docs/*, area/auth:src/auth/*. A PR touching a matching file gets the label when its review is published (GitHub, GitLab, Forgejo).'],
-    ['second_model', 'text', 'Second-opinion model', 'Name of another model on the same provider. Each PR is reviewed twice; only findings both reviews report in the same file and category are kept, the verdict is the milder one, and a disagreement holds the item for manual review. Doubles LLM cost.'],
-    ['lenses', 'list', 'Review lenses', 'Comma-separated: correctness, security, tests, api-compat, performance, maintainability, or the name of a skill installed on the server (--skills-dir). Each reviews the PR from its angle (one model run per lens, one after the other) and the results are merged. Empty: one general review.'],
-    ['lens_models', 'lines', 'Lens models', 'One per line, lens: model. That lens runs on the named model (same provider and key as the project) instead of the project\'s; the lens must be in the list above.'],
-    ['synthesis_model', 'text', 'Merge and summary model', 'Model for the merge and summary calls; empty: the project\'s model.'],
-    ['lens_synthesis', 'bool', 'Merge and summarise lens results', 'With lenses: the model groups findings that describe the same defect and writes the summary and the order (two more calls). It cannot add, change or drop findings.'],
-    ['lens_preflight', 'lines', 'Lens preflight scripts', 'One per line, skill: script [args]. The script of that skill runs before the lens reviews and its output is given to the model as fact. Slow scripts hold the review back.'],
     ['suggested_changes', 'bool', 'Suggested changes', 'Ask for one-click ```suggestion fixes on line comments (applied by GitHub and GitLab; Forgejo shows them as code).'],
     ['repo_context', 'bool', 'Repository context', 'Also show the model the changed files as they are at the PR head, and likely test files (REST forges only; costs extra API requests and tokens).'],
     ['repo_context_bytes', 'int', 'Repository context size (characters)', 'Upper bound for the file text added to each review.'],
     ['sla_hours', 'int', 'Decision SLA (hours)', 'A result still pending after this long raises an sla_breach notification, once. 0: off.'],
     ['daily_llm_calls', 'optint', 'Daily LLM calls', 'Calls per UTC day; then reviews and triage wait until midnight. Blank: unlimited.'],
-    ['llm_price_in', 'money', 'Price per million input tokens', 'In your own currency unit; 0 = unpriced. Used to show spend and to enforce the daily cost limit.'],
-    ['llm_price_out', 'money', 'Price per million output tokens', 'Same unit as the input price.'],
-    ['llm_prices', 'lines', 'Prices of other models', 'One per line, model: input output (per million tokens). For lens, merge and second-opinion models that cost differently from the two prices above.'],
     ['daily_llm_cost', 'optmoney', 'Daily LLM spend limit', 'Checked before each call, from the prices above. Blank: unlimited.'],
     ['daily_llm_tokens', 'optint', 'Daily LLM tokens', 'Input plus output tokens per UTC day (as reported by the provider; checked before each call). Blank: unlimited.'],
     ['auto_publish_max_findings', 'optint', 'Auto-publish max findings', 'PR reviews with more findings than this wait for approval. Empty: no limit.'],
@@ -992,6 +983,19 @@ const setp = (o, path, v) => {
   const last = ks.pop();
   ks.reduce((x, k) => (x[k] ??= {}), o)[last] = v;
 };
+
+// Model options: shown on the Model step of the project editor instead of in a policy section.
+const MODEL_FIELDS = [
+  ['second_model', 'line', 'Second-opinion model', 'Name of another model on the same provider. Each PR is reviewed twice; only findings both reviews report in the same file and category are kept, the verdict is the milder one, and a disagreement holds the item for manual review. Doubles LLM cost.'],
+  ['lenses', 'list', 'Review lenses', 'Comma-separated: correctness, security, tests, api-compat, performance, maintainability, or the name of a skill installed on the server (--skills-dir). Each reviews the PR from its angle (one model run per lens, several at a time) and the results are merged. Empty: one general review.'],
+  ['lens_models', 'lines', 'Lens models', 'One per line, lens: model. That lens runs on the named model (same provider and key as the project) instead of the project\'s; the lens must be in the list above.'],
+  ['synthesis_model', 'line', 'Merge and summary model', 'Model for the merge and summary calls; empty: the project\'s model.'],
+  ['lens_synthesis', 'bool', 'Merge and summarise lens results', 'With lenses: the model groups findings that describe the same defect and writes the summary and the order (two more calls). It cannot add, change or drop findings.'],
+  ['lens_preflight', 'lines', 'Lens preflight scripts', 'One per line, skill: script [args]. The script of that skill runs before the lens reviews and its output is given to the model as fact. Slow scripts hold the review back.'],
+  ['llm_price_in', 'money', 'Price per million input tokens', 'In your own currency unit; 0 = unpriced. Used to show spend and to enforce the daily cost limit.'],
+  ['llm_price_out', 'money', 'Price per million output tokens', 'Same unit as the input price.'],
+  ['llm_prices', 'lines', 'Prices of other models', 'One per line, model: input output (per million tokens). For lens, merge and second-opinion models that cost differently from the two prices above.'],
+];
 
 // Bugzilla needinfo options: shown on their own wizard step instead of in a policy section.
 const NEEDINFO_FIELDS = [
@@ -1057,12 +1061,13 @@ function policyEditor(policy) {
   const node = h('div', null, POLICY_SECTIONS.map(([title, fields]) =>
     h('details', { class: 'policy-section' }, h('summary', null, title), h('div', { class: 'fields' }, fields.map(make)))));
   const needinfo = h('div', { class: 'fields' }, NEEDINFO_FIELDS.map(make));
+  const model = h('div', { class: 'fields' }, MODEL_FIELDS.map(make));
   const read = () => {
     const out = structuredClone(policy);
     for (const [path, fn] of readers) setp(out, path, fn());
     return out;
   };
-  return { node, needinfo, read };
+  return { node, needinfo, model, read };
 }
 
 // Follows next_after until the server has replayed every page; returns the summed counters.
@@ -1400,7 +1405,10 @@ async function viewProject(id) {
       field('Provider', c.provider, 'heuristic needs no model or key.'),
       when_(llm, h('div', { class: 'fields' },
         field('Model', c.model), field('Base URL', c.baseUrl, 'Override for self-hosted endpoints (e.g. Ollama).'),
-        when_(() => c.provider.value !== 'ollama', field(p.llm?.has_api_key ? 'API key (set)' : 'API key', c.apiKey))))] },
+        when_(() => c.provider.value !== 'ollama', field(p.llm?.has_api_key ? 'API key (set)' : 'API key', c.apiKey)))),
+      h('h4', null, 'Lenses, second opinion and prices'),
+      h('p', { class: 'muted' }, 'Optional. Split a review into lenses, give lenses their own models, and price the models you use.'),
+      policy.model] },
     { title: 'Webhook', ok: () => c.secret.value.length >= 8, body: [
       h('p', null, 'URL: ', urlOut, ' ', btn('Copy', () => copy(urlOut.textContent), 'small')),
       when_(() => c.split.checked, h('p', null, 'Issue forge URL: ', issueUrl, ' ', btn('Copy', () => copy(issueUrl.textContent), 'small'),
