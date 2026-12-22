@@ -4141,3 +4141,33 @@ def test_lens_models_are_validated_and_requested_per_lens(web: Harness, monkeypa
     web.drain()
     assert "big-model" in models and models.count("") >= 1 and (models.count("small-model") == 1)
 
+
+def test_per_model_prices_drive_cost_budget_usage_and_metrics(web: Harness) -> None:
+    from rrm.web.budget import BudgetExceeded, check, cost, price
+    from rrm.web.policy import normalize_policy
+
+    for bad in (["big"], ["big: 1"], ["big: x y"], ["big: -1 2"], [f"m{i}: 1 1" for i in range(51)]):
+        with pytest.raises(ValueError):
+            normalize_policy({"llm_prices": bad})
+    assert normalize_policy({"llm_prices": ["llama3:8b:  1   2 "]})["llm_prices"] == ["llama3:8b: 1 2"]
+
+    p = make_project(web, llm_price_in=1.0, llm_price_out=2.0, llm_prices=["big: 10 50", "llama3:8b: 0 0"], daily_llm_cost=5.0)
+    pol = p["policy"]
+    assert price(pol, "big") == (10.0, 50.0) and price(pol, "llama3:8b") == (0.0, 0.0) and price(pol, "other") == (1.0, 2.0)
+    assert cost(pol, 1_000_000, 100_000, [("big", 1_000_000, 100_000)]) == pytest.approx(15.0)  # all of it at the big model's price
+    assert cost(pol, 1_000_000, 0, [("big", 400_000, 0)]) == pytest.approx(4.6)  # the untracked rest at the default price
+
+    web.db.usage_add(p["id"], 200_000, 20_000, model="small")  # 0.2 + 0.04
+    web.db.usage_add(p["id"], 100_000, 10_000, model="big")  # 1.0 + 0.5
+    web.db.usage_add(p["id"], 500_000, 500_000, model="llama3:8b")  # free
+    check(web.db, p)  # 1.74 so far
+    s, use = web.req("GET", f"/api/projects/{p['id']}/usage")
+    assert s == 200 and use["priced"] and use["today"]["cost"] == pytest.approx(1.74) and use["history"][0]["cost"] == use["today"]["cost"]
+    from rrm.web.metrics import render
+    assert f'rrm_llm_cost_today{{project="{p["slug"]}"}} 1.74' in render(web.db, web.app.webhook_counts)
+    web.db.usage_add(p["id"], 100_000, 60_000, model="big")  # 1.0 + 3.0 more: 5.74
+    with pytest.raises(BudgetExceeded):
+        check(web.db, p)
+    assert web.req("PUT", f"/api/projects/{p['id']}", {"policy": {"llm_price_in": 0, "llm_price_out": 0, "llm_prices": ["big: 1 1"]}})[0] == 200
+    assert web.req("GET", f"/api/projects/{p['id']}/usage")[1]["priced"]  # only a per-model price set: still priced
+
