@@ -817,11 +817,6 @@ const POLICY_SECTIONS = [
     ['label_vocabulary', 'list', 'Label vocabulary', 'Comma-separated labels the model may suggest (e.g. bug, feature, docs). Empty: any.'],
     ['ask_missing_info', 'bool', 'Ask for missing information', 'Bug reports lacking version, steps or logs get a comment asking for them.'],
     ['needs_info_label', 'text', 'Needs-info label', 'Label added with that comment (empty for none).'],
-    ['needinfo_remind_days', 'int', 'Needinfo reminder after (days)', 'Bugzilla: a reporter who has not answered the needinfo request after this many days gets a reminder in the review queue (checked hourly). Needs the needinfo flag. 0 disables.'],
-    ['needinfo_remind_message', 'text', 'Reminder text', '{days} is replaced by the days since the request.'],
-    ['needinfo_close_days', 'int', 'Needinfo close after (days)', 'Bugzilla: propose closing as INCOMPLETE this many days after the reminder was published, if still unanswered. 0 disables.'],
-    ['needinfo_close_message', 'text', 'Needinfo closing message', '{days} is replaced by the days since the reminder.'],
-    ['needinfo_flag', 'bool', 'Bugzilla needinfo flag', 'Bugzilla only: also request the missing information through a needinfo flag on the reporter, so it shows in their dashboard. Bugzilla clears it when they comment.'],
     ['path_rules', 'text', 'Per-path rules', 'One rule per line, glob: guideline, e.g. docs/*: only check spelling. Added to the prompt when a changed file matches.'],
     ['review_guidelines', 'text', 'Review guidelines', 'Project rules added to the reviewer prompt (house style, what to focus on). Up to 4000 characters.'],
     ['ignore_patterns', 'list', 'Ignored finding patterns', 'Comma-separated pattern keys (e.g. missing-tests) that are never reported.'],
@@ -865,6 +860,15 @@ const setp = (o, path, v) => {
   const last = ks.pop();
   ks.reduce((x, k) => (x[k] ??= {}), o)[last] = v;
 };
+
+// Bugzilla needinfo options: shown on their own wizard step instead of in a policy section.
+const NEEDINFO_FIELDS = [
+  ['needinfo_flag', 'bool', 'Bugzilla needinfo flag', 'Bugzilla only: also request the missing information through a needinfo flag on the reporter, so it shows in their dashboard. Bugzilla clears it when they comment.'],
+  ['needinfo_remind_days', 'int', 'Needinfo reminder after (days)', 'Bugzilla: a reporter who has not answered the needinfo request after this many days gets a reminder in the review queue (checked hourly). Needs the needinfo flag. 0 disables.'],
+  ['needinfo_remind_message', 'text', 'Reminder text', '{days} is replaced by the days since the request.'],
+  ['needinfo_close_days', 'int', 'Needinfo close after (days)', 'Bugzilla: propose closing as INCOMPLETE this many days after the reminder was published, if still unanswered. 0 disables.'],
+  ['needinfo_close_message', 'text', 'Needinfo closing message', '{days} is replaced by the days since the reminder.'],
+];
 
 function policyEditor(policy) {
   const readers = [];
@@ -917,12 +921,13 @@ function policyEditor(policy) {
   };
   const node = h('div', null, POLICY_SECTIONS.map(([title, fields]) =>
     h('details', { class: 'policy-section' }, h('summary', null, title), h('div', { class: 'fields' }, fields.map(make)))));
+  const needinfo = h('div', { class: 'fields' }, NEEDINFO_FIELDS.map(make));
   const read = () => {
     const out = structuredClone(policy);
     for (const [path, fn] of readers) setp(out, path, fn());
     return out;
   };
-  return { node, read };
+  return { node, needinfo, read };
 }
 
 // Follows next_after until the server has replayed every page; returns the summed counters.
@@ -1241,6 +1246,9 @@ async function viewProject(id) {
       when_(() => c.split.checked, h('div', { class: 'fields' }, field('Forge', c.tForge), field('Repository', c.tRepo, 'owner/name, group/project or the Bugzilla product.'),
         field('Host', c.tHost), field(tr?.has_token ? 'Token (set)' : 'Token', c.tToken, 'Separate credentials for the issue forge.')))] },
     { title: 'Behaviour', ok: () => true, body: [h('p', { class: 'muted' }, 'Open a section to change its rules.'), policy.node] },
+    { title: 'Needinfo', skip: () => ![c.forge.value, c.split.checked ? c.tForge.value : ''].includes('bugzilla'), ok: () => true, body: [
+      h('p', { class: 'muted' }, 'Asking reporters for missing information is switched on under Behaviour, Issue triage. These options apply to the Bugzilla needinfo flag it can set.'),
+      policy.needinfo] },
     { title: 'Model', ok: () => true, body: [
       field('Provider', c.provider, 'heuristic needs no model or key.'),
       when_(llm, h('div', { class: 'fields' },
