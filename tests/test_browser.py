@@ -333,3 +333,30 @@ def test_tables_fit_a_phone(web: Harness, chrome: CDP) -> None:  # noqa: F811
         assert chrome.eval("document.documentElement.scrollWidth <= innerWidth"), route
         assert chrome.eval("[...document.querySelectorAll('.table-wrap')].every((t) => t.classList.contains('stack'))"), route
     assert chrome.eval("document.querySelectorAll('.stack td[data-label=Received]').length === 1")
+
+
+def test_edit_wizard_shows_the_needinfo_step_for_bugzilla_projects(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    bz = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": "https://bugzilla.example.org"})[1]
+    gh = web.req("POST", "/api/projects", {"slug": "gh", "name": "GH", "forge": "github", "repo": "o/r"})[1]
+    steps = "[...document.querySelectorAll('.stepper li')].map((l) => l.innerText).join()"
+    chrome.call("Page.navigate", url=f"{web.base}/#/projects/{gh['id']}")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('form.wizard') !== null")
+    assert "Needinfo" not in chrome.eval(steps)
+    chrome.call("Page.navigate", url=f"{web.base}/#/projects/{bz['id']}")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('form.wizard') !== null")
+    assert chrome.eval(steps) == "Repository,Access,Issues,Behaviour,Needinfo,Model,Webhook"
+    chrome.eval("[...document.querySelectorAll('.stepper a')].find((a) => a.textContent === 'Needinfo').click()")
+    chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'Needinfo'")
+    chrome.eval("(() => { const b = [...document.querySelectorAll('.wizard-step:not([hidden]) input[type=checkbox]')][0]; b.click(); })()")
+    chrome.eval("document.querySelector('form.wizard button[type=submit]').click()")
+    for _ in range(40):
+        if web.req("GET", f"/api/projects/{bz['id']}")[1]["policy"]["needinfo_flag"]:
+            break
+        time.sleep(0.1)
+    assert web.req("GET", f"/api/projects/{bz['id']}")[1]["policy"]["needinfo_flag"]
