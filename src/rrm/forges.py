@@ -234,6 +234,10 @@ class ForgeAdapter:
     def request_reviewers(self, pr_id: str, handles: list[str]) -> dict[str, Any]:
         raise ForgeUnsupported(f"{type(self).__name__} cannot request reviewers")
 
+    def request_info(self, issue_id: str, who: str) -> dict[str, Any]:
+        """Ask `who` for more information through the tracker's own mechanism (Bugzilla: a needinfo flag)."""
+        raise ForgeUnsupported(f"{type(self).__name__} has no needinfo flag")
+
     # Webhook registration (REST only). Subclasses give the endpoint, the request body and the update verb.
     hook_update_method = "PATCH"
 
@@ -1237,6 +1241,15 @@ class BugzillaForgeAdapter(ForgeAdapter):
             if len(batch) < per_page:
                 break
         return [self.issue_item(b, self._description(b["id"]), classifier) for b in bugs[:limit]]
+
+    def request_info(self, issue_id: str, who: str) -> dict[str, Any]:
+        """Set `needinfo?` on `who`, unless that person already has an open request on the bug."""
+        bugs = _http_json(self._issue_api(issue_id) + "?include_fields=flags", self._api_headers()).get("bugs") or []
+        if any(f.get("name") == "needinfo" and f.get("status") == "?" and f.get("requestee") == who for f in (bugs[0].get("flags") or [] if bugs else [])):
+            return {"forge": "bugzilla", "issue_id": issue_id, "skipped": "needinfo already requested"}
+        _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT",
+                   payload={"flags": [{"name": "needinfo", "status": "?", "requestee": who, "new": True}]})
+        return {"forge": "bugzilla", "via": "rest", "issue_id": issue_id, "needinfo": who}
 
     def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
         return []  # no pull requests; lets polling cover the issues

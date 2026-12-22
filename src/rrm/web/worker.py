@@ -696,7 +696,7 @@ class Worker:
         if prio and prio not in labels:
             labels.append(prio)
         tripwires = injection.scan(item.title, item.body)
-        close = False
+        close = needinfo = False
         if res.is_duplicate:
             body = triage_comment(res, dup_title) + pr_note
             if policy["duplicate_action"] in ("comment_label", "comment_close"):
@@ -706,6 +706,7 @@ class Worker:
             body = triage_comment(res, "") + pr_note
             if res.missing_info and policy["needs_info_label"]:
                 labels.append(policy["needs_info_label"])
+            needinfo = bool(res.missing_info and policy["needinfo_flag"] and issue_view(project)["forge"] == "bugzilla" and item.author)
         elif labels or pr_note:
             body = pr_note.strip()
         else:
@@ -715,7 +716,8 @@ class Worker:
             confidence=res.confidence, body=body, title=item.title, url=item.url, labels=labels, close=close,
             duplicate_of=res.duplicate_of if res.is_duplicate else "",
             detail={"summary": res.summary, "reasoning": res.reasoning, "candidates": res.candidates,
-                    "suggested_labels": res.suggested_labels, "missing_info": res.missing_info, "injection": tripwires, "related_prs": related_prs},
+                    "suggested_labels": res.suggested_labels, "missing_info": res.missing_info, "injection": tripwires, "related_prs": related_prs,
+                    **({"needinfo": item.author} if needinfo else {})},
             auto=should_auto_publish(policy, "issue_triage", confidence=res.confidence, is_duplicate=res.is_duplicate) and not tripwires,
         )
         return ""
@@ -787,6 +789,13 @@ class Worker:
                     if item["body"].strip() and "comment" not in done:
                         result["comment"] = adapter.post_issue_comment(ref, item["body"])
                         done.append("comment")
+                    who = (item["detail"] or {}).get("needinfo")
+                    if who and "needinfo" not in done:
+                        try:
+                            result["needinfo"] = adapter.request_info(ref, who)
+                        except Exception as exc:  # the comment already asks; a flag the tracker refuses is not worth a retry loop
+                            result["needinfo_error"] = f"{type(exc).__name__}: {exc}"
+                        done.append("needinfo")
                     if item["labels"] and "labels" not in done:
                         result["labels"] = adapter.add_issue_labels(ref, item["labels"])
                         done.append("labels")

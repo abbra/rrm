@@ -73,6 +73,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "label_vocabulary": [],  # non-empty: model-suggested labels must come from this list
     "ask_missing_info": False,  # ask reporters for what a bug report lacks
     "needs_info_label": "needs-info",
+    "needinfo_flag": False,  # Bugzilla: also set the needinfo flag on the reporter when information is missing
     "labels_from_history": False,
     "comment_on_non_duplicates": False,
     "dry_run": False,
@@ -90,7 +91,7 @@ DEFAULT_POLICY: dict[str, Any] = {
 }
 
 _BOOLS = ("review_prs", "review_on_update", "triage_issues", "skip_draft_prs", "triage_labels", "labels_from_history",
-          "comment_on_non_duplicates", "dry_run", "pr_memory", "assign_reviewers", "check_linked_issues", "require_linked_issue", "ci_context", "patch_hygiene", "require_signoff", "incremental_review", "inline_comments", "chunk_large_diffs", "review_commands", "ask_missing_info", "repo_context", "suggested_changes", "link_prs_to_issues", "track_replies")
+          "comment_on_non_duplicates", "dry_run", "pr_memory", "assign_reviewers", "check_linked_issues", "require_linked_issue", "ci_context", "patch_hygiene", "require_signoff", "incremental_review", "inline_comments", "chunk_large_diffs", "review_commands", "ask_missing_info", "needinfo_flag", "repo_context", "suggested_changes", "link_prs_to_issues", "track_replies")
 _ENUMS = {
     "review_mode": ("context", "tools", "hybrid"),
     "duplicate_action": ("comment", "comment_label", "comment_close"),

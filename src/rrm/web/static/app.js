@@ -758,7 +758,7 @@ const DEFAULT_POLICY = {
   allowed_verdicts: [...VERDICTS], auto_publish_verdicts: ['approve'],
   duplicate_threshold: 0.85, auto_publish_min_confidence: 0.8, auto_close_min_confidence: 0.97, skip_paths: [], manual_paths: [], suggest_reviewers: 0, pr_memory: true, mail_reply_cc: [], assign_reviewers: false, cross_project_duplicates: [], suppress_after_dismissals: 0, check_linked_issues: false, require_linked_issue: false, ci_context: false, patch_hygiene: false, require_signoff: false, incremental_review: false, inline_comments: true, review_commands: true, review_guidelines: '', path_rules: '', ignore_patterns: [], min_severity: 'info', chunk_large_diffs: true, auto_publish_max_findings: null, daily_llm_calls: null, daily_llm_tokens: null, sla_hours: 0, repo_context: false, suggested_changes: false, second_model: '', pr_label_rules: [], link_prs_to_issues: false, track_replies: false, digest: 'off', approvals_required: 1, close_approvals_required: 1, assign_to: [], escalate_to: [], escalate_after_hours: 0, repo_context_bytes: 24000, llm_price_in: 0, llm_price_out: 0, daily_llm_cost: null,
   duplicate_action: 'comment', duplicate_label: 'duplicate',
-  triage_labels: true, label_vocabulary: [], ask_missing_info: false, needs_info_label: 'needs-info', labels_from_history: false, comment_on_non_duplicates: false, dry_run: false,
+  triage_labels: true, label_vocabulary: [], ask_missing_info: false, needs_info_label: 'needs-info', needinfo_flag: false, labels_from_history: false, comment_on_non_duplicates: false, dry_run: false,
   poll_minutes: 0, sync_hours: 0, stale_days: 0, stale_message: 'This issue has had no activity for {days} days. Is it still relevant?', stale_label: 'stale', stale_close_days: 0, stale_close_message: 'Closing this issue after {days} days without activity. Feel free to reopen it if it is still relevant.', spam_action: 'off', spam_label: 'spam', priority_rules: [],
   retention_days: null,
 };
@@ -817,6 +817,7 @@ const POLICY_SECTIONS = [
     ['label_vocabulary', 'list', 'Label vocabulary', 'Comma-separated labels the model may suggest (e.g. bug, feature, docs). Empty: any.'],
     ['ask_missing_info', 'bool', 'Ask for missing information', 'Bug reports lacking version, steps or logs get a comment asking for them.'],
     ['needs_info_label', 'text', 'Needs-info label', 'Label added with that comment (empty for none).'],
+    ['needinfo_flag', 'bool', 'Bugzilla needinfo flag', 'Bugzilla only: also request the missing information through a needinfo flag on the reporter, so it shows in their dashboard. Bugzilla clears it when they comment.'],
     ['path_rules', 'text', 'Per-path rules', 'One rule per line, glob: guideline, e.g. docs/*: only check spelling. Added to the prompt when a changed file matches.'],
     ['review_guidelines', 'text', 'Review guidelines', 'Project rules added to the reviewer prompt (house style, what to focus on). Up to 4000 characters.'],
     ['ignore_patterns', 'list', 'Ignored finding patterns', 'Comma-separated pattern keys (e.g. missing-tests) that are never reported.'],
