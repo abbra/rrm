@@ -1149,18 +1149,19 @@ async function viewProjects(q, args) {
 function presetsPanel() {
   const out = h('div');
   const admin = state.session.role === 'admin';
+  const blank = { id: null, name: '', description: '', llm: { provider: 'heuristic', model: '', base_url: '' }, policy: {} };
   const editForm = (p) => {
     const pe = policyEditor({ ...DEFAULT_POLICY, ...p.policy });
     const c = { name: inp('text', p.name, { maxlength: 60 }), desc: inp('text', p.description, { maxlength: 200 }), provider: sel(PROVIDERS, p.llm.provider),
       model: inp('text', p.llm.model), baseUrl: inp('text', p.llm.base_url, { placeholder: 'provider default' }) };
-    return h('div', { class: 'panel' }, h('h3', null, `Edit preset ${p.name}`),
+    return h('div', { class: 'panel' }, h('h3', null, p.id ? `Edit preset ${p.name}` : 'New preset'),
       h('div', { class: 'fields' }, field('Name', c.name, 'Renaming does not change projects that used the preset.'), field('Description', c.desc),
         field('Provider', c.provider), field('Model', c.model), field('Base URL', c.baseUrl)),
       pe.model,
       h('div', { class: 'row' },
         btn('Save preset', async () => {
           const pol = pe.read();
-          await api('PUT', `/api/presets/${p.id}`, { name: c.name.value.trim(), description: c.desc.value.trim(),
+          await api(p.id ? 'PUT' : 'POST', p.id ? `/api/presets/${p.id}` : '/api/presets', { name: c.name.value.trim(), description: c.desc.value.trim(),
             llm: { provider: c.provider.value, model: c.model.value.trim(), base_url: c.baseUrl.value.trim() }, policy: Object.fromEntries(MODEL_FIELDS.map(([k]) => [k, pol[k]])) });
           toast('Preset saved', 'ok');
           await paint();
@@ -1177,6 +1178,7 @@ function presetsPanel() {
   };
   paint().catch(() => out.replaceChildren(h('p', { class: 'error' }, 'Could not load presets.')));
   const share = admin && h('div', { class: 'row' },
+    btn('New preset', () => out.replaceChildren(editForm(blank)), 'small primary'),
     h('a', { class: 'btn small', href: '/api/presets/export', download: '' }, 'Export presets'),
     importButton('Import presets…', async (presets) => {
       const overwrite = confirm('Replace presets that already have the same name?\nOK: replace them. Cancel: keep them and import only the new ones.');
