@@ -89,7 +89,8 @@ def serve(data_dir: str | Path, *, host: str, port: int, public_url: str = "", w
     worker.start(workers)
     if app.setup_token:
         print(f"rrm web: no users yet. Open the UI and use setup token: {app.setup_token}", file=sys.stderr, flush=True)
-    print(f"rrm web: listening on http{"s" if tls_cert else ""}://{host}:{server.server_address[1]} (state in {root})", file=sys.stderr, flush=True)
+    scheme = "https" if tls_cert else "http"
+    print(f"rrm web: listening on {scheme}://{host}:{server.server_address[1]} (state in {root})", file=sys.stderr, flush=True)
     # As a container's PID 1 SIGTERM has no default action, so turn it into the same clean shutdown as Ctrl-C.
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     try:
