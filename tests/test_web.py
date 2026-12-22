@@ -3645,3 +3645,33 @@ def test_split_project_reads_issues_from_the_tracker_and_keeps_prs_on_the_pr_for
         assert ("POST", "/rest/bug/12/comment", "bz-key") in sent  # published with the tracker's credentials
     finally:
         mock.srv.shutdown()
+
+
+def test_bugzilla_needinfo_flag_is_set_on_the_reporter_once(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_forges_rest import MockForge
+
+    monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
+    mock = MockForge()
+    try:
+        bug = {"id": 5, "summary": "Crash when saving", "status": "NEW", "resolution": "", "creator": "bob@example.org", "keywords": [],
+               "whiteboard": "", "creation_time": "2026-01-01T00:00:00Z", "last_change_time": "2026-01-01T00:00:00Z"}
+        mock.responses.update({("GET", "/rest/bug/5"): {"bugs": [bug]},
+                               ("GET", "/rest/bug/5/comment"): {"bugs": {"5": {"comments": [{"count": 0, "text": "It crashed."}]}}},
+                               ("POST", "/rest/bug/5/comment"): {"id": 1}, ("PUT", "/rest/bug/5"): {"bugs": []}})
+        s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url,
+                                                  "token": "key", "policy": {"ask_missing_info": True, "needinfo_flag": True}})
+        assert s == 200, p
+        hook = {"event": {"action": "create"}, "bug": {"id": 5, "summary": "Crash when saving", "product": "Fedora"}}
+        assert web.req("POST", "/hooks/bz", raw=json.dumps(hook).encode(), csrf=False, headers={"X-Webhook-Token": p["webhook_secret"]})[0] == 200
+        web.drain()
+        item = web.db.q("SELECT * FROM outbox")[0]
+        assert json.loads(item["detail_json"])["needinfo"] == "bob@example.org"
+        assert web.req("POST", f"/api/outbox/{item['id']}/approve", {})[0] == 200
+        web.drain()
+        puts = [r["json"] for r in mock.requests if r["method"] == "PUT"]
+        assert {"flags": [{"name": "needinfo", "status": "?", "requestee": "bob@example.org", "new": True}]} in puts
+        mock.responses[("GET", "/rest/bug/5")] = {"bugs": [{"flags": [{"name": "needinfo", "status": "?", "requestee": "bob@example.org"}]}]}
+        assert "skipped" in _REAL_PROJECT_ADAPTER(web.db.get_project(p["id"])).request_info("5", "bob@example.org")  # no second flag
+        assert len([r for r in mock.requests if r["method"] == "PUT"]) == len(puts)
+    finally:
+        mock.srv.shutdown()
