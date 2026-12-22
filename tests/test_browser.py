@@ -415,5 +415,6 @@ def test_needinfo_dashboard_has_project_reporter_and_state_filters(web: Harness,
     assert chrome.eval("[...document.querySelectorAll('button')].some((b) => b.textContent === 'Send reminder to selected')")
     assert chrome.eval("[...document.querySelectorAll('button')].some((b) => b.textContent === 'Reassign selected…')")
     assert chrome.eval("[...document.querySelectorAll('button')].some((b) => b.textContent === 'Set reminder message…')")
+    assert chrome.eval("[...document.querySelectorAll('button')].some((b) => b.textContent === 'Snooze selected…')")
     assert chrome.eval("[...document.querySelectorAll('button')].some((b) => b.textContent === 'Close selected as incomplete')")
     assert chrome.eval("[...document.querySelectorAll('button')].some((b) => b.textContent === 'Drop pending reminders')")

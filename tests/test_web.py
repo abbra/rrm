@@ -3797,7 +3797,15 @@ def test_bugzilla_unanswered_needinfo_gets_a_reminder_then_an_incomplete_close(w
         _login_as_existing(web, "admin")
         assert web.worker.remind_needinfo() == 0  # too early
         web.db.x("UPDATE outbox SET published_at=? WHERE id=?", (ago(8), asked))
+        snooze = lambda body: web.req("POST", "/api/needinfo/snooze", {"items": [{"project_id": p["id"], "ref": "5"}, {"project_id": p["id"], "ref": "99"}], **body})  # noqa: E731
+        assert snooze({"days": 366})[0] == 400 and snooze({"days": "3"})[0] == 400 and snooze({"days": True})[0] == 400
+        assert snooze({"days": 3})[1] == {"updated": 1, "skipped": 1}
+        assert web.worker.remind_needinfo() == 0  # snoozed although overdue
+        assert web.req("GET", "/api/needinfo")[1]["items"][0]["snoozed_until"][:10] == (datetime.now(timezone.utc) + timedelta(days=3)).date().isoformat()
+        assert snooze({"days": 0})[1]["updated"] == 1 and web.req("GET", "/api/needinfo")[1]["items"][0]["snoozed_until"] == ""
+        web.db.x("UPDATE outbox SET detail_json=json_set(detail_json, '$.snooze_until', ?) WHERE id=?", (ago(1), asked))  # an elapsed snooze no longer holds it back
         assert web.worker.remind_needinfo() == 1 and web.worker.remind_needinfo() == 0  # one reminder per request
+        assert any(a["action"] == "needinfo_snooze" for a in web.req("GET", "/api/audit")[1]["items"])
         reminder = web.db.q("SELECT id, status FROM outbox WHERE verdict='needinfo_reminder'")[0]
         assert reminder["status"] == "pending"
         assert stages() == [("5", "bob@example.org", "reminder queued")]
