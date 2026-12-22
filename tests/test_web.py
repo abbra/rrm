@@ -4171,3 +4171,27 @@ def test_per_model_prices_drive_cost_budget_usage_and_metrics(web: Harness) -> N
     assert web.req("PUT", f"/api/projects/{p['id']}", {"policy": {"llm_price_in": 0, "llm_price_out": 0, "llm_prices": ["big: 1 1"]}})[0] == 200
     assert web.req("GET", f"/api/projects/{p['id']}/usage")[1]["priced"]  # only a per-model price set: still priced
 
+
+def test_model_presets_are_validated_saved_by_name_and_admin_only(web: Harness) -> None:
+    good = {"name": "Careful", "description": "Opus on security", "llm": {"provider": "anthropic", "model": "big", "base_url": ""},
+            "policy": {"lenses": ["security", "tests"], "lens_models": ["security: big"], "synthesis_model": "small", "llm_prices": ["big: 10 50"], "llm_price_in": 3}}
+    s, saved = web.req("POST", "/api/presets", good)
+    assert s == 200 and saved["policy"]["lens_models"] == ["security: big"] and saved["llm"]["model"] == "big"
+    s, again = web.req("POST", "/api/presets", {**good, "description": "changed", "llm": {"provider": "openai"}, "policy": {}})  # same name: replaced
+    assert s == 200 and again["id"] == saved["id"] and again["description"] == "changed" and again["policy"] == {}
+    assert [p["name"] for p in web.req("GET", "/api/presets")[1]["items"]] == ["Careful"]
+    for bad in ({**good, "name": " "}, {**good, "llm": {"provider": "nope"}}, {**good, "llm": {"api_key": "sk-1"}},  # a preset never holds a key
+                {**good, "policy": {"review_prs": False}},  # only model-related keys
+                {**good, "policy": {"lens_models": ["security: big"]}},  # a lens model for a lens that is not listed
+                {**good, "name": "x" * 61}, {**good, "policy": {"llm_prices": ["big"]}}):
+        assert web.req("POST", "/api/presets", bad)[0] == 400, bad
+    actions = [r["action"] for r in web.db.q("SELECT action FROM audit")]
+    assert actions.count("preset_save") == 2
+
+    _login_as(web, "viewer1", "viewer")
+    assert web.req("GET", "/api/presets")[0] == 200  # everyone can start from a preset
+    assert web.req("POST", "/api/presets", good)[0] == 403 and web.req("DELETE", f"/api/presets/{saved['id']}")[0] == 403
+    _login_as_existing(web, "admin")
+    assert web.req("DELETE", f"/api/presets/{saved['id']}")[0] == 200 and web.req("DELETE", f"/api/presets/{saved['id']}")[0] == 404
+    assert web.req("GET", "/api/presets")[1]["items"] == [] and "preset_delete" in [r["action"] for r in web.db.q("SELECT action FROM audit")]
+

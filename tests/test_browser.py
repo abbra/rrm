@@ -209,6 +209,46 @@ def test_new_project_wizard_saves_its_lens_and_price_fields_in_the_policy(web: H
     assert pol["lens_synthesis"] is True and pol["publish"] == {"pr_review": "manual", "issue_triage": "manual"}  # the rest keeps the wizard's choices
 
 
+def test_wizard_starts_from_a_preset_and_saves_one(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    web.app.setup_token = ""
+    web.db.save_preset({"name": "Careful", "description": "two lenses", "llm": {"provider": "ollama", "model": "llama3:8b", "base_url": "http://gpu:11434"},
+                        "policy": {"lenses": ["security", "tests"], "lens_models": ["tests: small"], "llm_prices": ["small: 1 2"], "lens_synthesis": False,
+                                   "synthesis_model": "small", "llm_price_in": 3}})
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/projects/new")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('form.wizard') !== null")
+    next_ = lambda: chrome.eval("document.querySelector('form.wizard button[type=submit]').click()")  # noqa: E731
+    set_ = lambda sel, v: chrome.eval(f"(() => {{ const e = {sel}; e.value = {json.dumps(v)}; "  # noqa: E731
+                                      "e.dispatchEvent(new Event('input', {bubbles: true})); e.dispatchEvent(new Event('change', {bubbles: true})); })()")
+    set_("document.querySelector(\"input[placeholder='owner/name, group/project or Bugzilla product']\")", "acme/preset")
+    next_()
+    chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'What it does'")
+    next_()
+    chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'Model'")
+    step = "document.querySelector('.wizard-step:not([hidden])')"
+    set_(f"{step}.querySelector('.preset-bar select')", "Careful")
+    assert chrome.eval(f"{step}.querySelector('input[placeholder=\\'provider default\\']').value") == "http://gpu:11434"
+    assert chrome.eval(f"[...{step}.querySelectorAll('input')].some((e) => e.value === 'llama3:8b')")
+    set_(f"{step}.querySelector('.preset-bar input')", "Mine")  # and save the (adjusted) setup under another name
+    chrome.eval(f"{step}.querySelector('.preset-bar button').click()")
+    chrome.wait_for("document.querySelectorAll('.toast').length > 0")
+    next_()
+    chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'Connect'")
+    next_()
+    chrome.wait_for("location.hash.startsWith('#/projects/') && location.hash !== '#/projects/new'")
+    made = next(x for x in web.req("GET", "/api/projects")[1]["items"] if x["slug"] == "preset")
+    full = web.req("GET", f"/api/projects/{made['id']}")[1]
+    assert full["llm"]["provider"] == "ollama" and full["llm"]["model"] == "llama3:8b" and full["llm"]["base_url"] == "http://gpu:11434"
+    pol = full["policy"]
+    assert pol["lenses"] == ["security", "tests"] and pol["lens_models"] == ["tests: small"] and pol["llm_prices"] == ["small: 1 2"]
+    assert pol["lens_synthesis"] is False and pol["synthesis_model"] == "small" and pol["llm_price_in"] == 3.0
+    mine = next(p for p in web.db.list_presets() if p["name"] == "Mine")
+    assert mine["llm"]["model"] == "llama3:8b" and mine["policy"]["lenses"] == ["security", "tests"] and "api_key" not in mine["llm"]
+
+
 def test_bugzilla_wizard_has_a_needinfo_step_that_other_forges_skip(web: Harness, chrome: CDP) -> None:  # noqa: F811
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
