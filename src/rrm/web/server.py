@@ -260,6 +260,7 @@ class App:
         r("POST", "/api/needinfo/close", self.needinfo_close)
         r("POST", "/api/needinfo/reassign", self.needinfo_reassign)
         r("POST", "/api/needinfo/message", self.needinfo_message)
+        r("POST", "/api/needinfo/snooze", self.needinfo_snooze)
         r("GET", "/api/projects", lambda c: {"items": [self.project_public(p, reveal=self._can(c, p["id"], "admin")) for p in self.db.list_projects()]})
         r("POST", "/api/projects", self.project_create)
         r("POST", "/api/projects/import", self.project_import)
@@ -993,6 +994,24 @@ class App:
             self._decide(c, oid, "approve")
             queued += 1
         return {"queued": queued, "skipped": skipped}
+
+    def needinfo_snooze(self, c: "Request") -> dict[str, Any]:
+        """Hold back the scheduled reminder and close of the selected open requests for `days` days (0 lifts the snooze)."""
+        b = c.json()
+        items, days = b.get("items"), b.get("days")
+        if not isinstance(items, list) or not items or not all(isinstance(i, dict) and isinstance(i.get("project_id"), int) and isinstance(i.get("ref"), str) for i in items):
+            raise ApiError(400, "items must be a non-empty list of {project_id, ref}")
+        if not isinstance(days, int) or isinstance(days, bool) or not 0 <= days <= 365:
+            raise ApiError(400, "days must be a whole number from 0 to 365")
+        if not self.worker:
+            raise ApiError(409, "background worker is not running")
+        done = skipped = 0
+        for i in items[:200]:
+            project = self.db.get_project(i["project_id"])
+            ok = bool(project) and self.worker.snooze(project, i["ref"], days, c.user["username"])
+            done += ok
+            skipped += not ok
+        return {"updated": done, "skipped": skipped}
 
     def needinfo_message(self, c: "Request") -> dict[str, Any]:
         """Set the reminder text of the selected open requests (empty `message` goes back to the project's)."""
@@ -1820,7 +1839,7 @@ def required_role(method: str, path: str) -> str:
     """Least role allowed to call this endpoint: viewers read, approvers also decide on the outbox, admins do the rest."""
     if path in ("/api/session", "/api/password", "/api/logout") or path.startswith("/api/me/"):
         return "viewer"  # everyone manages their own account
-    if path.startswith(("/api/audit", "/api/channels", "/api/needinfo/export", "/api/needinfo/remind", "/api/needinfo/drop", "/api/needinfo/close", "/api/needinfo/reassign", "/api/needinfo/message")):
+    if path.startswith(("/api/audit", "/api/channels", "/api/needinfo/export", "/api/needinfo/remind", "/api/needinfo/drop", "/api/needinfo/close", "/api/needinfo/reassign", "/api/needinfo/message", "/api/needinfo/snooze")):
         return "admin"
     if method in ("GET", "HEAD"):
         return "viewer"

@@ -363,6 +363,17 @@ async function viewNeedinfo(q) {
     toast(`${r.updated} updated${r.skipped ? `, ${r.skipped} skipped` : ''}`, 'ok');
     await route();
   }, 'small');
+  const snooze = btn('Snooze selected…', async () => {
+    const items = picked(() => true);
+    if (!items.length) throw new Error('Select at least one request');
+    const text = prompt(`Hold back the automatic reminder and close of ${items.length} bug(s) for how many days? (0 lifts a snooze)`, '7');
+    if (text === null) return;
+    const days = Number(text.trim());
+    if (!Number.isInteger(days) || days < 0 || days > 365) throw new Error('Enter a whole number of days from 0 to 365');
+    const r = await api('POST', '/api/needinfo/snooze', { items, days });
+    toast(`${r.updated} ${days ? 'snoozed' : 'woken'}${r.skipped ? `, ${r.skipped} skipped` : ''}`, 'ok');
+    await route();
+  }, 'small');
   const drop = btn('Drop pending reminders', async () => {
     const items = picked((i) => i.stage !== 'waiting');
     if (!items.length) throw new Error('Select at least one request with a pending reminder or close proposal');
@@ -381,14 +392,14 @@ async function viewNeedinfo(q) {
     h('p', { class: 'muted' }, 'Bugzilla bugs where rrm asked the reporter for information and the flag is still set, oldest request first. A request disappears when the reporter answers or the bug is closed.'),
     filters,
     chipsOf.length > 0 && h('p', null, ...chipsOf.map((t) => h('span', { class: 'chip' }, t))),
-    admin && h('p', null, h('label', null, allBox, 'Select all'), ' ', remind, ' ', close, ' ', reassign, ' ', message, ' ', drop),
+    admin && h('p', null, h('label', null, allBox, 'Select all'), ' ', remind, ' ', close, ' ', reassign, ' ', message, ' ', snooze, ' ', drop),
     table([...(admin ? ['Select'] : []), 'Project', 'Bug', 'Reporter', 'Waiting', 'State', ''], d.items.map((i) => [
       ...(admin ? [pick(i)] : []),
       h('a', { href: `#/projects/${i.project_id}` }, i.project),
       i.url ? h('a', { href: i.url, target: '_blank', rel: 'noopener noreferrer' }, `#${i.ref} ${i.title}`) : `#${i.ref} ${i.title}`,
       i.who, `${i.days} d`,
       badge(i.stage, NEEDINFO_CLS[i.stage] ?? 'warn'),
-      i.stage === 'reminder queued' || i.stage === 'close proposed' ? h('a', { href: `#/queue?status=pending&project=${i.project_id}` }, 'Review') : i.reminds_in != null ? `reminder in ${i.reminds_in} d` : '',
+      i.stage === 'reminder queued' || i.stage === 'close proposed' ? h('a', { href: `#/queue?status=pending&project=${i.project_id}` }, 'Review') : i.snoozed_until ? `snoozed until ${i.snoozed_until.slice(0, 10)}` : i.reminds_in != null ? `reminder in ${i.reminds_in} d` : '',
     ]), 'No open needinfo requests.'),
     d.total > d.items.length && h('p', { class: 'muted' }, `Showing the ${d.items.length} oldest of ${d.total}.`));
 }

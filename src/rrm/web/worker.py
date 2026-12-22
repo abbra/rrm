@@ -459,6 +459,19 @@ class Worker:
         self.db.audit(actor, "needinfo_close", f"{project['slug']} #{r['target_ref']}")
         return oid
 
+    def snooze(self, project: dict[str, Any], ref: str, days: int, actor: str) -> bool:
+        """Hold back the automatic reminder and close of one open request for `days` days (0 lifts it)."""
+        for r in needinfo_mod.open_requests(self.db, project, ref):
+            detail = json.loads(r["detail_json"] or "{}")
+            if days:
+                detail["snooze_until"] = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
+            else:
+                detail.pop("snooze_until", None)
+            self.db.x("UPDATE outbox SET detail_json=? WHERE id=?", (json.dumps(detail), r["id"]))
+            self.db.audit(actor, "needinfo_snooze", f"{project['slug']} #{ref} {days}d")
+            return True
+        return False
+
     def set_remind_message(self, project: dict[str, Any], ref: str, message: str, actor: str) -> bool:
         """Use `message` (empty: the project's) for the reminder of one open request, also in a reminder that is still pending."""
         for r in needinfo_mod.open_requests(self.db, project, ref):
@@ -512,6 +525,8 @@ class Worker:
         pol, pid, made, now = project["policy"], project["id"], 0, datetime.now(timezone.utc)
         age = lambda ts: (now - datetime.fromisoformat(ts)).total_seconds() / 86400  # noqa: E731
         for r in needinfo_mod.open_requests(self.db, project):
+            if (json.loads(r["detail_json"] or "{}").get("snooze_until") or "") > now.isoformat():
+                continue  # an admin snoozed the automatic reminder and close
             sent = lambda verdict: self.db.one(  # noqa: E731
                 "SELECT published_at, status FROM outbox WHERE project_id=? AND kind='issue_triage' AND verdict=? AND target_ref=? "
                 "AND json_extract(detail_json, '$.request')=? ORDER BY id DESC", (pid, verdict, r["target_ref"], r["id"]))

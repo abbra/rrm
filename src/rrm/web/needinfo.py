@@ -43,7 +43,9 @@ def build(db: WebDB, project_id: int | None = None, who: str = "", state: str = 
             days = (now - datetime.fromisoformat(r["published_at"])).total_seconds() / 86400
             if who and who.lower() not in r["who"].lower():
                 continue
-            items.append({"project_id": project["id"], "project": project["name"] or project["slug"], "ref": r["target_ref"], "title": meta.get("target_title", ""),
+            until = (json.loads(r["detail_json"] or "{}").get("snooze_until") or "")
+            until = until if until > now.isoformat() else ""  # an elapsed snooze is no snooze
+            items.append({"snoozed_until": until, "project_id": project["id"], "project": project["name"] or project["slug"], "ref": r["target_ref"], "title": meta.get("target_title", ""),
                           "url": meta.get("target_url", ""), "who": r["who"], "requested_at": r["published_at"], "days": int(days), "stage": stage,
                           "reminds_in": max(0, pol["needinfo_remind_days"] - int(days)) if stage == "waiting" and pol["needinfo_remind_days"] else None,
                           "auto": bool(pol["needinfo_remind_days"] or pol["needinfo_close_days"])})
