@@ -238,6 +238,8 @@ class ForgeAdapter:
         """Ask `who` for more information through the tracker's own mechanism (Bugzilla: a needinfo flag)."""
         raise ForgeUnsupported(f"{type(self).__name__} has no needinfo flag")
 
+    info_answered = clear_info = request_info
+
     # Webhook registration (REST only). Subclasses give the endpoint, the request body and the update verb.
     hook_update_method = "PATCH"
 
@@ -1250,6 +1252,20 @@ class BugzillaForgeAdapter(ForgeAdapter):
         _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT",
                    payload={"flags": [{"name": "needinfo", "status": "?", "requestee": who, "new": True}]})
         return {"forge": "bugzilla", "via": "rest", "issue_id": issue_id, "needinfo": who}
+
+    def info_answered(self, issue_id: str, who: str, since: str) -> bool:
+        """True when `who` commented on the bug after the ISO time `since`."""
+        t0 = datetime.fromisoformat(since)
+        comments = _http_json(self._issue_api(issue_id, "/comment"), self._api_headers()).get("bugs", {}).get(str(issue_id), {}).get("comments") or []
+        return any(c.get("creator") == who and datetime.fromisoformat(str(c.get("creation_time") or "1970-01-01T00:00:00Z")) > t0 for c in comments)
+
+    def clear_info(self, issue_id: str, who: str) -> dict[str, Any]:
+        """Remove (status `X`) every open needinfo request addressed to `who`; Bugzilla may already have cleared it."""
+        bugs = _http_json(self._issue_api(issue_id) + "?include_fields=flags", self._api_headers()).get("bugs") or []
+        ids = [f["id"] for f in (bugs[0].get("flags") or [] if bugs else []) if f.get("name") == "needinfo" and f.get("status") == "?" and f.get("requestee") == who]
+        if ids:
+            _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"flags": [{"id": i, "status": "X"} for i in ids]})
+        return {"forge": "bugzilla", "issue_id": issue_id, "cleared": len(ids)}
 
     def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
         return []  # no pull requests; lets polling cover the issues

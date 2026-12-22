@@ -264,6 +264,9 @@ class Worker:
                                       "external_id": it.external_id, "title": it.title, "author": it.author, "status": "open",
                                       "created_at": it.created_at, "updated_at": it.updated_at, "url": it.url, "body": it.body, "labels": list(it.labels)})
                 feed(ev, first)
+        if policy["needinfo_flag"]:  # webhooks may be missing (Bugzilla has none built in): look again at every open request
+            for r in self._needinfo_open(project):
+                self.db.enqueue_job(pid, "ingest_issue", r["target_ref"])
         if first:  # a project with nothing open still gets its baseline marker
             self.db.record_event(pid, "poll:start", "other", "other", "", "ignored", "polling started")
         return made
@@ -636,7 +639,33 @@ class Worker:
         item = self._issue_from_job(project, job, TopicClassifier(cfg.topic_rules))
         with StoreBundle(cfg) as bundle:
             bundle.forums.upsert_many([item])
-        return ""
+        return self._release_needinfo(project, item)
+
+    def _needinfo_open(self, project: dict[str, Any], ref: str = "") -> list[dict[str, Any]]:
+        """Published triage results whose needinfo request has not been cleared yet."""
+        rows = self.db.q("SELECT id, target_ref, detail_json, result_json, published_at FROM outbox WHERE project_id=? AND kind='issue_triage' "
+                         "AND status='published' AND detail_json LIKE '%\"needinfo\"%'" + (" AND target_ref=?" if ref else ""),
+                         (project["id"], ref) if ref else (project["id"],))
+        out = []
+        for r in rows:
+            res, who = json.loads(r["result_json"] or "null") or {}, json.loads(r["detail_json"] or "{}").get("needinfo")
+            if who and res.get("needinfo") and not res.get("needinfo_cleared"):
+                out.append({**r, "result": res, "who": who})
+        return out
+
+    def _release_needinfo(self, project: dict[str, Any], item: Any) -> str:
+        """Remove the needinfo flag we set once the reporter has commented or the bug is closed."""
+        if not project["policy"]["needinfo_flag"]:
+            return ""
+        adapter, cleared = issue_adapter(project), []
+        for r in self._needinfo_open(project, item.external_id):
+            if item.status != "closed" and not adapter.info_answered(item.external_id, r["who"], r["published_at"]):
+                continue
+            adapter.clear_info(item.external_id, r["who"])
+            self.db.x("UPDATE outbox SET result_json=? WHERE id=?", (json.dumps({**r["result"], "needinfo_cleared": now_iso()}), r["id"]))
+            self.db.audit("worker", "needinfo_cleared", f"{project['slug']} #{item.external_id} ({'closed' if item.status == 'closed' else 'answered'})")
+            cleared.append(item.external_id)
+        return f"cleared needinfo on {item.external_id}" if cleared else ""
 
     def _issue_from_job(self, project: dict[str, Any], job: dict[str, Any], classifier: TopicClassifier) -> ForumItem:
         issue = job["payload"].get("issue")

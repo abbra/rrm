@@ -190,7 +190,7 @@ def _parse_bugzilla(data: dict[str, Any], body: bytes) -> WebhookEvent:
 
     delivery = hashlib.sha256(body).hexdigest()
     action, bug = str((data.get("event") or {}).get("action") or ""), data.get("bug") or {}
-    if action not in ("create", "modify") or not bug.get("id"):
+    if action not in ("create", "modify", "comment") or not bug.get("id"):  # a comment is a modification for our purposes
         return WebhookEvent("other", "other", delivery, raw_event=action)
     closed = bool(name(bug.get("resolution"))) or name(bug.get("status")).upper() in ("RESOLVED", "VERIFIED", "CLOSED")
     return WebhookEvent("issue", "closed" if closed else "opened" if action == "create" else "edited", delivery, ref=str(bug["id"]),
