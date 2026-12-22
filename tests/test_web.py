@@ -3604,3 +3604,44 @@ def test_bugzilla_bug_is_triaged_over_rest_and_published_as_a_comment(web: Harne
         assert ("POST", "/rest/bug/12/comment") in [(m, path.split("?")[0]) for m, path, _ in mock.sent()]
     finally:
         mock.srv.shutdown()
+
+
+def test_split_project_reads_issues_from_the_tracker_and_keeps_prs_on_the_pr_forge(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from test_forges_rest import MockForge
+
+    monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
+    mock = MockForge()
+    try:
+        bug = {"id": 12, "summary": "Crash on start", "status": "NEW", "resolution": "", "creator": "bob@example.org", "keywords": [],
+               "whiteboard": "", "creation_time": "2026-01-01T00:00:00Z", "last_change_time": "2026-01-01T00:00:00Z"}
+        mock.responses.update({("GET", "/rest/bug/12"): {"bugs": [bug]}, ("GET", "/rest/bug/11"): {"bugs": [{**bug, "id": 11}]},
+                               ("GET", "/rest/bug/12/comment"): {"bugs": {"12": {"comments": [{"count": 0, "text": "It crashes."}]}}},
+                               ("GET", "/rest/bug/11/comment"): {"bugs": {"11": {"comments": [{"count": 0, "text": "It crashes."}]}}},
+                               ("POST", "/rest/bug/12/comment"): {"id": 1}, ("PUT", "/rest/bug/12"): {"bugs": []}})
+        tracker = {"forge": "bugzilla", "repo": "Fedora", "host": mock.url, "token": "bz-key"}
+        s, p = web.req("POST", "/api/projects", {"slug": "split", "name": "Split", "forge": "github", "repo": "acme/demo", "tracker": tracker})
+        assert s == 200, p
+        assert p["tracker"] == {"forge": "bugzilla", "repo": "Fedora", "host": mock.url, "has_token": True}
+        assert web.req("PUT", f"/api/projects/{p['id']}", {"name": "Split 2"})[1]["tracker"]["has_token"]  # an edit keeps the tracker and its token
+
+        issues_hook = lambda payload, hdrs: web.req("POST", "/hooks/split/issues", raw=json.dumps(payload).encode(), csrf=False, headers=hdrs)  # noqa: E731
+        bz = {"X-Webhook-Token": p["webhook_secret"]}
+        for n in (11, 12):  # the second report is a duplicate of the first, which gives something to publish
+            r = issues_hook({"event": {"action": "create"}, "bug": {"id": n, "summary": "Crash on start", "product": "Fedora"}}, bz)[1]
+            assert r["status"] == "queued", r
+            web.drain()
+        pr = web.hook(p, "pull_request", pr_payload(7), "d-pr")[1]  # a PR on the PR forge's endpoint is reviewed as before
+        assert pr["status"] == "queued", pr
+        iss = web.hook(p, "issues", {"action": "opened", "issue": {"number": 3, "title": "t", "body": "b", "user": {"login": "x"}, "labels": []},
+                                     "repository": {"full_name": "acme/demo"}}, "d-iss")[1]
+        assert iss["status"] == "ignored" and "PR forge" not in iss["reason"] and "issue" in iss["reason"], iss  # issues belong to the tracker
+        web.db.x("DELETE FROM jobs WHERE status='queued'")  # the PR job would call the real forge
+        item = [i for i in web.db.q("SELECT * FROM outbox") if i["kind"] == "issue_triage"][0]
+        assert item["target_url"] == f"{mock.url}/show_bug.cgi?id=12"
+        assert web.req("POST", f"/api/outbox/{item['id']}/approve", {})[0] == 200
+        web.drain()
+        sent = [(m, path.split("?")[0], h.get("X-BUGZILLA-API-KEY") or h.get("X-Bugzilla-Api-Key")) for m, path, h in
+                [(r["method"], r["path"], r["headers"]) for r in mock.requests]]
+        assert ("POST", "/rest/bug/12/comment", "bz-key") in sent  # published with the tracker's credentials
+    finally:
+        mock.srv.shutdown()
