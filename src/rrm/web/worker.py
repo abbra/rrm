@@ -17,7 +17,9 @@ from ..llm import create_llm_client
 import json
 from ..ingestors.submission_parser import extract_diff_files
 from ..models import ForumItem, ReviewFinding, Submission
+from ..lenses import resolve_lenses
 from ..reviewer import ReviewEngine
+from ..skills import ScriptRun, load_skills
 from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
 from . import backup, consensus, repoctx, replies, sarif
@@ -146,8 +148,11 @@ class Worker:
 
     def __init__(self, db: WebDB, root: Path, *, poll_interval: float = 2.0, retention_days: int = 0,
                  audit_retention_days: int = 0, cleanup_interval: float = 3600.0,
-                 backup_dir: str = "", backup_hours: float = 24.0, backup_keep: int = 7, backup_command: str = "") -> None:
+                 backup_dir: str = "", backup_hours: float = 24.0, backup_keep: int = 7, backup_command: str = "",
+                 skills_dirs: tuple[str, ...] = (), skills_cwd: str = "", skill_timeout: int = 30, preflight_timeout: int = 600) -> None:
         self.db, self.root, self.poll_interval = db, Path(root), poll_interval
+        self.skills_dirs, self.skills_cwd = skills_dirs, skills_cwd
+        self.skill_timeout, self.preflight_timeout = skill_timeout, preflight_timeout
         self.retention_days, self.audit_retention_days = retention_days, audit_retention_days
         self.cleanup_interval, self._next_cleanup = cleanup_interval, 0.0
         self._next_poll: dict[int, float] = {}
@@ -714,10 +719,14 @@ class Worker:
             if failing:
                 guidelines = (guidelines + "\n\n" if guidelines else "") + "These CI checks fail on this PR: " + ", ".join(failing) + ". Take that into account."
         context = repoctx.build(project_adapter(project), job["ref"], files, policy["repo_context_bytes"]) if policy["repo_context"] and not mail_in else ""
+        lenses = resolve_lenses(policy["lenses"], load_skills(list(self.skills_dirs)), policy["lens_preflight"]) if policy["lenses"] else None
+        run = ScriptRun(self.skills_cwd, {"TABA_REVIEW_MODE": "pull-request", "TABA_DIFF_BASE": submission.base_ref, "TABA_DIFF_HEAD": submission.head_ref,
+                                          "RRM_PROJECT": project["slug"], "RRM_FORGE": project["forge"], "RRM_REF": str(job["ref"])},
+                        self.skill_timeout, self.preflight_timeout)
         with StoreBundle(cfg) as bundle:
             record = ReviewEngine(bundle, self._llm(project)).review(
                 submission, mode=policy["review_mode"], window_days=policy["window_days"],
-                guidelines=guidelines, chunk=policy["chunk_large_diffs"], context=context)
+                guidelines=guidelines, chunk=policy["chunk_large_diffs"], context=context, lenses=lenses, run=run)
             unconfirmed: list[ReviewFinding] = []
             if policy["second_model"]:
                 second = ReviewEngine(bundle, self._llm(project, policy["second_model"])).review(

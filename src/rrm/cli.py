@@ -293,6 +293,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--backup-hours", type=float, default=24.0, help="Minimum hours between scheduled backups (default 24; checked hourly)")
     p_ws.add_argument("--backup-keep", type=int, default=7, help="Scheduled backups to keep (default 7)")
     p_ws.add_argument("--backup-command", default="", help="Run after each scheduled backup to copy it off-site; {file} is the archive (e.g. 'rclone copy {file} remote:rrm'); no shell")
+    p_ws.add_argument("--skills-dir", action="append", default=[], help="Directory of review skills (taba layout: <name>/SKILL.md, <name>/scripts/); repeatable. Their scripts run on this host with the server's rights")
+    p_ws.add_argument("--skills-cwd", default="", help="Working directory of skill scripts (default: a temporary directory per review)")
+    p_ws.add_argument("--skill-timeout", type=int, default=30, help="Seconds a skill tool call may run (default 30)")
+    p_ws.add_argument("--preflight-timeout", type=int, default=600, help="Seconds a lens preflight script may run (default 600)")
     p_ws.add_argument("--admin-user", default="", help="Create this admin on first start with the password from $RRM_ADMIN_PASSWORD")
     for name, helptext in (("queue", "List queue items of a running server"), ("show", "Show one queue item"),
                            ("approve", "Approve (and publish) a queue item"), ("drop", "Drop a queue item")):
@@ -394,6 +398,7 @@ def _run(args: argparse.Namespace) -> int:
                      audit_retention_days=args.audit_retention_days,
                      tls_cert=args.tls_cert, tls_key=args.tls_key, trusted_proxies=tuple(args.trusted_proxy), log_format=args.log_format,
                      backup_dir=args.backup_dir, backup_hours=args.backup_hours, backup_keep=args.backup_keep, backup_command=args.backup_command,
+                     skills_dirs=tuple(args.skills_dir), skills_cwd=args.skills_cwd, skill_timeout=args.skill_timeout, preflight_timeout=args.preflight_timeout,
                      oidc_issuer=args.oidc_issuer, oidc_client_id=args.oidc_client_id,
                      oidc_default_role=args.oidc_default_role, oidc_allowed_domain=args.oidc_allowed_domain,
                      oidc_role_claim=args.oidc_role_claim, oidc_role_map=args.oidc_role_map,

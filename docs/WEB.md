@@ -453,6 +453,21 @@ With the policy switch `suggested_changes`, the reviewer is asked to end a findi
 
 Setting the policy `second_model` (another model name on the project's provider and key) reviews each PR twice. A finding is kept only when the second review reports one in the same file and category; the verdict is the milder of the two; findings the second model did not confirm are listed in the item's detail and the item is never auto-published. Costs twice the LLM calls (the budget counts both). The first review is the one stored in the review memory; the second is not persisted.
 
+### Review lenses and skills
+
+Policy `lenses` lists angles to review a PR from: the built-in `correctness`, `security`, `tests`, `api-compat`, `performance`, `maintainability`, or the name of a **skill** installed on the server. Each lens is one model run (one after the other; with `chunk_large_diffs`, per diff piece), and the results are merged: the worst verdict wins, and findings of different lenses about the same file and spot (within 3 lines, same pattern or similar wording) become one, listing the lenses in its evidence refs (`lens:security`). Empty (default): one general review. The `second_model` review stays a single general pass.
+
+Skills use the layout of [taba](https://github.com/rjeffman/taba), so kits such as [ipa-review-kit](https://github.com/rjeffman/ipa-review-kit) work unchanged: `<dir>/<name>/SKILL.md` (frontmatter `name` equal to the directory, `description`; the body replaces the lens prompt) and `<dir>/<name>/scripts/`. A skill named like a built-in lens replaces it. Start the server with `rrm web --skills-dir DIR` (repeatable).
+
+- Every **executable** script becomes a model tool `run_<skill>_<script>` with one text argument (stdin). 30 s per call (`--skill-timeout`), output capped at 16 KiB, 24 calls per lens run; after that the model gets one last round without tools.
+- Policy `lens_preflight` entries `skill: script [args]` run before the lens's first model round (`sh script`, `--preflight-timeout`, default 600 s); the output is given to the model as fact and cannot be re-run. A failing or timed-out script is not fatal; its output says so.
+- Scripts run in `--skills-cwd` (default: a temporary directory per review) with `TABA_REVIEW_MODE`, `TABA_DIFF_FILE` (the diff), `TABA_DIFF_BASE`, `TABA_DIFF_HEAD`, and `RRM_PROJECT`, `RRM_FORGE`, `RRM_REF`. The server's own `RRM_*` variables are not passed on.
+- Skills may answer in taba's finding shape (`title`, `problem`, `evidence`, `recommendation`, `confidence`, `category`); `question` findings need high confidence. A finding whose quoted `evidence` is not in the diff, the repository context, the preflight output or a tool result is demoted to an info-level question.
+
+:::warning Skills are trusted code
+Skill scripts run on the server host with the server's rights. Only installers of the server choose what is in `--skills-dir`; a project admin can only select among those skills by name. The diff, descriptions and quoted logs reach scripts only as data (stdin, the diff file). rrm has no checkout of the PR: a script that needs the PR head fetches it itself from `TABA_DIFF_HEAD`, `RRM_PROJECT` and `RRM_FORGE`.
+:::
+
 ## Pull request labels
 
 `pr_label_rules` (`label:glob|glob`, for example `area/docs:docs/*|*.md`) labels a PR with every rule that matches at least one changed file, when its review is published. Supported on GitHub, GitLab and Forgejo; a forge that refuses the label does not fail the publish (the reason is stored as `labels_error` on the result). Issues keep their separate model-suggested labels (`triage_labels`, constrained by `label_vocabulary`, plus `priority_rules`). Labels are not created for you: the forge must already know them (GitHub creates unknown ones, GitLab does too, Forgejo requires them to exist).
