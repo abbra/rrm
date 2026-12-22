@@ -390,6 +390,14 @@ async function viewNeedinfo(q) {
     notesBox.replaceChildren(h('section', { class: 'panel' }, h('h2', null, `Audit notes (${r.total})`),
       table(['When', 'Bug', 'By', 'Note'], r.items.map((n) => [when(n.at), `${n.project} #${n.ref}`, n.actor, n.note]), 'No notes for the selected requests.')));
   }, 'small');
+  const exportNotes = btn('Export audit notes', async () => {
+    const items = picked(() => true);
+    if (!items.length) throw new Error('Select at least one request');
+    const a = h('a', { href: `/api/needinfo/notes/export${qs({ items: items.map((i) => `${i.project_id}:${i.ref}`).join(',') })}`, download: '' });
+    document.body.append(a);
+    a.click();
+    a.remove();
+  }, 'small');
   const deleteNotes = btn('Delete audit notes', async () => {
     const items = picked(() => true);
     if (!items.length) throw new Error('Select at least one request');
@@ -416,7 +424,7 @@ async function viewNeedinfo(q) {
     h('p', { class: 'muted' }, 'Bugzilla bugs where rrm asked the reporter for information and the flag is still set, oldest request first. A request disappears when the reporter answers or the bug is closed.'),
     filters,
     chipsOf.length > 0 && h('p', null, ...chipsOf.map((t) => h('span', { class: 'chip' }, t))),
-    admin && h('p', null, h('label', null, allBox, 'Select all'), ' ', remind, ' ', close, ' ', reassign, ' ', message, ' ', snooze, ' ', note, ' ', showNotes, ' ', deleteNotes, ' ', drop),
+    admin && h('p', null, h('label', null, allBox, 'Select all'), ' ', remind, ' ', close, ' ', reassign, ' ', message, ' ', snooze, ' ', note, ' ', showNotes, ' ', exportNotes, ' ', deleteNotes, ' ', drop),
     notesBox,
     table([...(admin ? ['Select'] : []), 'Project', 'Bug', 'Reporter', 'Waiting', 'State', ''], d.items.map((i) => [
       ...(admin ? [pick(i)] : []),

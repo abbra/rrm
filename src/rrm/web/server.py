@@ -263,6 +263,7 @@ class App:
         r("POST", "/api/needinfo/snooze", self.needinfo_snooze)
         r("POST", "/api/needinfo/note", self.needinfo_note)
         r("GET", "/api/needinfo/notes", self.needinfo_notes)
+        r("GET", "/api/needinfo/notes/export", self.needinfo_notes_export)
         r("POST", "/api/needinfo/notes/delete", self.needinfo_notes_delete)
         r("GET", "/api/projects", lambda c: {"items": [self.project_public(p, reveal=self._can(c, p["id"], "admin")) for p in self.db.list_projects()]})
         r("POST", "/api/projects", self.project_create)
@@ -1016,8 +1017,8 @@ class App:
                 skipped += 1
         return {"noted": done, "skipped": skipped}
 
-    def needinfo_notes(self, c: "Request") -> dict[str, Any]:
-        """Audit notes of the requests in `?items=<project_id>:<ref>,…` (at most 200), newest first, at most 500."""
+    def _needinfo_notes(self, c: "Request", limit: int) -> list[dict[str, Any]]:
+        """Audit notes of the requests in `?items=<project_id>:<ref>,…` (at most 200), newest first."""
         refs = []
         for part in c.query.get("items", "").split(",")[:200]:
             pid, _, ref = part.partition(":")
@@ -1028,10 +1029,20 @@ class App:
         out: list[dict[str, Any]] = []
         for project, ref in refs:
             prefix = f"{project['slug']} #{ref}: "
-            for a in self.db.q("SELECT at, actor, detail FROM audit WHERE action='needinfo_note' AND substr(detail, 1, ?)=? ORDER BY id DESC LIMIT 500", (len(prefix), prefix)):
+            for a in self.db.q("SELECT at, actor, detail FROM audit WHERE action='needinfo_note' AND substr(detail, 1, ?)=? ORDER BY id DESC LIMIT ?", (len(prefix), prefix, limit)):
                 out.append({"project_id": project["id"], "project": project["name"] or project["slug"], "ref": ref, "at": a["at"], "actor": a["actor"], "note": a["detail"][len(prefix):]})
         out.sort(key=lambda n: n["at"], reverse=True)
+        return out
+
+    def needinfo_notes(self, c: "Request") -> dict[str, Any]:
+        out = self._needinfo_notes(c, 500)
         return {"items": out[:500], "total": len(out)}
+
+    def needinfo_notes_export(self, c: "Request") -> Text:
+        out = self._needinfo_notes(c, self.EXPORT_MAX)
+        self.db.audit(c.user["username"], "needinfo_notes_export", f"{len(out)} rows")
+        cols = ["project", "ref", "at", "actor", "note"]
+        return _csv_text(cols, [[n[k] for k in cols] for n in out], "needinfo-notes.csv")
 
     def needinfo_notes_delete(self, c: "Request") -> dict[str, Any]:
         """Delete the audit notes of the selected requests; one `needinfo_notes_deleted` entry per request keeps who removed which text."""
