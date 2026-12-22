@@ -1587,16 +1587,16 @@ async function viewJobs(q) {
         }, 'small')),
     ]), 'No jobs.')
     : tab === 'events' ? eventRows(d.items, true)
-    : table([allBox, 'Received', 'Project', 'Event', 'Outcome', 'HTTP', 'Reason', 'Delivery', 'From', 'Bytes', ''], d.items.map((x) => [
+    : table(['Select', 'Received', 'Project', 'Event', 'Outcome', 'HTTP', 'Reason', 'Delivery', 'From', 'Bytes', ''], d.items.map((x) => [
       x.has_payload ? cbox(false, { class: 'sel', 'aria-label': `Select delivery ${x.id}`, 'data-id': x.id, 'data-project': x.project_id }) : '',
       when(x.received_at), x.project_slug, x.event, statusBadge(x.outcome), x.http_status, x.reason,
       h('code', null, x.delivery_id), x.ip, x.size,
-      x.has_payload && btn('Redeliver', async () => {
+      x.has_payload ? btn('Redeliver', async () => {
         if (!confirm(`Re-run this delivery through ${x.project_slug}'s current policy?`)) return;
         const r = await api('POST', `/api/deliveries/${x.id}/redeliver`);
         toast(`Redelivered: ${r.status}${r.reason ? ` (${r.reason})` : ''}`, 'ok');
         await route();
-      }, 'small'),
+      }, 'small') : '',
     ]), 'No webhook deliveries yet. Add the webhook on the forge, then use its "redeliver" or ping button.');
 
   const root = h('div', null, h('h1', null, 'Jobs & events'),
@@ -1611,6 +1611,7 @@ async function viewJobs(q) {
         { onchange: (e) => go('jobs', { tab, outcome: e.target.value, project }) })),
       h('label', null, 'Project', psel),
       tab === 'jobs' && searchBox(search, (v) => go('jobs', { tab, status, project, q: v })),
+      tab === 'deliveries' && h('label', null, allBox, 'Select all on page'),
       tab === 'deliveries' && redeliverSelected),
     content, pager(d.total, offset, nextPage));
   if (tab !== 'deliveries') state.refresh = () => route(true);  // deliveries have a selection that a re-render would lose

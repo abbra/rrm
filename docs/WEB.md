@@ -528,4 +528,4 @@ Both open from an "Add user…" / "Add channel…" button and use the same step-
 
 On an existing team, "Members…" opens a checklist of users with a role each; saving adds, changes or removes only the differences.
 
-On phones (under 640px) every table turns into one card per row, with the column names as labels, so buttons never scroll out of view. The one exception is the Deliveries list, whose select-all checkbox lives in the header, so it keeps scrolling sideways.
+On phones (under 640px) every table turns into one card per row, with the column names as labels, so buttons never scroll out of view.
