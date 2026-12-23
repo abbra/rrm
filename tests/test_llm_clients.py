@@ -2,6 +2,7 @@
 
 import io
 import json
+import secrets
 import urllib.error
 import urllib.request
 
@@ -21,15 +22,16 @@ from rrm.llm.openai_client import OpenAIClient
 @pytest.mark.parametrize("custom_url", [False, True])
 @pytest.mark.parametrize("credential", ["none", "explicit", "environment"])
 def test_optional_api_key(monkeypatch, client, env, header, response, custom_url, credential):
+    explicit_key, env_key = secrets.token_hex(16), secrets.token_hex(16)
     monkeypatch.delenv(env, raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     if credential == "environment":
-        monkeypatch.setenv(env, "env-key")
+        monkeypatch.setenv(env, env_key)
     kwargs = {}
     if custom_url:
         kwargs["base_url"] = "http://model.test/v1"
     if credential == "explicit":
-        kwargs["api_key"] = "explicit-key"
+        kwargs["api_key"] = explicit_key
     requests = []
 
     def urlopen(req, timeout):
@@ -40,7 +42,7 @@ def test_optional_api_key(monkeypatch, client, env, header, response, custom_url
     result = client(**kwargs).chat([{"role": "user", "content": "hello"}])
     assert result.content == "ok"
     assert len(requests) == 1
-    expected_key = {"none": None, "explicit": "explicit-key", "environment": "env-key"}[credential]
+    expected_key = {"none": None, "explicit": explicit_key, "environment": env_key}[credential]
     expected_header = (f"Bearer {expected_key}" if client is OpenAIClient and expected_key else expected_key)
     assert requests[0].get_header(header) == expected_header
     assert requests[0].get_header("Content-type") == "application/json"

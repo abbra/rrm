@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 
 import pytest
 
@@ -74,12 +75,13 @@ def test_dry_run_creates_nothing_and_apply_creates_only_the_missing(web, forge, 
 
 def test_preset_policy_and_secrets_are_applied_without_being_printed(web, forge, monkeypatch, tmp_path):
     web.req("POST", "/api/presets", {"name": "Careful", "llm": {"provider": "ollama", "model": "llama3:8b"}, "policy": {"lenses": ["security"]}})
-    monkeypatch.setenv("FORGE_TOKEN_FOR_PROJECTS", "ghp_secret_value")
-    monkeypatch.setenv("LLM_KEY", "sk-llm-secret")
+    forge_token, llm_key = secrets.token_hex(16), secrets.token_hex(16)
+    monkeypatch.setenv("FORGE_TOKEN_FOR_PROJECTS", forge_token)
+    monkeypatch.setenv("LLM_KEY", llm_key)
     (tmp_path / "pol.json").write_text(json.dumps({"lenses": ["security", "tests"], "review_prs": True}))
     extra = ["--include", "docs", "--preset", "Careful", "--policy-json", str(tmp_path / "pol.json"), "--project-token-env", "FORGE_TOKEN_FOR_PROJECTS", "--llm-key-env", "LLM_KEY"]
     out = provision.run(args(web, forge, *extra, apply=True))
-    assert "ghp_secret_value" not in out and "sk-llm-secret" not in out
+    assert forge_token not in out and llm_key not in out
     p = projects(web)["docs"]
     assert p["llm"]["provider"] == "ollama" and p["llm"]["model"] == "llama3:8b" and p["policy"]["lenses"] == ["security", "tests"]  # the file wins over the preset
     assert p["has_token"] is True and p["llm"]["has_api_key"] is True

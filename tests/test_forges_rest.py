@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import threading
 import urllib.parse
 from urllib.parse import parse_qs, urlparse
@@ -21,6 +22,7 @@ class MockForge:
     """Records every request; replies from a path->body table (JSON, or text for the diff)."""
 
     def __init__(self) -> None:
+        self.token = secrets.token_urlsafe(24)
         self.requests: list[dict[str, Any]] = []
         self.responses: dict[tuple[str, str], Any] = {
             ("GET", "/rest/parameters"): {"parameters": {"defaultpriority": "P3"}},
@@ -78,7 +80,7 @@ def mock():
 
 
 def adapter(forge: str, mock: MockForge, repo: str):
-    return create_forge_adapter(forge, repo=repo, host=mock.url, token="tok-123", use_cli=False)
+    return create_forge_adapter(forge, repo=repo, host=mock.url, token=mock.token, use_cli=False)
 
 
 def test_github_pr_and_issue_operations_end_to_end(mock: MockForge) -> None:
@@ -119,7 +121,7 @@ def test_github_pr_and_issue_operations_end_to_end(mock: MockForge) -> None:
         ("POST", "/api/v3/repos/acme/demo/issues/1/labels", {"labels": ["duplicate", "topic:auth"]}),
         ("PATCH", "/api/v3/repos/acme/demo/issues/1", {"state": "closed"}),
     ]
-    assert all(r["headers"]["Authorization"] == "Bearer tok-123" for r in mock.requests)
+    assert all(r["headers"]["Authorization"] == f"Bearer {mock.token}" for r in mock.requests)
 
 
 @pytest.mark.parametrize("verdict,event", [("approve", "APPROVE"), ("comment", "COMMENT"), ("request_changes", "REQUEST_CHANGES")])
@@ -147,7 +149,7 @@ def test_gitlab_issue_operations(mock: MockForge) -> None:
     assert mock.sent() == [("POST", base + "/notes", {"body": "hello"}),
                            ("PUT", base, {"add_labels": "a,b"}),
                            ("PUT", base, {"state_event": "close"})]
-    assert mock.requests[0]["headers"]["Private-Token"] == "tok-123"
+    assert mock.requests[0]["headers"]["Private-Token"] == mock.token
 
 
 def test_forgejo_issue_operations(mock: MockForge) -> None:
@@ -301,7 +303,7 @@ def test_bitbucket_pr_issue_operations(mock: MockForge) -> None:
     sent = mock.sent()
     assert ("POST", f"{base}/pullrequests/3/comments", {"content": {"raw": "hi"}}) in sent
     assert ("PUT", f"{base}/issues/1", {"state": "closed"}) in sent
-    assert mock.requests[0]["headers"]["Authorization"] == "Bearer tok-123"
+    assert mock.requests[0]["headers"]["Authorization"] == f"Bearer {mock.token}"
 
 
 def test_gitlab_ratelimit_reset_header_without_x_prefix(mock: MockForge, sleeps: list[float]) -> None:
@@ -371,6 +373,7 @@ def test_bitbucket_retired_issue_api_is_a_clear_permanent_error(mock: MockForge)
                                                ("gitlab", "acme/demo", "PUT"), ("bitbucket", "acme/demo", "PUT")])
 def test_register_webhook_creates_then_updates_in_place(mock: MockForge, forge: str, repo: str, update: str) -> None:
     from urllib.parse import urlparse
+    secret, new_secret = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
     a = adapter(forge, mock, repo)
     path = urlparse(a._hooks_api()).path
     hook = {"url": "https://rrm.example/hooks/demo", "config": {"url": "https://rrm.example/hooks/demo"}}
@@ -378,19 +381,19 @@ def test_register_webhook_creates_then_updates_in_place(mock: MockForge, forge: 
     empty = {"values": []} if forge == "bitbucket" else []
     mock.responses[("GET", path)] = empty
     mock.responses[("POST", path)] = hook
-    res = a.register_webhook("https://rrm.example/hooks/demo", "s3cret-value")
+    res = a.register_webhook("https://rrm.example/hooks/demo", secret)
     assert res["created"] is True
     method, _, body = mock.sent()[-1]
     assert method == "POST"
-    assert "s3cret-value" in json.dumps(body) and "https://rrm.example/hooks/demo" in json.dumps(body)
+    assert secret in json.dumps(body) and "https://rrm.example/hooks/demo" in json.dumps(body)
     # an existing hook for the same URL is updated, not duplicated
     hid = "%7Bu-1%7D" if forge == "bitbucket" else "5"
     mock.responses[("GET", path)] = {"values": [hook]} if forge == "bitbucket" else [hook]
     mock.responses[(update, f"{path}/{hid}")] = {}
     mock.requests.clear()
-    assert a.register_webhook("https://rrm.example/hooks/demo", "new-secret")[ "created"] is False
+    assert a.register_webhook("https://rrm.example/hooks/demo", new_secret)[ "created"] is False
     assert [m for m, _, _ in mock.sent()] == ["GET", update]
-    assert "new-secret" in json.dumps(mock.sent()[-1][2])
+    assert new_secret in json.dumps(mock.sent()[-1][2])
 
 
 def test_every_forge_lists_open_prs_with_the_head_commit(mock: MockForge) -> None:
@@ -464,7 +467,7 @@ def test_gerrit_change_review_roundtrip(mock: MockForge) -> None:
         ("GET", "/a/changes/"): ")]}'\n" + json.dumps([{"_number": 5, "subject": "Fix loader", "current_revision": "r1", "owner": {"username": "alice"}}]),
         ("POST", "/a/changes/5/revisions/current/review"): ")]}'\n{}",
     })
-    g = create_forge_adapter("gerrit", repo="acme/demo", host=mock.url, token="alice:pw", use_cli=False)
+    g = create_forge_adapter("gerrit", repo="acme/demo", host=mock.url, token=f"alice:{mock.token}", use_cli=False)
     sub = g.fetch_submission("5", TopicClassifier())
     assert (sub.author_name, sub.files_changed, sub.description, sub.base_ref) == ("alice", ["a.py"], "long text", "main")
     assert mock.requests[0]["headers"]["Authorization"].startswith("Basic ")
@@ -491,7 +494,7 @@ def test_azure_devops_pr_diff_is_rebuilt_from_file_contents(mock: MockForge) -> 
                                               ("/new.py", "H"): "z = 3\n"}[(q["path"][0], q["versionDescriptor.version"][0])],
         ("POST", f"{base}/pullRequests/9/threads"): {"id": 4},
     })
-    a = create_forge_adapter("azure", repo="demo/repo", host=mock.url + "/acme", token="pat", use_cli=False)
+    a = create_forge_adapter("azure", repo="demo/repo", host=mock.url + "/acme", token=mock.token, use_cli=False)
     sub = a.fetch_submission("9", TopicClassifier())
     assert sub.files_changed == ["src/a.py", "new.py"] and "+y = 2" in sub.diff_text and "--- /dev/null" in sub.diff_text
     assert (sub.author_name, sub.base_ref, sub.head_ref) == ("al@x", "main", "fix")
@@ -533,7 +536,7 @@ def test_pull_requests_are_labelled_on_github_gitlab_and_forgejo_but_not_bitbuck
 def test_gerrit_and_azure_show_suggestions_as_plain_code_and_gerrit_falls_back_when_a_line_is_refused(mock: MockForge) -> None:
     fence = {"path": "a.py", "line": 2, "body": "use this\n```suggestion\ny = 3\n```\n"}
     mock.responses[("POST", "/a/changes/5/revisions/current/review")] = ")]}'\n{}"
-    g = create_forge_adapter("gerrit", repo="acme/demo", host=mock.url, token="alice:pw", use_cli=False)
+    g = create_forge_adapter("gerrit", repo="acme/demo", host=mock.url, token=f"alice:{mock.token}", use_cli=False)
     g.post_review_inline("5", "summary", "comment", [fence])
     msg = mock.sent()[-1][2]["comments"]["a.py"][0]["message"]
     assert "```suggestion" not in msg and "Suggested replacement:\n```\ny = 3\n```" in msg
@@ -544,7 +547,7 @@ def test_gerrit_and_azure_show_suggestions_as_plain_code_and_gerrit_falls_back_w
     base = "/acme/demo/_apis/git/repositories/repo"
     mock.responses[("POST", f"{base}/pullRequests/9/threads")] = {"id": 4}
     mock.requests.clear()
-    a = create_forge_adapter("azure", repo="demo/repo", host=mock.url + "/acme", token="pat", use_cli=False)
+    a = create_forge_adapter("azure", repo="demo/repo", host=mock.url + "/acme", token=mock.token, use_cli=False)
     a.post_review_inline("9", "summary", "comment", [fence])
     assert "```suggestion" not in mock.sent()[0][2]["comments"][0]["content"]
 
@@ -553,12 +556,12 @@ def test_configured_bugzilla_cli_uses_environment_key_even_without_cli_tools(moc
     from rrm.cli import main
     from rrm.config import ForgeEndpoint, RRMConfig
 
-    monkeypatch.setenv("BUGZILLA_API_KEY", "cli-key")
+    monkeypatch.setenv("BUGZILLA_API_KEY", mock.token)
     cfg = RRMConfig(data_dir=tmp_path, forges={"issues": ForgeEndpoint("bugzilla", repo="Samba", host=mock.url, use_cli=False)})
     cfg.save()
     mock.responses["GET", "/rest/bug"] = {"bugs": []}
     assert main(["--data-dir", str(tmp_path), "ingest", "forge"]) == 0
-    assert mock.requests[-1]["headers"]["X-Bugzilla-Api-Key"] == "cli-key"
+    assert mock.requests[-1]["headers"]["X-Bugzilla-Api-Key"] == mock.token
 
 
 def test_bugzilla_fetch_issues_filters_by_status_and_owner(mock: MockForge) -> None:
@@ -571,7 +574,7 @@ def test_bugzilla_fetch_issues_filters_by_status_and_owner(mock: MockForge) -> N
 
 
 def test_bugzilla_anonymous_discovery_reuses_cgi_without_server_key(mock: MockForge, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("BUGZILLA_API_KEY", "not-for-this-host")
+    monkeypatch.setenv("BUGZILLA_API_KEY", mock.token)
     product = "Samba 4.1 and newer"
     mock.responses.update({
         ("GET", "/bz/rest.cgi/product"): {"products": [{"name": "TDB"}, {"name": product}]},
@@ -586,7 +589,7 @@ def test_bugzilla_anonymous_discovery_reuses_cgi_without_server_key(mock: MockFo
     assert second["path"] == "/bz/rest.cgi/product?type=selectable&include_fields=name"
     assert listing["path"].startswith("/bz/rest.cgi/bug?") and "status=__closed__" in listing["path"]
     assert comments["path"].startswith("/bz/rest.cgi/bug/42/comment?")
-    assert "not-for-this-host" not in str(mock.requests)
+    assert mock.token not in str(mock.requests)
 
 
 def test_bugzilla_detects_cgi_before_writes_and_never_replays_them(mock: MockForge) -> None:
@@ -605,7 +608,7 @@ def test_bugzilla_detects_cgi_before_writes_and_never_replays_them(mock: MockFor
         ("GET", "/rest/parameters"), ("GET", "/rest.cgi/parameters"), ("PUT", "/rest.cgi/bug/3"),
         ("GET", "/rest.cgi/bug/3"), ("PUT", "/rest.cgi/bug/3"), ("POST", "/rest.cgi/bug/3/comment"),
     ]
-    assert all(r["headers"]["X-Bugzilla-Api-Key"] == "tok-123" for r in mock.requests)
+    assert all(r["headers"]["X-Bugzilla-Api-Key"] == mock.token for r in mock.requests)
 
 
 def test_bugzilla_write_first_probes_once_and_never_retries_rate_limited_comments(mock: MockForge, sleeps: list[float]) -> None:
@@ -633,12 +636,12 @@ def test_bugzilla_ignored_key_header_uses_authenticated_rpc_without_url_secrets(
     assert [i.body for i in bz.fetch_issues(TopicClassifier(), limit=2)] == ["", "Body"]
     assert bz.post_issue_comment("7", "Reply")["id"] == 99
     bz.close_issue("7")
-    assert all("tok-123" not in r["path"] for r in mock.requests)
+    assert all(mock.token not in r["path"] for r in mock.requests)
     calls = [r["json"] for r in mock.requests[1:]]
     assert [c["method"] for c in calls] == [
         "Bugzilla.parameters", "Product.get", "Bug.search", "Bug.comments", "Bug.add_comment", "Bug.update",
     ]
-    assert all(c["params"][0]["Bugzilla_api_key"] == "tok-123" for c in calls)
+    assert all(c["params"][0]["Bugzilla_api_key"] == mock.token for c in calls)
     assert calls[3]["params"][0]["ids"] == ["5", "7"]
     assert calls[4]["params"][0]["id"] == "7" and calls[4]["params"][0]["comment"] == "Reply"
     assert calls[5]["params"][0]["ids"] == ["7"]
@@ -647,11 +650,11 @@ def test_bugzilla_ignored_key_header_uses_authenticated_rpc_without_url_secrets(
 def test_bugzilla_does_not_accept_anonymous_or_echo_failed_key(mock: MockForge) -> None:
     mock.responses["GET", "/rest/parameters"] = {"parameters": {}}
     mock.responses["GET", "/rest/product"] = {"products": [{"name": "Public"}]}
-    for response in ({"error": {"message": "tok-123"}}, {"result": {"parameters": {}}}):
+    for response in ({"error": {"message": mock.token}}, {"result": {"parameters": {}}}):
         mock.responses["POST", "/jsonrpc.cgi"] = response
         with pytest.raises(RuntimeError, match="API key") as err:
             adapter("bugzilla", mock, "").bugzilla_products()
-        assert "tok-123" not in str(err.value)
+        assert mock.token not in str(err.value)
     assert not any("/product" in r["path"] for r in mock.requests)
 
 
@@ -673,7 +676,7 @@ def test_bugzilla_lists_reads_comments_labels_and_closes_bugs(mock: MockForge) -
         ("POST", "/rest/bug/5/comment"): {"id": 77},
         ("PUT", "/rest/bug/5"): {"bugs": []},
     })
-    bz = create_forge_adapter("bugzilla", repo="Red Hat Linux", host=mock.url, token="key-1", use_cli=False)
+    bz = create_forge_adapter("bugzilla", repo="Red Hat Linux", host=mock.url, token=mock.token, use_cli=False)
     got = bz.fetch_issues(TopicClassifier(), state="open", limit=10)
     assert [(i.external_id, i.status, i.body) for i in got] == [("5", "open", "It crashes."), ("6", "closed", "Second bug.")]
     assert got[0].labels == ["regression", "old"] and got[0].source_kind == "bugzilla_issue"
@@ -682,7 +685,7 @@ def test_bugzilla_lists_reads_comments_labels_and_closes_bugs(mock: MockForge) -
     assert probe["path"] == "/rest/parameters?include_fields=defaultpriority"
     assert comments["path"] == "/rest/bug/5/comment?ids=6&include_fields=text"
     assert "product=Red%20Hat%20Linux" in listing["path"] and "status=__open__" in listing["path"]
-    assert listing["headers"]["X-Bugzilla-Api-Key"] == "key-1"
+    assert listing["headers"]["X-Bugzilla-Api-Key"] == mock.token
     assert bz.fetch_issue("5", TopicClassifier()).title == "Crash on start"
 
     mock.requests.clear()

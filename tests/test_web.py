@@ -9,6 +9,7 @@ import json
 import threading
 import time
 import logging
+import secrets
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -122,6 +123,8 @@ class Harness:
         threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
         self.cookie = ""
+        self.password = secrets.token_urlsafe(24)
+        self.metrics_token = secrets.token_urlsafe(24)
 
     def req(self, method: str, path: str, body: Any = None, *, headers: dict[str, str] | None = None, raw: bytes | None = None,
             csrf: bool = True) -> tuple[int, dict[str, Any]]:
@@ -142,8 +145,8 @@ class Harness:
         return resp.status, json.loads(resp.read() or b"{}")
 
     def login(self) -> None:
-        self.db.create_user("admin", "correct horse")
-        assert self.req("POST", "/api/login", {"username": "admin", "password": "correct horse"})[0] == 200
+        self.db.create_user("admin", self.password)
+        assert self.req("POST", "/api/login", {"username": "admin", "password": self.password})[0] == 200
 
     def hook(self, project: dict[str, Any], event: str, payload: dict[str, Any], delivery: str, *, secret: str | None = None):
         body = json.dumps(payload).encode()
@@ -191,26 +194,27 @@ def pr_payload(number: int = 7, action: str = "opened") -> dict[str, Any]:
 
 def test_auth_and_csrf_guards(tmp_path: Path) -> None:
     h = Harness(tmp_path)
+    password = secrets.token_urlsafe(24)
     try:
         assert h.req("GET", "/api/projects")[0] == 401
         # setup is only possible with the one-time token
         assert h.app.setup_token
-        assert h.req("POST", "/api/setup", {"token": "nope", "username": "a", "password": "longenough"})[0] == 403
-        ok, _ = h.req("POST", "/api/setup", {"token": h.app.setup_token, "username": "root", "password": "longenough"})
+        assert h.req("POST", "/api/setup", {"token": secrets.token_urlsafe(24), "username": "a", "password": password})[0] == 403
+        ok, _ = h.req("POST", "/api/setup", {"token": h.app.setup_token, "username": "root", "password": password})
         assert ok == 200 and h.app.setup_token == ""
         assert h.req("GET", "/api/projects")[0] == 200
         # mutating requests without the custom header are refused even with a valid session
         assert h.req("POST", "/api/projects", {"slug": "x"}, csrf=False)[0] == 403
         assert h.req("POST", "/api/logout")[0] == 200
         h.cookie = ""
-        assert h.req("POST", "/api/login", {"username": "root", "password": "wrong-pass"})[0] == 401
+        assert h.req("POST", "/api/login", {"username": "root", "password": secrets.token_urlsafe(24)})[0] == 401
     finally:
         h.close()
 
 
 def test_webhook_signature_and_replay(web: Harness) -> None:
     p = make_project(web)
-    assert web.hook(p, "pull_request", pr_payload(), "d1", secret="not-the-secret-123")[0] == 401
+    assert web.hook(p, "pull_request", pr_payload(), "d1", secret=secrets.token_urlsafe(24))[0] == 401
     status, out = web.hook(p, "pull_request", pr_payload(), "d1")
     assert status == 200 and out["status"] == "queued"
     assert web.hook(p, "pull_request", pr_payload(), "d1")[1]["status"] == "duplicate"
@@ -316,13 +320,14 @@ def test_ignored_authors_and_drafts_create_no_jobs(web: Harness) -> None:
 
 
 def test_policy_validation_and_secret_masking(web: Harness) -> None:
+    token, api_key = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
     status, err = web.req("POST", "/api/projects", {"slug": "bad", "forge": "github", "repo": "a/b",
                                                     "policy": {"duplicate_threshold": 3}})
     assert status == 400 and "duplicate_threshold" in err["error"]
-    _, p = web.req("POST", "/api/projects", {"slug": "sec", "forge": "gitlab", "repo": "g/p", "token": "glpat-secret",
-                                             "llm": {"provider": "openai", "api_key": "sk-secret"}})
+    _, p = web.req("POST", "/api/projects", {"slug": "sec", "forge": "gitlab", "repo": "g/p", "token": token,
+                                             "llm": {"provider": "openai", "api_key": api_key}})
     assert p["has_token"] and p["llm"]["has_api_key"]
-    assert "glpat-secret" not in json.dumps(p) and "sk-secret" not in json.dumps(p)
+    assert token not in json.dumps(p) and api_key not in json.dumps(p)
     _, upd = web.req("PUT", f"/api/projects/{p['id']}", {"name": "Renamed"})  # omitted secrets are kept
     assert upd["has_token"] and upd["name"] == "Renamed"
     with pytest.raises(ValueError):
@@ -335,13 +340,14 @@ def test_publish_through_real_github_adapter_against_mock_forge(tmp_path: Path) 
 
     mock = MockForge()
     h = Harness(tmp_path)
+    token = secrets.token_urlsafe(24)
     try:
         h.login()
         for suffix in ("comments", "labels"):
             mock.responses[("POST", f"/api/v3/repos/acme/demo/issues/2/{suffix}")] = {"id": 5}
         mock.responses[("PATCH", "/api/v3/repos/acme/demo/issues/2")] = {}
         _, p = h.req("POST", "/api/projects", {"slug": "demo", "forge": "github", "repo": "acme/demo", "host": mock.url,
-                                               "token": "tok-9", "policy": {"duplicate_action": "comment_close",
+                                               "token": token, "policy": {"duplicate_action": "comment_close",
                                                                            "duplicate_threshold": 0.5}})
         for n, day in ((1, "01"), (2, "02")):
             h.hook(p, "issues", issue_payload(n, "Crash parsing empty config", "KeyError when config.toml is empty",
@@ -357,7 +363,7 @@ def test_publish_through_real_github_adapter_against_mock_forge(tmp_path: Path) 
             ("PATCH", "/api/v3/repos/acme/demo/issues/2"),
         ]
         assert "#1" in mock.requests[0]["json"]["body"] and mock.requests[1]["json"] == {"labels": ["duplicate"]}
-        assert mock.requests[0]["headers"]["Authorization"] == "Bearer tok-9"
+        assert mock.requests[0]["headers"]["Authorization"] == f"Bearer {token}"
     finally:
         h.close()
         mock.srv.shutdown()
@@ -367,7 +373,7 @@ def test_delivery_log_records_accepted_replayed_and_rejected(web: Harness) -> No
     p = make_project(web)
     web.hook(p, "pull_request", pr_payload(), "d1")
     web.hook(p, "pull_request", pr_payload(), "d1")  # redelivery
-    web.hook(p, "pull_request", pr_payload(), "d2", secret="wrong-secret-value")
+    web.hook(p, "pull_request", pr_payload(), "d2", secret=secrets.token_urlsafe(24))
     web.hook(p, "push", {"ref": "refs/heads/main"}, "d3")
     status, page = web.req("GET", "/api/deliveries")
     assert status == 200 and page["total"] == 4
@@ -406,7 +412,9 @@ def test_oversized_webhook_is_logged_as_rejected(web: Harness, monkeypatch: pyte
     assert (row["outcome"], row["http_status"]) == ("rejected", 413)
 
 
-def scrape(web: Harness, token: str | None = "s3cret") -> tuple[int, dict[str, float], str]:
+def scrape(web: Harness, token: str | None = "") -> tuple[int, dict[str, float], str]:
+    if token == "":
+        token = web.metrics_token
     r = urllib.request.Request(web.base + "/metrics", headers={"Authorization": f"Bearer {token}"} if token else {})
     try:
         resp = urllib.request.urlopen(r)
@@ -423,15 +431,15 @@ def scrape(web: Harness, token: str | None = "s3cret") -> tuple[int, dict[str, f
 
 def test_metrics_disabled_without_token_and_auth_with_one(web: Harness) -> None:
     assert scrape(web)[0] == 404  # no token configured: endpoint does not exist
-    web.app.metrics_token = "s3cret"
+    web.app.metrics_token = web.metrics_token
     assert scrape(web, None)[0] == 401
-    assert scrape(web, "wrong")[0] == 401
+    assert scrape(web, secrets.token_urlsafe(24))[0] == 401
     status, _, ctype = scrape(web)
     assert status == 200 and ctype.startswith("text/plain; version=0.0.4")
 
 
 def test_metrics_report_queue_outbox_and_webhook_outcomes(web: Harness) -> None:
-    web.app.metrics_token = "s3cret"
+    web.app.metrics_token = web.metrics_token
     p = make_project(web)
     _, m, _ = scrape(web)
     # idle project: every series exists at 0
@@ -440,7 +448,7 @@ def test_metrics_report_queue_outbox_and_webhook_outcomes(web: Harness) -> None:
 
     web.hook(p, "pull_request", pr_payload(), "d1")
     web.hook(p, "pull_request", pr_payload(), "d1")                      # duplicate
-    web.hook(p, "pull_request", pr_payload(), "d2", secret="wrong-secret-value")  # rejected
+    web.hook(p, "pull_request", pr_payload(), "d2", secret=secrets.token_urlsafe(24))  # rejected
     web.hook(p, "push", {}, "d3")                                         # ignored
     _, m, _ = scrape(web)
     assert m['rrm_webhook_deliveries_total{project="demo",outcome="queued"}'] == 1
@@ -614,7 +622,7 @@ def test_redeliver_refuses_unreplayable_deliveries(web: Harness, monkeypatch: py
     p = make_project(web)
     web.hook(p, "pull_request", pr_payload(), "ok")
     web.hook(p, "pull_request", pr_payload(), "ok")  # duplicate
-    web.hook(p, "pull_request", pr_payload(), "bad", secret="wrong-secret-value")  # rejected: unauthenticated body
+    web.hook(p, "pull_request", pr_payload(), "bad", secret=secrets.token_urlsafe(24))  # rejected: unauthenticated body
     monkeypatch.setattr(server, "MAX_STORED_PAYLOAD", 5)
     web.hook(p, "pull_request", pr_payload(), "big")
     items = web.req("GET", "/api/deliveries")[1]["items"]
@@ -658,7 +666,7 @@ def test_redeliver_ignored_replays_only_eligible_deliveries(web: Harness) -> Non
     p = make_project(web, review_prs=False)
     web.hook(p, "ping", {"zen": "hi"}, "ping1")
     web.hook(p, "pull_request", pr_payload(), "a")
-    web.hook(p, "pull_request", pr_payload(), "bad", secret="wrong-secret-value")
+    web.hook(p, "pull_request", pr_payload(), "bad", secret=secrets.token_urlsafe(24))
     web.hook(p, "push", {"ref": "refs/heads/main"}, "push1")
     url = f"/api/projects/{p['id']}/redeliver-ignored"
     # policy unchanged: PR and push are replayed but stay ignored; the ping is skipped
@@ -699,7 +707,7 @@ def test_redeliver_selected_replays_only_chosen_deliveries(web: Harness) -> None
     p = make_project(web, review_prs=False)
     for i in range(3):
         web.hook(p, "pull_request", pr_payload(10 + i), f"d{i}")
-    web.hook(p, "pull_request", pr_payload(), "bad", secret="wrong-secret-value")
+    web.hook(p, "pull_request", pr_payload(), "bad", secret=secrets.token_urlsafe(24))
     web.req("PUT", f"/api/projects/{p['id']}", {"policy": {"review_prs": True}})
     ids = {r["delivery_id"]: r["id"] for r in web.req("GET", "/api/deliveries")[1]["items"]}
     url = f"/api/projects/{p['id']}/redeliver-selected"
@@ -803,7 +811,7 @@ def test_redeliver_all_pages_through_every_original_payload(web: Harness, monkey
     p = make_project(web)
     for n in (1, 2, 3):
         web.hook(p, "pull_request", pr_payload(n), f"d{n}")
-    web.hook(p, "pull_request", pr_payload(9), "bad", secret="wrong-secret-value")  # no stored payload
+    web.hook(p, "pull_request", pr_payload(9), "bad", secret=secrets.token_urlsafe(24))  # no stored payload
     for jid in [j["id"] for j in web.req("GET", "/api/jobs")[1]["items"]]:
         web.db.finish_job(jid)  # all done, so replays create fresh jobs
     url = f"/api/projects/{p['id']}/redeliver-all"
@@ -924,9 +932,9 @@ def test_native_tls_serves_https(tmp_path: Path) -> None:
 
 
 def _login_as(web: Harness, name: str, role: str) -> None:
-    web.db.create_user(name, "correct horse", role)
+    web.db.create_user(name, web.password, role)
     web.cookie = ""
-    assert web.req("POST", "/api/login", {"username": name, "password": "correct horse"})[0] == 200
+    assert web.req("POST", "/api/login", {"username": name, "password": web.password})[0] == 200
 
 
 def test_roles_limit_what_each_user_may_do(web: Harness) -> None:
@@ -940,27 +948,27 @@ def test_roles_limit_what_each_user_may_do(web: Harness) -> None:
     assert web.req("GET", "/api/users")[1]["items"] == []
     for method, path, body in (("POST", "/api/projects", {"slug": "z"}), ("POST", f"/api/projects/{p['id']}/sync", {}),
                                ("POST", "/api/outbox/bulk", {"ids": [1], "action": "drop"}),
-                               ("POST", "/api/maintenance/cleanup", {}), ("POST", "/api/users", {"username": "u", "password": "passwordx"})):
+                               ("POST", "/api/maintenance/cleanup", {}), ("POST", "/api/users", {"username": "u", "password": secrets.token_urlsafe(24)})):
         assert web.req(method, path, body)[0] == 403, path
     _login_as(web, "approver1", "approver")
     assert web.req("POST", "/api/outbox/bulk", {"ids": [], "action": "drop"})[0] != 403  # allowed (validation may still 400)
     assert web.req("POST", f"/api/projects/{p['id']}/sync", {})[0] == 403
     assert web.req("GET", f"/api/projects/{p['id']}")[1]["webhook_secret"] == ""
-    assert web.req("POST", "/api/password", {"current": "wrong", "new": "whatever123"})[0] == 403  # reachable, just wrong
+    assert web.req("POST", "/api/password", {"current": secrets.token_urlsafe(24), "new": secrets.token_urlsafe(24)})[0] == 403  # reachable, just wrong
     web.cookie = ""
-    web.req("POST", "/api/login", {"username": "admin", "password": "correct horse"})
+    web.req("POST", "/api/login", {"username": "admin", "password": web.password})
     assert web.req("GET", f"/api/projects/{p['id']}")[1]["webhook_secret"] == p["webhook_secret"]
 
 
 def test_admin_manages_roles_and_keeps_one_admin(web: Harness) -> None:
-    web.db.create_user("bob", "correct horse", "viewer")
+    web.db.create_user("bob", web.password, "viewer")
     users = {u["username"]: u for u in web.req("GET", "/api/users")[1]["items"]}
     assert users["bob"]["role"] == "viewer"
     assert web.req("PUT", f"/api/users/{users['bob']['id']}", {"role": "approver"})[0] == 200
     assert web.db.one("SELECT role FROM users WHERE username='bob'")["role"] == "approver"
     assert web.req("PUT", f"/api/users/{users['bob']['id']}", {"role": "root"})[0] == 400
     assert web.req("PUT", f"/api/users/{users['admin']['id']}", {"role": "viewer"})[0] == 400  # own role
-    assert web.req("POST", "/api/users", {"username": "carol", "password": "correct horse", "role": "nope"})[0] == 400
+    assert web.req("POST", "/api/users", {"username": "carol", "password": web.password, "role": "nope"})[0] == 400
     # with a second admin the first may be demoted by them, but the last admin can never go
     web.db.set_role(users["bob"]["id"], "admin")
     web.db.set_role(users["admin"]["id"], "viewer")
@@ -1005,37 +1013,40 @@ def test_totp_matches_rfc6238_vector() -> None:
 
 
 def test_two_factor_login_flow(web: Harness) -> None:
+    from rrm.web import totp
+
     _, t = web.req("POST", "/api/me/totp/setup")
+    bad_code = f"{secrets.randbelow(1_000_000):06d}"
+    while any(bad_code == totp.code_at(t["secret"], int(time.time() // totp.STEP) + step) for step in range(-2, 3)):
+        bad_code = f"{secrets.randbelow(1_000_000):06d}"
     assert web.req("GET", "/api/me/totp")[1]["enabled"] is False  # not active until proven
-    assert web.req("POST", "/api/me/totp/enable", {"code": "000000"})[0] == 400
+    assert web.req("POST", "/api/me/totp/enable", {"code": bad_code})[0] == 400
     assert web.req("POST", "/api/me/totp/enable", {"code": _login_code(web, t["secret"])})[0] == 200
     assert "secret" not in web.db.one("SELECT totp_secret FROM users")["totp_secret"]  # stored sealed, not raw
     web.cookie = ""
-    s, r = web.req("POST", "/api/login", {"username": "admin", "password": "correct horse"})
+    s, r = web.req("POST", "/api/login", {"username": "admin", "password": web.password})
     assert s == 200 and r == {"totp_required": True} and web.cookie == ""
-    assert web.req("POST", "/api/login", {"username": "admin", "password": "correct horse", "code": "123456"})[0] == 401
+    assert web.req("POST", "/api/login", {"username": "admin", "password": web.password, "code": bad_code})[0] == 401
     # the code used to enable 2FA is burnt, so a fresh login needs the next step's code
     code = _login_code(web, t["secret"])
     used = web.db.one("SELECT totp_last FROM users")["totp_last"]
-    from rrm.web import totp
-    import time
     nxt = totp.code_at(t["secret"], int(time.time() // 30) + 1) if used >= int(time.time() // 30) else code
-    assert web.req("POST", "/api/login", {"username": "admin", "password": "correct horse", "code": nxt})[0] == 200
-    assert web.req("POST", "/api/me/totp/disable", {"password": "wrong"})[0] == 403
-    assert web.req("POST", "/api/me/totp/disable", {"password": "correct horse"})[0] == 200
+    assert web.req("POST", "/api/login", {"username": "admin", "password": web.password, "code": nxt})[0] == 200
+    assert web.req("POST", "/api/me/totp/disable", {"password": secrets.token_urlsafe(24)})[0] == 403
+    assert web.req("POST", "/api/me/totp/disable", {"password": web.password})[0] == 200
     assert web.req("GET", "/api/me/totp")[1]["enabled"] is False
 
 
 def test_failed_logins_lock_the_account(web: Harness) -> None:
-    web.db.create_user("victim", "correct horse", "viewer")
+    web.db.create_user("victim", web.password, "viewer")
     web.cookie = ""
     for i in range(11):
-        s = web.req("POST", "/api/login", {"username": "Victim", "password": f"guess{i}"},
+        s = web.req("POST", "/api/login", {"username": "Victim", "password": secrets.token_urlsafe(24)},
                     headers={"X-Forwarded-For": f"10.0.0.{i}"})[0]
         if s == 429:
             break
     assert s == 429
-    assert web.req("POST", "/api/login", {"username": "victim", "password": "correct horse"})[0] == 429
+    assert web.req("POST", "/api/login", {"username": "victim", "password": web.password})[0] == 429
 
 
 def test_api_tokens_authenticate_without_csrf_and_cannot_manage_account(web: Harness) -> None:
@@ -1049,9 +1060,9 @@ def test_api_tokens_authenticate_without_csrf_and_cannot_manage_account(web: Har
     assert web.req("GET", "/api/projects", headers=auth)[0] == 200
     assert web.req("POST", f"/api/projects/{p['id']}/sync", {}, headers=auth, csrf=False)[0] != 401
     assert web.req("GET", "/api/me/tokens", headers=auth)[0] == 403
-    assert web.req("GET", "/api/projects", headers={"Authorization": "Bearer rrm_nope"})[0] == 401
+    assert web.req("GET", "/api/projects", headers={"Authorization": f"Bearer rrm_{secrets.token_urlsafe(24)}"})[0] == 401
     assert web.db.one("SELECT last_used_at FROM api_tokens")["last_used_at"]
-    web.req("POST", "/api/login", {"username": "admin", "password": "correct horse"})
+    web.req("POST", "/api/login", {"username": "admin", "password": web.password})
     assert web.req("DELETE", f"/api/me/tokens/{web.req('GET', '/api/me/tokens')[1]['items'][0]['id']}")[0] == 200
     web.cookie = ""
     assert web.req("GET", "/api/projects", headers=auth)[0] == 401
@@ -1063,8 +1074,9 @@ def test_backup_restore_roundtrip(tmp_path: Path) -> None:
     src, dst, arc = tmp_path / "src", tmp_path / "dst", tmp_path / "b.tar.gz"
     (src / "projects" / "p").mkdir(parents=True)
     db = WebDB(src / "web.db")
-    db.create_user("u", "correct horse")
-    (src / "secret.key").write_text("k")
+    db.create_user("u", secrets.token_urlsafe(24))
+    key = secrets.token_urlsafe(24)
+    (src / "secret.key").write_text(key)
     import sqlite3
     sqlite3.connect(src / "projects" / "p" / "m.db").executescript("CREATE TABLE t(x); INSERT INTO t VALUES (1);")
     assert main(["--data-dir", str(src), "web", "backup", str(arc)]) == 0  # server "running": db still open
@@ -1072,7 +1084,7 @@ def test_backup_restore_roundtrip(tmp_path: Path) -> None:
     assert main(["--data-dir", str(src), "web", "backup", str(arc)]) == 1  # no clobbering
     assert main(["--data-dir", str(dst), "web", "restore", str(arc)]) == 0
     assert WebDB(dst / "web.db").user_count() == 1
-    assert (dst / "secret.key").read_text() == "k"
+    assert (dst / "secret.key").read_text() == key
     assert sqlite3.connect(dst / "projects" / "p" / "m.db").execute("SELECT x FROM t").fetchone() == (1,)
     assert main(["--data-dir", str(dst), "web", "restore", str(arc)]) == 1  # refuses without --force
     assert main(["--data-dir", str(dst), "web", "restore", str(arc), "--force"]) == 0
@@ -1179,7 +1191,7 @@ def _sink() -> tuple[http.server.ThreadingHTTPServer, str]:
     SlackSink.bodies, SlackSink.status = [], 200
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlackSink)
     threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
-    return srv, f"http://127.0.0.1:{srv.server_address[1]}/hook/SECRET"
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}/hook/{secrets.token_urlsafe(24)}"
 
 
 def test_slack_channel_is_notified_of_pending_items_and_hides_its_url(web: Harness) -> None:
@@ -1187,8 +1199,8 @@ def test_slack_channel_is_notified_of_pending_items_and_hides_its_url(web: Harne
     try:
         p = make_project(web)
         s, ch = web.req("POST", "/api/channels", {"name": "ops", "kind": "slack", "target": url, "events": ["outbox_pending"]})
-        assert s == 200 and "SECRET" not in json.dumps(ch) and ch["target_hint"].endswith("/…")
-        assert "SECRET" not in json.dumps(web.req("GET", "/api/channels")[1])
+        assert s == 200 and url.rsplit("/", 1)[-1] not in json.dumps(ch) and ch["target_hint"].endswith("/…")
+        assert url.rsplit("/", 1)[-1] not in json.dumps(web.req("GET", "/api/channels")[1])
         web.hook(p, "pull_request", pr_payload(), "d1")
         web.drain()
         web.worker.notifier.flush()
@@ -1220,6 +1232,7 @@ def test_channel_validation_and_permissions(web: Harness) -> None:
 
 def test_outbound_webhook_is_signed_and_needs_a_secret(web: Harness) -> None:
     seen: list[tuple[dict[str, str], bytes]] = []
+    secret = secrets.token_urlsafe(24)
 
     class Hook(http.server.BaseHTTPRequestHandler):
         def do_POST(self) -> None:
@@ -1237,13 +1250,13 @@ def test_outbound_webhook_is_signed_and_needs_a_secret(web: Harness) -> None:
         p = make_project(web)
         base = {"name": "hook", "kind": "webhook", "target": url, "events": ["outbox_pending"]}
         assert web.req("POST", "/api/channels", base)[0] == 400  # unsigned webhooks are refused
-        s, ch = web.req("POST", "/api/channels", {**base, "secret": "s3cret-s3cret-s3cret"})
-        assert s == 200 and ch["has_secret"] and "s3cret" not in json.dumps(ch)
+        s, ch = web.req("POST", "/api/channels", {**base, "secret": secret})
+        assert s == 200 and ch["has_secret"] and secret not in json.dumps(ch)
         web.hook(p, "pull_request", pr_payload(), "d1")
         web.drain()
         web.worker.notifier.flush()
         headers, body = seen[0]
-        expect = "sha256=" + hmac.new(b"s3cret-s3cret-s3cret", body, hashlib.sha256).hexdigest()
+        expect = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
         assert headers["x-rrm-signature"] == expect and headers["x-rrm-event"] == "outbox_pending"
         data = json.loads(body)
         assert data["project"] == p["slug"] and data["event"] == "outbox_pending" and data["outbox_id"]
@@ -1265,7 +1278,7 @@ def test_bitbucket_webhook_and_gitea_alias(web: Harness) -> None:
             "X-Event-Key": event, "X-Request-UUID": uuid, "X-Hub-Signature": f"sha256={sig}"})
 
     pr = {"pullrequest": {"id": 4, "title": "auth: loader", "author": {"nickname": "Alice"}}}
-    assert send("pullrequest:created", pr, "u0", secret="wrong-secret")[0] == 401
+    assert send("pullrequest:created", pr, "u0", secret=secrets.token_urlsafe(24))[0] == 401
     s, out = send("pullrequest:created", pr, "u1")
     assert s == 200 and out.get("status") != "ignored", out
     assert web.db.q("SELECT ref FROM jobs")[0]["ref"] == "4"
@@ -1278,7 +1291,7 @@ def test_bitbucket_webhook_and_gitea_alias(web: Harness) -> None:
 def test_metrics_job_and_llm_durations(web: Harness) -> None:
     from rrm.web.metrics import TimedLLM
 
-    web.app.metrics_token = "s3cret"
+    web.app.metrics_token = web.metrics_token
     p = make_project(web)
     web.hook(p, "pull_request", pr_payload(), "d1")
     web.drain()
@@ -1576,9 +1589,9 @@ def test_manually_run_only_selected_ready_job_with_project_authorization(web: Ha
     web.db.x("UPDATE jobs SET run_after='2999-01-01T00:00:00+00:00' WHERE id=?", (delayed,))
     approved = web.db.add_outbox(p["id"], None, "issue_triage", "5", body="Approved")
     web.db.x("UPDATE outbox SET status='approved' WHERE id=?", (approved,))
-    web.db.create_user("scoped", "correct horse", "viewer")
+    web.db.create_user("scoped", web.password, "viewer")
     assert web.req("PUT", f"/api/projects/{p['id']}/members", {"username": "scoped", "role": "admin"})[0] == 200
-    web.db.create_user("viewer", "correct horse", "viewer")
+    web.db.create_user("viewer", web.password, "viewer")
     admin_cookie = web.cookie
     started, release = threading.Event(), threading.Event()
 
@@ -1590,10 +1603,10 @@ def test_manually_run_only_selected_ready_job_with_project_authorization(web: Ha
     monkeypatch.setattr(web.worker, "_review_pr", review)
     try:
         web.cookie = ""
-        assert web.req("POST", "/api/login", {"username": "viewer", "password": "correct horse"})[0] == 200
+        assert web.req("POST", "/api/login", {"username": "viewer", "password": web.password})[0] == 200
         assert web.req("POST", f"/api/jobs/{selected}/run")[0] == 403
         web.cookie = ""
-        assert web.req("POST", "/api/login", {"username": "scoped", "password": "correct horse"})[0] == 200
+        assert web.req("POST", "/api/login", {"username": "scoped", "password": web.password})[0] == 200
         assert web.req("POST", f"/api/jobs/{foreign}/run")[0] == 403
         assert web.req("POST", f"/api/jobs/{delayed}/run")[0] == 409
         assert web.req("POST", f"/api/jobs/{selected}/run")[1] == {"id": selected, "started": True}
@@ -1711,11 +1724,11 @@ def test_openapi_lists_every_route_with_auth_and_role(web: Harness) -> None:
 
 
 def test_sessions_can_be_listed_and_revoked_but_only_your_own(web: Harness) -> None:
-    web.db.create_user("eve", "correct horse", "viewer")
+    web.db.create_user("eve", web.password, "viewer")
 
     def login(name: str) -> str:
         web.cookie = ""
-        assert web.req("POST", "/api/login", {"username": name, "password": "correct horse"})[0] == 200
+        assert web.req("POST", "/api/login", {"username": name, "password": web.password})[0] == 200
         return web.cookie
 
     first, second = login("eve"), login("eve")
@@ -1728,7 +1741,7 @@ def test_sessions_can_be_listed_and_revoked_but_only_your_own(web: Harness) -> N
     assert web.req("DELETE", f"/api/me/sessions/{victim}")[0] == 200
     assert web.req("DELETE", f"/api/me/sessions/{victim}")[0] == 404
 
-    web.db.create_user("mallory", "correct horse", "viewer")
+    web.db.create_user("mallory", web.password, "viewer")
     mine = login("mallory")
     web.cookie = second
     theirs = web.req("GET", "/api/me/sessions")[1]["items"]
@@ -1752,7 +1765,7 @@ def test_recovery_codes_replace_a_lost_authenticator_once_each(web: Harness) -> 
 
     def login(code: str) -> int:
         web.cookie = ""
-        return web.req("POST", "/api/login", {"username": "admin", "password": "correct horse", "code": code})[0]
+        return web.req("POST", "/api/login", {"username": "admin", "password": web.password, "code": code})[0]
 
     assert login(codes[0].upper().replace("-", " ")) == 200  # case and separator do not matter
     assert login(codes[0]) == 401  # single use
@@ -1760,10 +1773,10 @@ def test_recovery_codes_replace_a_lost_authenticator_once_each(web: Harness) -> 
     assert web.db.one("SELECT COUNT(*) n FROM recovery_codes")["n"] == 9
 
     assert login(codes[1]) == 200
-    assert web.req("POST", "/api/me/totp/recovery-codes", {"password": "wrong"})[0] == 403
-    fresh = web.req("POST", "/api/me/totp/recovery-codes", {"password": "correct horse"})[1]["recovery_codes"]
+    assert web.req("POST", "/api/me/totp/recovery-codes", {"password": secrets.token_urlsafe(24)})[0] == 403
+    fresh = web.req("POST", "/api/me/totp/recovery-codes", {"password": web.password})[1]["recovery_codes"]
     assert login(codes[2]) == 401 and login(fresh[0]) == 200  # regenerating invalidates the old set
-    web.req("POST", "/api/me/totp/disable", {"password": "correct horse"})
+    web.req("POST", "/api/me/totp/disable", {"password": web.password})
     assert web.db.one("SELECT COUNT(*) n FROM recovery_codes")["n"] == 0
 
 
@@ -2068,7 +2081,7 @@ def test_project_roles_lift_a_user_on_that_project_only(web: Harness) -> None:
         web.hook(proj, "pull_request", pr_payload(n), d)
     web.drain()
     items = {i["project_id"]: i["id"] for i in web.req("GET", "/api/outbox?status=pending")[1]["items"]}
-    web.db.create_user("carol", "correct horse", "viewer")
+    web.db.create_user("carol", web.password, "viewer")
     s, out = web.req("PUT", f"/api/projects/{a['id']}/members", {"username": "carol", "role": "approver"})
     assert s == 200 and out["items"] == [{"username": "carol", "role": "approver"}]
     admin_cookie = web.cookie
@@ -2096,7 +2109,7 @@ def test_project_roles_lift_a_user_on_that_project_only(web: Harness) -> None:
 
 def _login_as_existing(web: Harness, name: str) -> None:
     web.cookie = ""
-    assert web.req("POST", "/api/login", {"username": name, "password": "correct horse"})[0] == 200
+    assert web.req("POST", "/api/login", {"username": name, "password": web.password})[0] == 200
 
 
 def test_project_settings_export_has_no_credentials_and_imports_back(web: Harness) -> None:
@@ -2164,7 +2177,7 @@ def test_register_webhook_needs_public_url_and_token_then_reports_the_forge_resu
     assert web.req("POST", f"/api/projects/{p['id']}/webhook")[0] == 400  # no --public-url
     web.app.public_url = "https://rrm.example"
     assert web.req("POST", f"/api/projects/{p['id']}/webhook")[0] == 400  # no token
-    web.req("PUT", f"/api/projects/{p['id']}", {"token": "t0ken-value"})
+    web.req("PUT", f"/api/projects/{p['id']}", {"token": secrets.token_urlsafe(24)})
     calls = []
 
     class Forge:
@@ -2243,7 +2256,7 @@ def _sso_flow(web: Harness, idp: FakeIdP, **claims: Any) -> tuple[int, str, str]
     state_cookie = r.getheader("Set-Cookie").split(";")[0]
     idp.claims = {"iss": "https://idp.example", "aud": "rrm", "exp": time.time() + 60, "nonce": q["nonce"], "sub": "u1",
                   "email": "dana@corp.example", **claims}
-    r = get(f"/api/oidc/callback?code=abc&state={q['state']}", state_cookie)
+    r = get(f"/api/oidc/callback?code={secrets.token_urlsafe(24)}&state={q['state']}", state_cookie)
     # PKCE: the verifier sent to the token endpoint hashes to the challenge sent to the authorize endpoint
     if idp.token_requests:
         digest = base64.urlsafe_b64encode(hashlib.sha256(idp.token_requests[-1]["code_verifier"].encode()).digest()).rstrip(b"=")
@@ -2256,7 +2269,7 @@ def test_oidc_sign_in_provisions_a_user_and_rejects_bad_tokens(web: Harness) -> 
     from rrm.web.oidc import OIDC
     idp = FakeIdP()
     web.app.public_url = "https://rrm.example"
-    web.app.oidc = OIDC("https://idp.example", "rrm", "shh", "approver", "corp.example", fetch=idp)
+    web.app.oidc = OIDC("https://idp.example", "rrm", secrets.token_urlsafe(24), "approver", "corp.example", fetch=idp)
     assert web.req("GET", "/api/session")[1]["oidc"] is True
     status, loc, session = _sso_flow(web, idp)
     assert status == 302 and loc == "https://rrm.example/" and session
@@ -2282,7 +2295,7 @@ def test_oidc_sign_in_provisions_a_user_and_rejects_bad_tokens(web: Harness) -> 
         assert status == 403 and not session, alg
     idp.header = {"alg": "RS256", "kid": "k1"}
     # a local account is never taken over by a matching e-mail address
-    web.db.create_user("local@corp.example", "correct horse", "admin")
+    web.db.create_user("local@corp.example", web.password, "admin")
     status, _, session = _sso_flow(web, idp, email="local@corp.example", sub="u4")
     assert status == 403 and not session
 
@@ -2291,12 +2304,13 @@ def test_oidc_state_is_single_use_and_bound_to_the_browser(web: Harness) -> None
     from rrm.web.oidc import OIDC
     idp = FakeIdP()
     web.app.public_url = "https://rrm.example"
-    web.app.oidc = OIDC("https://idp.example", "rrm", "shh", fetch=idp)
-    rec = {"state": "s1", "nonce": "n", "verifier": "v"}
+    web.app.oidc = OIDC("https://idp.example", "rrm", secrets.token_urlsafe(24), fetch=idp)
+    rec = {key: secrets.token_urlsafe(24) for key in ("state", "nonce", "verifier")}
     web.db.oidc_put(rec, 600)
-    assert web.db.oidc_take("s1") == rec and web.db.oidc_take("s1") is None  # replay fails
-    web.db.oidc_put({"state": "s2", "nonce": "n", "verifier": "v"}, -1)
-    assert web.db.oidc_take("s2") is None  # expired
+    assert web.db.oidc_take(rec["state"]) == rec and web.db.oidc_take(rec["state"]) is None  # replay fails
+    expired = {key: secrets.token_urlsafe(24) for key in ("state", "nonce", "verifier")}
+    web.db.oidc_put(expired, -1)
+    assert web.db.oidc_take(expired["state"]) is None  # expired
     assert web.req("GET", "/api/oidc/callback?code=x&state=s3")[0] == 400  # no matching cookie
     web.app.oidc = None
     assert web.req("GET", "/api/oidc/login")[0] == 404
@@ -2306,32 +2320,35 @@ def test_github_app_credentials_mint_cached_installation_tokens(web: Harness, mo
     from rrm.web import github_app
 
     p = make_project(web)
-    pem = "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"
+    key_body = secrets.token_hex(24)
+    jwt = ".".join(secrets.token_urlsafe(24) for _ in range(3))
+    installation_token = secrets.token_urlsafe(24)
+    pem = f"-----BEGIN RSA PRIVATE KEY-----\n{key_body}\n-----END RSA PRIVATE KEY-----"
     bad = [{"github_app": {"app_id": "x", "installation_id": "1", "private_key": pem}},
            {"github_app": {"app_id": "1", "installation_id": "1", "private_key": "nope"}}]
     for body in bad:
         assert web.req("PUT", f"/api/projects/{p['id']}", body)[0] == 400
     s, out = web.req("PUT", f"/api/projects/{p['id']}", {"github_app": {"app_id": "12", "installation_id": "34", "private_key": pem}})
-    assert s == 200 and out["github_app"] == {"app_id": "12", "installation_id": "34"} and "abc" not in json.dumps(out)
+    assert s == 200 and out["github_app"] == {"app_id": "12", "installation_id": "34"} and key_body not in json.dumps(out)
     assert web.req("PUT", f"/api/projects/{p['id']}", {"name": "Renamed"})[1]["github_app"]["app_id"] == "12"  # key kept
     assert web.db.get_project(p["id"])["llm"]["github_app"]["private_key"] == pem
     assert web.req("GET", f"/api/projects/{p['id']}/export")[1]["llm"].keys() == {"provider", "model", "base_url"}
 
     signed, requested = [], []
-    monkeypatch.setattr(github_app, "make_jwt", lambda app_id, key, now=None: signed.append((app_id, key)) or "jwt.value.sig")
+    monkeypatch.setattr(github_app, "make_jwt", lambda app_id, key, now=None: signed.append((app_id, key)) or jwt)
 
     def fake_open(req):
         requested.append((req.full_url, req.headers["Authorization"]))
-        return json.dumps({"token": "ghs_inst", "expires_at": "2099-01-01T00:00:00Z"}).encode()
+        return json.dumps({"token": installation_token, "expires_at": "2099-01-01T00:00:00Z"}).encode()
 
     monkeypatch.setattr(github_app, "_urlopen_retry", fake_open)
     github_app._cache.clear()
     proj = web.db.get_project(p["id"])
-    assert github_app.installation_token(proj) == "ghs_inst" and github_app.installation_token(proj) == "ghs_inst"
+    assert github_app.installation_token(proj) == installation_token and github_app.installation_token(proj) == installation_token
     assert len(requested) == 1 and requested[0][0].endswith("/app/installations/34/access_tokens")  # second call was cached
-    assert requested[0][1] == "Bearer jwt.value.sig" and signed == [("12", pem)]
+    assert requested[0][1] == f"Bearer {jwt}" and signed == [("12", pem)]
     # the adapter then authenticates with the installation token
-    assert _REAL_PROJECT_ADAPTER(proj).token == "ghs_inst"
+    assert _REAL_PROJECT_ADAPTER(proj).token == installation_token
     # an empty github_app removes it
     assert web.req("PUT", f"/api/projects/{p['id']}", {"github_app": {}})[1]["github_app"] is None
 
@@ -2450,7 +2467,7 @@ def test_oidc_group_claim_maps_to_a_role_at_every_sign_in(web: Harness) -> None:
     from rrm.web.oidc import OIDC
     idp = FakeIdP()
     web.app.public_url = "https://rrm.example"
-    web.app.oidc = OIDC("https://idp.example", "rrm", "shh", "viewer", fetch=idp, role_claim="groups",
+    web.app.oidc = OIDC("https://idp.example", "rrm", secrets.token_urlsafe(24), "viewer", fetch=idp, role_claim="groups",
                         role_map={"devs": "approver", "ops": "admin"})
     _, _, session = _sso_flow(web, idp, groups=["devs", "ops", "other"])
     web.cookie = session
@@ -2768,7 +2785,7 @@ def test_patch_mail_is_reviewed_and_the_review_mailed_back(web: Harness, monkeyp
         sig = sig or hmac.new(p["webhook_secret"].encode(), body, hashlib.sha256).hexdigest()
         return web.req("POST", f"/hooks/{p['slug']}/mail", raw=body, csrf=False, headers={"X-RRM-Signature": f"sha256={sig}"})
 
-    assert post(_patch_mail(BAD_DIFF), "0" * 64)[0] == 401
+    assert post(_patch_mail(BAD_DIFF), secrets.token_hex(32))[0] == 401
     assert post(_patch_mail("", mid="m2"))[1]["reason"] == "no patch in the message"
     assert post(_patch_mail(BAD_DIFF, reply=True, mid="m3"))[1]["reason"] == "reply"
     assert post(_patch_mail(BAD_DIFF))[1]["status"] == "queued"
@@ -2792,7 +2809,7 @@ def test_gerrit_and_azure_webhooks_need_the_token_and_match_the_repository(web: 
     ev = {"type": "patchset-created", "change": {"project": "acme/demo", "number": 5, "subject": "Fix", "owner": {"username": "al"}},
           "patchSet": {"number": 1}}
     assert post(g, ev, {})[0] == 401
-    assert post(g, ev, {"X-Webhook-Token": "wrong"})[0] == 401
+    assert post(g, ev, {"X-Webhook-Token": secrets.token_urlsafe(24)})[0] == 401
     assert post(g, ev, {"X-Webhook-Token": g["webhook_secret"]})[1]["status"] == "queued"
     other = {**ev, "change": {**ev["change"], "project": "other/repo"}}
     assert post(g, other, {"X-Webhook-Token": g["webhook_secret"]})[1]["reason"].startswith("event is for another repository")
@@ -2804,7 +2821,7 @@ def test_gerrit_and_azure_webhooks_need_the_token_and_match_the_repository(web: 
     basic = "Basic " + b64.b64encode(f"hook:{az['webhook_secret']}".encode()).decode()
     pr = {"eventType": "git.pullrequest.created", "id": "e1", "resource": {
         "pullRequestId": 9, "title": "Fix", "createdBy": {"uniqueName": "al@x"}, "repository": {"name": "repo", "project": {"name": "demo"}}}}
-    assert post(az, pr, {"Authorization": "Basic " + b64.b64encode(b"hook:nope").decode()})[0] == 401
+    assert post(az, pr, {"Authorization": "Basic " + b64.b64encode(f"hook:{secrets.token_urlsafe(24)}".encode()).decode()})[0] == 401
     assert post(az, pr, {"Authorization": basic})[1]["status"] == "queued"
     done = {**pr, "id": "e2", "eventType": "git.pullrequest.updated", "resource": {**pr["resource"], "status": "completed"}}
     assert post(az, done, {"Authorization": basic})[1]["status"] == "ignored"
@@ -2926,7 +2943,8 @@ def _fake_directory(users: dict[str, tuple[str, list[str]]]):
 def test_ldap_login_maps_groups_and_never_takes_over_local_accounts(web: Harness) -> None:
     from rrm.web.ldapauth import LDAP, escape_dn
 
-    users = {"uid=ann,ou=p": ("ann-pass", ["cn=ops,ou=g", "CN=Rrm-Admins,ou=g"]), "uid=bob,ou=p": ("bob-pass", [])}
+    ann_password, bob_password, directory_password = (secrets.token_urlsafe(24) for _ in range(3))
+    users = {"uid=ann,ou=p": (ann_password, ["cn=ops,ou=g", "CN=Rrm-Admins,ou=g"]), "uid=bob,ou=p": (bob_password, [])}
     srv = _fake_directory(users)
     web.app.ldap = LDAP(f"ldap://127.0.0.1:{srv.getsockname()[1]}", "uid={user},ou=p", role_map={"cn=rrm-admins,ou=g": "admin"})
 
@@ -2934,25 +2952,25 @@ def test_ldap_login_maps_groups_and_never_takes_over_local_accounts(web: Harness
         web.cookie = ""
         return web.req("POST", "/api/login", {"username": name, "password": pw})[0]
 
-    assert login("ann", "ann-pass") == 200
+    assert login("ann", ann_password) == 200
     assert web.db.one("SELECT role FROM users WHERE username='ann'")["role"] == "admin"
-    assert login("bob", "bob-pass") == 200
+    assert login("bob", bob_password) == 200
     assert web.db.one("SELECT role FROM users WHERE username='bob'")["role"] == "viewer"
-    assert login("ann", "wrong") == 401
-    assert login("nobody", "x") == 401
+    assert login("ann", secrets.token_urlsafe(24)) == 401
+    assert login("nobody", secrets.token_urlsafe(24)) == 401
     assert login("bob", "") == 401  # an empty password must not be an anonymous bind
     # "admin" is a local account: the directory is never consulted for it, even with a matching directory password
-    users["uid=admin,ou=p"] = ("directory-pass", [])
-    assert login("admin", "directory-pass") == 401
-    assert login("admin", "correct horse") == 200
+    users["uid=admin,ou=p"] = (directory_password, [])
+    assert login("admin", directory_password) == 401
+    assert login("admin", web.password) == 200
     assert escape_dn("a,uid=root") == "a\\,uid\\=root"
     srv.close()
 
 
 # ---- SCIM provisioning ----
 def test_scim_provisions_deactivates_and_never_touches_other_accounts(web: Harness) -> None:
-    web.app.scim_token = "scim-secret"
-    auth = {"Authorization": "Bearer scim-secret", "Content-Type": "application/scim+json"}
+    web.app.scim_token = secrets.token_urlsafe(24)
+    auth = {"Authorization": f"Bearer {web.app.scim_token}", "Content-Type": "application/scim+json"}
 
     def call(method: str, path: str, body: Any = None, token: bool = True):
         return web.req(method, "/scim/v2" + path, body, headers=auth if token else {}, csrf=False)
@@ -3122,10 +3140,10 @@ def test_saved_queue_filters_are_private_validated_and_upserted(web: Harness) ->
     assert web.req("POST", "/api/me/filters", {"name": "x", "filter": {"q": 5}})[0] == 400
     assert web.req("POST", "/api/me/filters", {"name": "", "filter": f})[0] == 400
     fid = out["items"][0]["id"]
-    web.db.create_user("eve", "correct horse", "viewer")
+    web.db.create_user("eve", web.password, "viewer")
     admin = web.cookie
     web.cookie = ""
-    assert web.req("POST", "/api/login", {"username": "eve", "password": "correct horse"})[0] == 200
+    assert web.req("POST", "/api/login", {"username": "eve", "password": web.password})[0] == 200
     assert web.req("GET", "/api/me/filters")[1]["items"] == []  # not shared
     assert web.req("DELETE", f"/api/me/filters/{fid}")[0] == 404
     web.cookie = admin
@@ -3147,9 +3165,14 @@ def test_databases_written_by_older_versions_open_and_work(fixture: Path, tmp_pa
     """Fixtures are dumps of state databases created by earlier commits; a new schema or policy key must not break them."""
     import sqlite3
 
+    password = secrets.token_urlsafe(24)
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+    legacy_hash = f"scrypt${salt.hex()}${digest.hex()}"
     path = tmp_path / "old.db"
     con = sqlite3.connect(path)
     con.executescript(fixture.read_text())
+    con.execute("UPDATE users SET pw_hash = ? WHERE username = 'alice'", (legacy_hash,))
     con.commit()
     con.close()
     db = WebDB(path)
@@ -3159,8 +3182,8 @@ def test_databases_written_by_older_versions_open_and_work(fixture: Path, tmp_pa
     db.save_project({"slug": "old", "name": "Old 2", "forge": "github", "repo": "acme/old"}, project["id"])  # updates keep working
     assert db.get_project(project["id"])["name"] == "Old 2"
     assert db.q("SELECT id FROM outbox WHERE project_id = ?", (project["id"],))
-    assert db.check_login("alice", "correct horse battery")
-    db.create_user("bob", "another long password", "viewer")
+    assert db.check_login("alice", password)
+    db.create_user("bob", secrets.token_urlsafe(24), "viewer")
     assert db.enqueue_job(project["id"], "pr_review", "8")
 
 
@@ -3493,7 +3516,7 @@ def _finding_statuses(web: Harness, p: dict[str, Any], fids: list[str]) -> set[s
 
 def test_new_results_are_assigned_round_robin_and_escalate_when_stale(web: Harness) -> None:
     for name in ("ann", "bob", "eve"):
-        web.db.create_user(name, "pw-" + name * 4, "approver")
+        web.db.create_user(name, secrets.token_urlsafe(24), "approver")
     p = make_project(web, assign_to=["ann", "bob", "ghost"], escalate_to=["eve"], escalate_after_hours=2)
     for n in (1, 2, 3):
         web.hook(p, "pull_request", pr_payload(n), f"a{n}")
@@ -3516,7 +3539,7 @@ def test_new_results_are_assigned_round_robin_and_escalate_when_stale(web: Harne
 
 
 def test_quorum_needs_distinct_approvers_and_resets_on_edit(web: Harness) -> None:
-    web.db.create_user("bob", "correct horse", "approver")
+    web.db.create_user("bob", web.password, "approver")
     p = make_project(web, approvals_required=2)
     web.hook(p, "pull_request", pr_payload(), "q1")
     web.drain()
@@ -3528,7 +3551,7 @@ def test_quorum_needs_distinct_approvers_and_resets_on_edit(web: Harness) -> Non
     web.req("PUT", url, {"body": "edited text"})
     assert "approvals" not in web.req("GET", url)[1]["detail"]  # votes were for the old text
     web.req("POST", url + "/approve")
-    assert web.req("POST", "/api/login", {"username": "bob", "password": "correct horse"})[0] == 200  # the cookie is now bob's
+    assert web.req("POST", "/api/login", {"username": "bob", "password": web.password})[0] == 200  # the cookie is now bob's
     s, out = web.req("POST", url + "/approve")
     assert s == 200 and out["status"] == "approved" and out["decided_by"] == "bob"
 
@@ -3562,7 +3585,7 @@ def test_digest_is_sent_once_per_period_and_summarises_the_project(web: Harness,
 
 def test_teams_own_projects_with_quota_budget_and_member_roles(web: Harness) -> None:
     from rrm.web.budget import BudgetExceeded, check
-    web.db.create_user("tina", "correct horse", "viewer")
+    web.db.create_user("tina", web.password, "viewer")
     s, team = web.req("POST", "/api/teams", {"name": "platform", "max_projects": 1, "daily_llm_tokens": 1000})
     assert s == 200 and team["projects"] == []
     assert web.req("POST", "/api/teams", {"name": "platform"})[0] == 400  # names are unique
@@ -3602,28 +3625,29 @@ def test_event_feed_resumes_from_the_cursor_and_is_admin_only(web: Harness) -> N
     assert [i["detail"] for i in more["items"]] == ["x"] and more["next"] > first["next"]
     assert web.req("GET", f"/api/audit/feed?after={more['next']}")[1]["items"] == []
     assert web.req("GET", "/api/audit/feed?after=x")[0] == 400
-    web.db.create_user("vic", "correct horse", "viewer")
-    web.req("POST", "/api/login", {"username": "vic", "password": "correct horse"})
+    web.db.create_user("vic", web.password, "viewer")
+    web.req("POST", "/api/login", {"username": "vic", "password": web.password})
     assert web.req("GET", "/api/audit/feed")[0] == 403
 
 
 def test_secret_references_are_resolved_when_read_and_survive_a_save(web: Harness, tmp_path, monkeypatch) -> None:
-    monkeypatch.setenv("RRM_TEST_TOKEN", "from-the-environment")
+    token, file_secret, rotated = (secrets.token_urlsafe(24) for _ in range(3))
+    monkeypatch.setenv("RRM_TEST_TOKEN", token)
     f = tmp_path / "hook"
-    f.write_text("file-secret-value\n")
+    f.write_text(file_secret + "\n")
     p = make_project(web)
     s, out = web.req("PUT", f"/api/projects/{p['id']}", {"token": "env:RRM_TEST_TOKEN", "webhook_secret": f"file:{f}",
                                                          "llm": {"api_key": "env:RRM_TEST_TOKEN"}})
     assert s == 200 and out["webhook_secret"] == f"file:{f}"
     row = web.db.get_project(p["id"])
-    assert (row["token"], row["webhook_secret"], row["llm"]["api_key"]) == ("from-the-environment", "file-secret-value", "from-the-environment")
+    assert (row["token"], row["webhook_secret"], row["llm"]["api_key"]) == (token, file_secret, token)
     # rotating the value behind the reference needs no save; saving other fields keeps the reference
-    monkeypatch.setenv("RRM_TEST_TOKEN", "rotated")
+    monkeypatch.setenv("RRM_TEST_TOKEN", rotated)
     web.req("PUT", f"/api/projects/{p['id']}", {"name": "Renamed"})
     row = web.db.get_project(p["id"])
-    assert row["token"] == "rotated" and row["refs"]["token"] == "env:RRM_TEST_TOKEN" and row["refs"]["webhook_secret"] == f"file:{f}"
+    assert row["token"] == rotated and row["refs"]["token"] == "env:RRM_TEST_TOKEN" and row["refs"]["webhook_secret"] == f"file:{f}"
     # webhooks are verified against the resolved secret
-    assert web.hook(p, "ping", {}, "ref1", secret="file-secret-value")[0] == 200
+    assert web.hook(p, "ping", {}, "ref1", secret=file_secret)[0] == 200
 
 
 def test_helm_chart_only_references_values_it_defines() -> None:
@@ -3650,7 +3674,7 @@ def _slack_call(web: Harness, key: str, who: str, action: str, oid: int, *, ts: 
 
 
 def test_slack_buttons_decide_queue_items_for_verified_approvers_only(web: Harness, monkeypatch) -> None:
-    key = "slack-signing-secret"
+    key = secrets.token_urlsafe(24)
     assert _slack_call(web, key, "admin", "drop", 1)[0] == 404  # not configured
     monkeypatch.setenv("RRM_SLACK_SIGNING_SECRET", key)
     p = make_project(web)
@@ -3659,7 +3683,7 @@ def test_slack_buttons_decide_queue_items_for_verified_approvers_only(web: Harne
     oid = web.req("GET", "/api/outbox")[1]["items"][0]["id"]
     assert _slack_call(web, key, "admin", "drop", oid, sig="v0=bad")[0] == 401
     assert _slack_call(web, key, "admin", "drop", oid, ts=1)[0] == 401  # replayed
-    web.db.create_user("viewer1", "correct horse", "viewer")
+    web.db.create_user("viewer1", web.password, "viewer")
     s, out = _slack_call(web, key, "viewer1", "drop", oid)
     assert s == 200 and "no approver" in out["text"]
     assert web.req("GET", f"/api/outbox/{oid}")[1]["status"] == "pending"
@@ -3676,22 +3700,24 @@ def test_slack_buttons_decide_queue_items_for_verified_approvers_only(web: Harne
 
 def test_jira_and_linear_channels_create_tickets(web: Harness, monkeypatch) -> None:
     import base64
+    jira_secret = f"me@x.org:{secrets.token_urlsafe(24)}"
+    linear_secret = secrets.token_urlsafe(24)
     sent = []
     monkeypatch.setattr("rrm.web.notify.urlguard.urlopen",
                         lambda req, timeout=None: sent.append((req.full_url, dict(req.header_items()), json.loads(req.data))) or __import__("contextlib").nullcontext())
     from rrm.web.notify import _send_jira, _send_linear
-    _send_jira({"target": "https://x.atlassian.net/OPS", "secret": "me@x.org:tok"}, "PR 1 escalated", "details", {})
+    _send_jira({"target": "https://x.atlassian.net/OPS", "secret": jira_secret}, "PR 1 escalated", "details", {})
     url, hdr, body = sent[0]
     assert url == "https://x.atlassian.net/rest/api/2/issue" and body["fields"]["project"] == {"key": "OPS"}
-    assert base64.b64decode(hdr["Authorization"].split()[1]) == b"me@x.org:tok"
-    _send_linear({"target": "team-0123456789", "secret": "lin_key"}, "PR 1 escalated", "details", {})
+    assert base64.b64decode(hdr["Authorization"].split()[1]) == jira_secret.encode()
+    _send_linear({"target": "team-0123456789", "secret": linear_secret}, "PR 1 escalated", "details", {})
     assert sent[1][0] == "https://api.linear.app/graphql" and sent[1][2]["variables"]["t"] == "team-0123456789"
-    ok = {"kind": "jira", "events": ["escalated"], "secret": "me@x.org:tok"}
+    ok = {"kind": "jira", "events": ["escalated"], "secret": jira_secret}
     assert web.req("POST", "/api/channels", {**ok, "name": "j", "target": "https://x.atlassian.net/OPS"})[0] == 200
     assert web.req("POST", "/api/channels", {**ok, "name": "j2", "target": "https://x.atlassian.net/"})[0] == 400
     assert web.req("POST", "/api/channels", {**ok, "name": "j3", "target": "https://x.atlassian.net/OPS", "secret": "nocolon"})[0] == 400
     assert web.req("POST", "/api/channels", {"kind": "linear", "name": "l", "events": ["escalated"], "target": "team-0123456789"})[0] == 400  # no key
-    assert web.req("POST", "/api/channels", {"kind": "linear", "name": "l", "events": ["escalated"], "target": "team-0123456789", "secret": "k"})[0] == 200
+    assert web.req("POST", "/api/channels", {"kind": "linear", "name": "l", "events": ["escalated"], "target": "team-0123456789", "secret": linear_secret})[0] == 200
 
 
 def test_cli_client_lists_and_decides_queue_items_with_an_api_token(web: Harness) -> None:
@@ -3709,11 +3735,11 @@ def test_cli_client_lists_and_decides_queue_items_with_an_api_token(web: Harness
     assert client.run(argparse.Namespace(**{**vars(ns("drop")), "id": oid})) == f"#{oid}: dropped"
     assert client.run(ns("queue")) == "(empty)"
     with pytest.raises(ValueError, match="HTTP 401"):
-        client.run(argparse.Namespace(**{**vars(ns("queue")), "token": "rrm_nope"}))
+        client.run(argparse.Namespace(**{**vars(ns("queue")), "token": f"rrm_{secrets.token_urlsafe(24)}"}))
 
 
 def test_workflow_shows_stage_counts_and_what_needs_the_user(web: Harness) -> None:
-    web.db.create_user("eve", "pw-eve-eve-eve", "approver")
+    web.db.create_user("eve", secrets.token_urlsafe(24), "approver")
     p = make_project(web, assign_to=["eve"], escalate_to=["eve"], escalate_after_hours=2, sla_hours=1, approvals_required=2)
     for n in (1, 2):
         web.hook(p, "pull_request", pr_payload(n), f"w{n}")
@@ -3744,7 +3770,8 @@ def test_bugzilla_products_and_connection_use_only_the_selected_server_key(web: 
 
     from test_forges_rest import MockForge
 
-    monkeypatch.setenv("BUGZILLA_API_KEY", "not-for-web")
+    primary_key, entered_key, tracker_key, rotated_key = (secrets.token_urlsafe(24) for _ in range(4))
+    monkeypatch.setenv("BUGZILLA_API_KEY", secrets.token_urlsafe(24))
     mock = MockForge()
     try:
         url = "/api/bugzilla/products"
@@ -3758,10 +3785,10 @@ def test_bugzilla_products_and_connection_use_only_the_selected_server_key(web: 
         assert web.req("POST", url, body) == (200, {"products": [name]})
         assert "X-Bugzilla-Api-Key" not in mock.requests[-1]["headers"]
         slot = {"host": mock.url, "repo": name, "forge": "bugzilla"}
-        _, p = web.req("POST", "/api/projects", {**slot, "slug": "bz", "token": "primary-key"})
+        _, p = web.req("POST", "/api/projects", {**slot, "slug": "bz", "token": primary_key})
         project = f"/api/projects/{p['id']}"
         body["project_id"] = p["id"]
-        for fields, key in (({"host": mock.url + "/"}, "primary-key"), ({"token": "entered-key"}, "entered-key"),
+        for fields, key in (({"host": mock.url + "/"}, primary_key), ({"token": entered_key}, entered_key),
                             ({"tracker": True}, None), ({"host": mock.url + "/other"}, None)):
             assert web.req("POST", url, {**body, **fields}) == (200, {"products": [name]})
             assert mock.requests[-1]["headers"].get("X-Bugzilla-Api-Key") == key
@@ -3772,23 +3799,23 @@ def test_bugzilla_products_and_connection_use_only_the_selected_server_key(web: 
         assert result["ok"] is False and "wrong" in result["message"]
         assert not web.req("PUT", project, {"host": mock.url + "/other"})[1]["has_token"]
 
-        monkeypatch.setenv("RRM_TRACKER_KEY", "tracker-key")
+        monkeypatch.setenv("RRM_TRACKER_KEY", tracker_key)
         _, split = web.req("POST", "/api/projects", {"slug": "split", "forge": "github", "repo": "a/b", "host": mock.url,
-                                                      "token": "github-key", "tracker": {**slot, "token": "env:RRM_TRACKER_KEY"}})
+                                                      "token": secrets.token_urlsafe(24), "tracker": {**slot, "token": "env:RRM_TRACKER_KEY"}})
         body["project_id"] = split["id"]
         project = f"/api/projects/{split['id']}"
         assert web.req("POST", url, body)[0] == 200 and "X-Bugzilla-Api-Key" not in mock.requests[-1]["headers"]
         assert web.req("POST", url, {**body, "tracker": True})[0] == 200
-        assert mock.requests[-1]["headers"]["X-Bugzilla-Api-Key"] == "tracker-key"
+        assert mock.requests[-1]["headers"]["X-Bugzilla-Api-Key"] == tracker_key
         web.req("PUT", project, {"name": "Split"})
-        monkeypatch.setenv("RRM_TRACKER_KEY", "rotated-key")
+        monkeypatch.setenv("RRM_TRACKER_KEY", rotated_key)
         assert web.req("POST", project + "/test")[1]["ok"] is True
-        assert mock.requests[-1]["headers"]["X-Bugzilla-Api-Key"] == "rotated-key"
-        mock.responses["GET", "/rest/product"] = {"error": True, "code": 306, "message": "invalid key rotated-key"}
+        assert mock.requests[-1]["headers"]["X-Bugzilla-Api-Key"] == rotated_key
+        mock.responses["GET", "/rest/product"] = {"error": True, "code": 306, "message": f"invalid key {rotated_key}"}
         status, err = web.req("POST", url, {**body, "tracker": True})
-        assert status == 502 and "rotated-key" not in err["error"]
+        assert status == 502 and rotated_key not in err["error"]
         result = web.req("POST", project + "/test")[1]
-        assert result["ok"] is False and "rotated-key" not in result["message"]
+        assert result["ok"] is False and rotated_key not in result["message"]
         assert not web.req("PUT", project, {"tracker": {**slot, "host": mock.url + "/other"}})[1]["tracker"]["has_token"]
     finally:
         mock.srv.shutdown()
@@ -3806,7 +3833,7 @@ def test_bugzilla_product_discovery_rejects_bad_urls_and_requires_project_admin(
     for fields in ({"project_id": True}, {"tracker": "false"}, {"token": "env:BUGZILLA_API_KEY"}):
         assert web.req("POST", url, {**body, **fields})[0] == 400
     p = make_project(web)
-    web.db.create_user("carol", "correct horse", "viewer")
+    web.db.create_user("carol", web.password, "viewer")
     assert web.req("PUT", f"/api/projects/{p['id']}/members", {"username": "carol", "role": "admin"})[0] == 200
     _login_as_existing(web, "carol")
     assert web.req("POST", url, body)[0] == 403
@@ -3826,7 +3853,7 @@ def test_bugzilla_project_validation_and_webhook(web: Harness) -> None:
                        headers={"X-Webhook-Token": token or p["webhook_secret"]})
 
     bug = {"id": 12, "summary": "Crash", "status": {"name": "NEW"}, "product": "Fedora", "creator": {"login": "bob@example.org"}}
-    assert send({"event": {"action": "create"}, "bug": bug}, token="wrong")[0] == 401
+    assert send({"event": {"action": "create"}, "bug": bug}, token=secrets.token_urlsafe(24))[0] == 401
     assert send({"event": {"action": "create"}, "bug": {**bug, "product": "Other"}})[1]["status"] == "ignored"  # another product
     s, out = send({"event": {"action": "create"}, "bug": bug})
     assert s == 200 and out.get("status") != "ignored", out
@@ -3853,7 +3880,7 @@ def test_bugzilla_bug_is_triaged_over_rest_and_published_as_a_comment(web: Harne
             ("POST", "/rest/bug/12/comment"): {"id": 1},
             ("PUT", "/rest/bug/12"): {"bugs": []},
         })
-        s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url, "token": "key"})
+        s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url, "token": secrets.token_urlsafe(24)})
         assert s == 200, p
         for n in (11, 12):  # the second report is the same crash, so it is flagged as a duplicate of the first
             hook = {"event": {"action": "create"}, "bug": {"id": n, "summary": "Crash on start", "product": "Fedora"}}
@@ -3872,18 +3899,19 @@ def test_bugzilla_bug_is_triaged_over_rest_and_published_as_a_comment(web: Harne
 
 def test_moving_the_project_home_to_the_tracker_slot_keeps_its_token_and_only_for_the_same_server(web: Harness) -> None:
     # Issues and PRs on one forge (Codeberg), then PRs move to GitHub: the Codeberg token follows the project's home.
+    token = secrets.token_urlsafe(24)
     s, p = web.req("POST", "/api/projects", {"slug": "ipa", "name": "IPA", "forge": "forgejo", "host": "https://codeberg.org",
-                                             "repo": "freeipa/freeipa", "token": "codeberg-key"})
+                                             "repo": "freeipa/freeipa", "token": token})
     assert s == 200, p
     home = {"forge": "forgejo", "host": "https://codeberg.org", "repo": "freeipa/freeipa", "token": ""}
     s, p = web.req("PUT", f"/api/projects/{p['id']}", {"forge": "github", "host": "", "repo": "freeipa/freeipa", "tracker": home})
     assert s == 200, p
     row = web.db.get_project(p["id"])
-    assert (row["forge"], row["token"]) == ("github", "") and row["tracker"]["token"] == "codeberg-key"
+    assert (row["forge"], row["token"]) == ("github", "") and row["tracker"]["token"] == token
     # and back: the tracker's token returns to the project's own slot
     s, p = web.req("PUT", f"/api/projects/{p['id']}", {**home, "tracker": None})
     row = web.db.get_project(p["id"])
-    assert s == 200 and row["token"] == "codeberg-key" and row["tracker"] is None
+    assert s == 200 and row["token"] == token and row["tracker"] is None
     # a different server never inherits it
     s, p = web.req("PUT", f"/api/projects/{p['id']}", {"forge": "github", "host": "", "repo": "freeipa/freeipa",
                                                        "tracker": {**home, "host": "https://git.example.org"}})
@@ -3902,7 +3930,8 @@ def test_split_project_reads_issues_from_the_tracker_and_keeps_prs_on_the_pr_for
                                ("GET", "/rest/bug/12/comment"): {"bugs": {"12": {"comments": [{"count": 0, "text": "It crashes."}]}}},
                                ("GET", "/rest/bug/11/comment"): {"bugs": {"11": {"comments": [{"count": 0, "text": "It crashes."}]}}},
                                ("POST", "/rest/bug/12/comment"): {"id": 1}, ("PUT", "/rest/bug/12"): {"bugs": []}})
-        tracker = {"forge": "bugzilla", "repo": "Fedora", "host": mock.url, "token": "bz-key"}
+        token = secrets.token_urlsafe(24)
+        tracker = {"forge": "bugzilla", "repo": "Fedora", "host": mock.url, "token": token}
         s, p = web.req("POST", "/api/projects", {"slug": "split", "name": "Split", "forge": "github", "repo": "acme/demo", "tracker": tracker})
         assert s == 200, p
         assert p["tracker"] == {"forge": "bugzilla", "repo": "Fedora", "host": mock.url, "has_token": True}
@@ -3926,7 +3955,7 @@ def test_split_project_reads_issues_from_the_tracker_and_keeps_prs_on_the_pr_for
         web.drain()
         sent = [(m, path.split("?")[0], h.get("X-BUGZILLA-API-KEY") or h.get("X-Bugzilla-Api-Key")) for m, path, h in
                 [(r["method"], r["path"], r["headers"]) for r in mock.requests]]
-        assert ("POST", "/rest/bug/12/comment", "bz-key") in sent  # published with the tracker's credentials
+        assert ("POST", "/rest/bug/12/comment", token) in sent  # published with the tracker's credentials
     finally:
         mock.srv.shutdown()
 
@@ -3943,7 +3972,7 @@ def test_bugzilla_needinfo_flag_is_set_on_the_reporter_once(web: Harness, monkey
                                ("GET", "/rest/bug/5/comment"): {"bugs": {"5": {"comments": [{"count": 0, "text": "It crashed."}]}}},
                                ("POST", "/rest/bug/5/comment"): {"id": 1}, ("PUT", "/rest/bug/5"): {"bugs": []}})
         s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url,
-                                                  "token": "key", "policy": {"ask_missing_info": True, "needinfo_flag": True}})
+                                                  "token": secrets.token_urlsafe(24), "policy": {"ask_missing_info": True, "needinfo_flag": True}})
         assert s == 200, p
         hook = {"event": {"action": "create"}, "bug": {"id": 5, "summary": "Crash when saving", "product": "Fedora"}}
         assert web.req("POST", "/hooks/bz", raw=json.dumps(hook).encode(), csrf=False, headers={"X-Webhook-Token": p["webhook_secret"]})[0] == 200
@@ -3975,7 +4004,7 @@ def test_bugzilla_needinfo_is_cleared_when_the_reporter_answers_or_the_bug_close
                                ("GET", "/rest/bug/5/comment"): {"bugs": {"5": {"comments": [asked]}}},
                                ("POST", "/rest/bug/5/comment"): {"id": 1}, ("PUT", "/rest/bug/5"): {"bugs": []}})
         s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url,
-                                                  "token": "key", "policy": {"ask_missing_info": True, "needinfo_flag": True}})
+                                                  "token": secrets.token_urlsafe(24), "policy": {"ask_missing_info": True, "needinfo_flag": True}})
         hook = lambda action: web.req("POST", "/hooks/bz", raw=json.dumps({"event": {"action": action}, "bug": {"id": 5, "summary": "Crash when saving", "product": "Fedora"}}).encode(),  # noqa: E731
                                       csrf=False, headers={"X-Webhook-Token": p["webhook_secret"]})
         hook("create")
@@ -4014,7 +4043,7 @@ def test_bugzilla_needinfo_is_cleared_when_the_bug_is_closed_and_found_by_pollin
                                ("GET", "/rest/bug/5/comment"): {"bugs": {"5": {"comments": [{"count": 0, "creator": "bob@example.org", "creation_time": "2026-01-01T00:00:00Z", "text": "x"}]}}},
                                ("POST", "/rest/bug/5/comment"): {"id": 1}, ("PUT", "/rest/bug/5"): {"bugs": []}})
         s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url,
-                                                  "token": "key", "policy": {"ask_missing_info": True, "needinfo_flag": True}})
+                                                  "token": secrets.token_urlsafe(24), "policy": {"ask_missing_info": True, "needinfo_flag": True}})
         web.req("POST", "/hooks/bz", raw=json.dumps({"event": {"action": "create"}, "bug": {"id": 5, "summary": "Crash when saving", "product": "Fedora"}}).encode(),
                 csrf=False, headers={"X-Webhook-Token": p["webhook_secret"]})
         web.drain()
@@ -4043,7 +4072,7 @@ def test_bugzilla_unanswered_needinfo_gets_a_reminder_then_an_incomplete_close(w
         mock.responses.update({("GET", "/rest/bug/5"): {"bugs": [bug]},
                                ("GET", "/rest/bug/5/comment"): {"bugs": {"5": {"comments": [{"count": 0, "text": "It crashed."}]}}},
                                ("POST", "/rest/bug/5/comment"): {"id": 1}, ("PUT", "/rest/bug/5"): {"bugs": []}})
-        s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url, "token": "key",
+        s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url, "token": secrets.token_urlsafe(24),
                                                   "policy": {"ask_missing_info": True, "needinfo_flag": True, "needinfo_remind_days": 7, "needinfo_close_days": 5}})
         assert s == 200, p
         web.req("POST", "/hooks/bz", raw=json.dumps({"event": {"action": "create"}, "bug": {"id": 5, "summary": "Crash when saving", "product": "Fedora"}}).encode(),
@@ -4223,7 +4252,7 @@ def test_admin_can_send_needinfo_reminders_now_for_selected_requests(web: Harnes
         mock.responses.update({("GET", "/rest/bug/5"): {"bugs": [bug]},
                                ("GET", "/rest/bug/5/comment"): {"bugs": {"5": {"comments": [{"count": 0, "text": "It crashed."}]}}},
                                ("POST", "/rest/bug/5/comment"): {"id": 1}, ("PUT", "/rest/bug/5"): {"bugs": []}})
-        s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url, "token": "key",
+        s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url, "token": secrets.token_urlsafe(24),
                                                   "policy": {"ask_missing_info": True, "needinfo_flag": True}})  # no schedule: only a manual reminder is possible
         assert s == 200, p
         web.req("POST", "/hooks/bz", raw=json.dumps({"event": {"action": "create"}, "bug": {"id": 5, "summary": "Crash when saving", "product": "Fedora"}}).encode(),
@@ -4271,7 +4300,7 @@ def test_admin_can_send_needinfo_close_proposals_now_for_selected_requests(web: 
         mock.responses.update({("GET", "/rest/bug/5"): {"bugs": [bug]},
                                ("GET", "/rest/bug/5/comment"): {"bugs": {"5": {"comments": [{"count": 0, "text": "It crashed."}]}}},
                                ("POST", "/rest/bug/5/comment"): {"id": 1}, ("PUT", "/rest/bug/5"): {"bugs": []}})
-        s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url, "token": "key",
+        s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url, "token": secrets.token_urlsafe(24),
                                                   "policy": {"ask_missing_info": True, "needinfo_flag": True}})
         assert s == 200, p
         web.req("POST", "/hooks/bz", raw=json.dumps({"event": {"action": "create"}, "bug": {"id": 5, "summary": "Crash when saving", "product": "Fedora"}}).encode(),
@@ -4314,7 +4343,7 @@ def test_admin_can_reassign_needinfo_requests_to_another_person(web: Harness, mo
         mock.responses.update({("GET", "/rest/bug/5"): {"bugs": [{**bug, "flags": flags}]},
                                ("GET", "/rest/bug/5/comment"): {"bugs": {"5": {"comments": [{"count": 0, "text": "It crashed."}]}}},
                                ("POST", "/rest/bug/5/comment"): {"id": 1}, ("PUT", "/rest/bug/5"): {"bugs": []}})
-        s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url, "token": "key",
+        s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url, "token": secrets.token_urlsafe(24),
                                                   "policy": {"ask_missing_info": True, "needinfo_flag": True}})
         assert s == 200, p
         web.req("POST", "/hooks/bz", raw=json.dumps({"event": {"action": "create"}, "bug": {"id": 5, "summary": "Crash when saving", "product": "Fedora"}}).encode(),
@@ -4353,7 +4382,7 @@ def test_admin_can_set_the_needinfo_reminder_message_of_selected_requests(web: H
         mock.responses.update({("GET", "/rest/bug/5"): {"bugs": [bug]},
                                ("GET", "/rest/bug/5/comment"): {"bugs": {"5": {"comments": [{"count": 0, "text": "It crashed."}]}}},
                                ("POST", "/rest/bug/5/comment"): {"id": 1}, ("PUT", "/rest/bug/5"): {"bugs": []}})
-        s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url, "token": "key",
+        s, p = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": mock.url, "token": secrets.token_urlsafe(24),
                                                   "policy": {"ask_missing_info": True, "needinfo_flag": True, "dry_run": False}})
         assert s == 200, p
         web.req("POST", "/hooks/bz", raw=json.dumps({"event": {"action": "create"}, "bug": {"id": 5, "summary": "Crash when saving", "product": "Fedora"}}).encode(),
@@ -4464,7 +4493,7 @@ def test_model_presets_are_validated_saved_by_name_and_admin_only(web: Harness) 
     s, again = web.req("POST", "/api/presets", {**good, "description": "changed", "llm": {"provider": "openai"}, "policy": {}})  # same name: replaced
     assert s == 200 and again["id"] == saved["id"] and again["description"] == "changed" and again["policy"] == {}
     assert [p["name"] for p in web.req("GET", "/api/presets")[1]["items"]] == ["Careful"]
-    for bad in ({**good, "name": " "}, {**good, "llm": {"provider": "nope"}}, {**good, "llm": {"api_key": "sk-1"}},  # a preset never holds a key
+    for bad in ({**good, "name": " "}, {**good, "llm": {"provider": "nope"}}, {**good, "llm": {"api_key": secrets.token_urlsafe(24)}},  # a preset never holds a key
                 {**good, "policy": {"review_prs": False}},  # only model-related keys
                 {**good, "policy": {"lens_models": ["security: big"]}},  # a lens model for a lens that is not listed
                 {**good, "name": "x" * 61}, {**good, "policy": {"llm_prices": ["big"]}}):
@@ -4513,7 +4542,7 @@ def test_presets_export_and_import_between_servers(web: Harness) -> None:
     assert next(p for p in web.req("GET", "/api/presets")[1]["items"] if p["name"] == "Careful")["description"] == "changed"
 
     # all or nothing; wrong format; too many; keys never imported
-    bad = {"format": "rrm-presets/1", "presets": [{**b, "name": "New"}, {**a, "llm": {"api_key": "sk-1"}}]}
+    bad = {"format": "rrm-presets/1", "presets": [{**b, "name": "New"}, {**a, "llm": {"api_key": secrets.token_urlsafe(24)}}]}
     assert web.req("POST", "/api/presets/import", {"presets": bad})[0] == 400
     assert "New" not in [p["name"] for p in web.req("GET", "/api/presets")[1]["items"]]
     assert web.req("POST", "/api/presets/import", {"presets": {"format": "other", "presets": []}})[0] == 400
