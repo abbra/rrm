@@ -33,9 +33,6 @@ class AnthropicClient(LLMClient):
         tools: list[dict[str, Any]] | None = None,
         temperature: float = 0.1,
     ) -> LLMResponse:
-        if not self.api_key:
-            raise RuntimeError("ANTHROPIC_API_KEY is not set (or pass --api-key).")
-
         system_parts: list[str] = []
         anth_msgs: list[dict[str, Any]] = []
         for m in messages:
@@ -93,14 +90,13 @@ class AnthropicClient(LLMClient):
                 for t in tools
             ]
 
+        headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
+        if self.api_key:
+            headers["x-api-key"] = self.api_key
         req = urllib.request.Request(
             f"{self.base_url}/messages",
             data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "x-api-key": self.api_key,
-                "anthropic-version": "2023-06-01",
-            },
+            headers=headers,
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
