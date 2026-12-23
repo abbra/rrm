@@ -31,8 +31,6 @@ class OpenAIClient(LLMClient):
         tools: list[dict[str, Any]] | None = None,
         temperature: float = 0.1,
     ) -> LLMResponse:
-        if not self.api_key and self.base_url == "https://api.openai.com/v1":
-            raise RuntimeError("OPENAI_API_KEY is not set (or pass --api-key).")
         payload: dict[str, Any] = {
             "model": self.model_name,
             "messages": messages,
