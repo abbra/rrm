@@ -319,6 +319,7 @@ class App:
         r("POST", r"/api/jobs/(\d+)/retry", self.job_retry)
         r("POST", r"/api/jobs/(\d+)/cancel", self.job_cancel)
         r("POST", r"/api/jobs/(\d+)/priority", self.job_priority)
+        r("POST", r"/api/jobs/(\d+)/run", self.job_run)
         r("GET", "/api/events", self.events_list)
         r("GET", "/api/deliveries", self.deliveries_list)
         r("POST", r"/api/deliveries/(\d+)/redeliver", self.redeliver)
@@ -951,6 +952,14 @@ class App:
             raise ApiError(409, "only queued jobs can be cancelled")
         self.db.audit(c.user["username"], "job_cancel", jid)
         return {"id": int(jid), "status": "cancelled"}
+
+    def job_run(self, c: "Request", jid: str) -> dict[str, Any]:
+        if not self.worker:
+            raise ApiError(409, "no worker available")
+        if not self.worker.start_manual_job(int(jid)):
+            raise ApiError(409, "job is not ready or another manual job is running")
+        self.db.audit(c.user["username"], "job_run", jid)
+        return {"id": int(jid), "started": True}
 
     def job_priority(self, c: "Request", jid: str) -> dict[str, Any]:
         prio = c.json().get("priority")

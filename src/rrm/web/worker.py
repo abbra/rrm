@@ -170,6 +170,8 @@ class Worker:
             rrm_log.setLevel(logging.INFO)
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
+        self._manual_lock = threading.Lock()
+        self._manual_thread: threading.Thread | None = None
 
     # ---- lifecycle ------------------------------------------------------------------
     def start(self, threads: int = 1) -> None:
@@ -184,6 +186,8 @@ class Worker:
         self._stop.set()
         for t in self._threads:
             t.join(timeout=5)
+        if self._manual_thread:
+            self._manual_thread.join()
         self.db.leave()
 
     def cleanup(self) -> dict[str, int]:
@@ -601,6 +605,28 @@ class Worker:
             except Exception:  # keep the thread alive; the failing item has already been recorded
                 log.exception("worker iteration failed")
             self._stop.wait(self.poll_interval)
+
+    def start_manual_job(self, job_id: int) -> bool:
+        """Run one selected ready job without polling or publishing other work."""
+        with self._manual_lock:
+            if self._manual_thread and self._manual_thread.is_alive():
+                return False
+            self.db.heartbeat()
+            job = self.db.claim_job(job_id)
+            if not job:
+                return False
+
+            def run() -> None:
+                task = threading.Thread(target=self._run_job, args=(job,), daemon=True)
+                task.start()
+                while task.is_alive():
+                    task.join(timeout=self.BEAT)
+                    if task.is_alive():
+                        self.db.heartbeat()
+
+            self._manual_thread = threading.Thread(target=run, name="rrm-manual-job", daemon=True)
+            self._manual_thread.start()
+            return True
 
     def run_once(self) -> bool:
         """Publish one approved item, else run one job. True when something was processed."""
