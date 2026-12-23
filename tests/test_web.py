@@ -1566,6 +1566,53 @@ def test_jobs_can_be_prioritised_cancelled_and_retried(web: Harness) -> None:
     assert web.db.claim_job()["id"] == first
 
 
+def test_manually_run_only_selected_ready_job_with_project_authorization(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    p = make_project(web)
+    other = web.req("POST", "/api/projects", {"slug": "other", "name": "Other", "forge": "github", "repo": "acme/other"})[1]
+    first = web.db.enqueue_job(p["id"], "review_pr", "1")
+    selected = web.db.enqueue_job(p["id"], "review_pr", "2")
+    foreign = web.db.enqueue_job(other["id"], "review_pr", "3")
+    delayed = web.db.enqueue_job(p["id"], "review_pr", "4")
+    web.db.x("UPDATE jobs SET run_after='2999-01-01T00:00:00+00:00' WHERE id=?", (delayed,))
+    approved = web.db.add_outbox(p["id"], None, "issue_triage", "5", body="Approved")
+    web.db.x("UPDATE outbox SET status='approved' WHERE id=?", (approved,))
+    web.db.create_user("scoped", "correct horse", "viewer")
+    assert web.req("PUT", f"/api/projects/{p['id']}/members", {"username": "scoped", "role": "admin"})[0] == 200
+    web.db.create_user("viewer", "correct horse", "viewer")
+    admin_cookie = web.cookie
+    started, release = threading.Event(), threading.Event()
+
+    def review(project, job):
+        started.set()
+        assert release.wait(5)
+        return ""
+
+    monkeypatch.setattr(web.worker, "_review_pr", review)
+    try:
+        web.cookie = ""
+        assert web.req("POST", "/api/login", {"username": "viewer", "password": "correct horse"})[0] == 200
+        assert web.req("POST", f"/api/jobs/{selected}/run")[0] == 403
+        web.cookie = ""
+        assert web.req("POST", "/api/login", {"username": "scoped", "password": "correct horse"})[0] == 200
+        assert web.req("POST", f"/api/jobs/{foreign}/run")[0] == 403
+        assert web.req("POST", f"/api/jobs/{delayed}/run")[0] == 409
+        assert web.req("POST", f"/api/jobs/{selected}/run")[1] == {"id": selected, "started": True}
+        assert started.wait(5)
+        assert web.req("POST", f"/api/jobs/{selected}/run")[0] == 409
+        assert web.req("POST", f"/api/jobs/{first}/run")[0] == 409
+        assert web.db.one("SELECT status FROM jobs WHERE id=?", (first,))["status"] == "queued"
+        assert web.db.one("SELECT status FROM outbox WHERE id=?", (approved,))["status"] == "approved"
+    finally:
+        release.set()
+        if web.worker._manual_thread:
+            web.worker._manual_thread.join(timeout=5)
+        web.cookie = admin_cookie
+    assert web.db.one("SELECT status FROM jobs WHERE id=?", (selected,))["status"] == "done"
+    assert web.db.one("SELECT status FROM jobs WHERE id=?", (foreign,))["status"] == "queued"
+    assert web.req("POST", f"/api/jobs/{selected}/run")[0] == 409
+    assert web.db.one("SELECT actor FROM audit WHERE action='job_run' AND detail=?", (str(selected),))["actor"] == "scoped"
+
+
 def test_scheduled_sync_queues_once_per_interval(web: Harness) -> None:
     p = make_project(web, sync_hours=6)
     _, off = web.req("POST", "/api/projects", {"slug": "off", "name": "Off", "forge": "github", "repo": "acme/off"})  # sync_hours 0

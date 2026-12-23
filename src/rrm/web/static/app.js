@@ -2236,6 +2236,11 @@ async function viewJobs(q) {
           await api('POST', `/api/jobs/${j.id}/priority`, { priority: j.priority > 0 ? 0 : 10 });
           await route();
         }, 'small'),
+        j.status === 'queued' && btn('Run now', async () => {
+          await api('POST', `/api/jobs/${j.id}/run`);
+          toast(`Job #${j.id} started`, 'ok');
+          await route();
+        }, 'small'),
         j.status === 'queued' && btn('Cancel', async () => {
           await api('POST', `/api/jobs/${j.id}/cancel`);
           toast(`Job #${j.id} cancelled`, 'ok');

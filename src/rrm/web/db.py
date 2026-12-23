@@ -805,10 +805,11 @@ class WebDB:
                 (project_id, kind, ref, json.dumps(payload or {}), now_iso(), now_iso()),
             ).lastrowid  # type: ignore[return-value]
 
-    def claim_job(self) -> dict[str, Any] | None:
+    def claim_job(self, job_id: int | None = None) -> dict[str, Any] | None:
         # The status guard in the UPDATE makes the claim atomic across processes sharing the file, not just threads.
         while True:
-            row = self.one("SELECT * FROM jobs WHERE status='queued' AND run_after <= ? ORDER BY priority DESC, id LIMIT 1", (now_iso(),))
+            row = self.one("SELECT * FROM jobs WHERE status='queued' AND run_after <= ? AND (? IS NULL OR id=?) "
+                           "ORDER BY priority DESC, id LIMIT 1", (now_iso(), job_id, job_id))
             if not row:
                 return None
             if self.x("UPDATE jobs SET status='running', attempts=attempts+1, started_at=?, owner=? WHERE id=? AND status='queued'",
