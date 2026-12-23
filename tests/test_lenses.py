@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 from pathlib import Path
 from typing import Any
 
@@ -65,7 +66,7 @@ def test_builtin_lenses_merge_findings_about_the_same_spot(tmp_path: Path) -> No
 
 def test_skill_prompt_tools_preflight_and_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     make_skill(tmp_path / "skills")
-    monkeypatch.setenv("RRM_ADMIN_PASSWORD", "hunter2")
+    monkeypatch.setenv("RRM_ADMIN_PASSWORD", secrets.token_hex(16))
 
     def reply(messages: list[dict[str, Any]]) -> LLMResponse:
         if not any(m["role"] == "tool" for m in messages):
