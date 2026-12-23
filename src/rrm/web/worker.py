@@ -903,7 +903,7 @@ class Worker:
             if policy["duplicate_action"] in ("comment_label", "comment_close"):
                 labels.insert(0, policy["duplicate_label"])
             close = policy["duplicate_action"] == "comment_close"
-        elif policy["comment_on_non_duplicates"] or res.missing_info:
+        elif policy["comment_on_non_duplicates"] or res.missing_info or res.technical_review:
             body = triage_comment(res, "") + pr_note
             if res.missing_info and policy["needs_info_label"]:
                 labels.append(policy["needs_info_label"])
@@ -916,10 +916,11 @@ class Worker:
             project, job, "issue_triage", job["ref"], verdict="duplicate" if res.is_duplicate else "ok",
             confidence=res.confidence, body=body, title=item.title, url=item.url, labels=labels, close=close,
             duplicate_of=res.duplicate_of if res.is_duplicate else "",
-            detail={"summary": res.summary, "reasoning": res.reasoning, "candidates": res.candidates,
+            detail={"summary": res.summary, "reasoning": res.reasoning, "technical_review": res.technical_review, "candidates": res.candidates,
                     "suggested_labels": res.suggested_labels, "missing_info": res.missing_info, "injection": tripwires, "related_prs": related_prs,
                     **({"needinfo": item.author} if needinfo else {})},
-            auto=should_auto_publish(policy, "issue_triage", confidence=res.confidence, is_duplicate=res.is_duplicate) and not tripwires,
+            auto=should_auto_publish(policy, "issue_triage", confidence=res.confidence, is_duplicate=res.is_duplicate)
+                 and not tripwires and not res.technical_review,
         )
         return ""
 

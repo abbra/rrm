@@ -997,6 +997,8 @@ async function outboxDetail(item, controls, reload, initialTab) {
     } else {
       content.replaceChildren(h('div', null, d.summary && h('p', { class: 'review-summary' }, d.summary),
         review ? (findings.length ? findingsList(findings, findingActions) : muted('No findings.')) : [
+          d.technical_review && h('section', null, h('h3', null, 'Technical assessment'),
+            h('p', { class: 'review-summary' }, d.technical_review)),
           d.reasoning && h('details', null, h('summary', null, 'Reasoning'), h('p', { class: 'review-summary' }, d.reasoning)),
           h('h3', null, 'Candidate duplicates'),
           candidatesTable(d.candidates || [], editable && ((c) => btn(full.duplicate_of === c.external_id ? 'Chosen' : 'Mark as duplicate', write(() => duplicate(c.external_id))))),
@@ -1042,8 +1044,8 @@ async function outboxDetail(item, controls, reload, initialTab) {
       h('div', { class: 'row' },
         editable && btn('Assign to me', write(() => assign(state.session.username)), 'small'),
         editable && btn('Assign to…', write(() => assign(prompt('Username (empty to unassign)', full.assignee || ''))), 'small'),
-        review && admin && btn('Re-review', async () => {
-          await api('POST', `/api/projects/${full.project_id}/enqueue`, { kind: 'review_pr', ref: full.target_ref });
+        admin && (review || full.kind === 'issue_triage') && btn('Re-review', async () => {
+          await api('POST', `/api/projects/${full.project_id}/enqueue`, { kind: review ? 'review_pr' : 'triage_issue', ref: full.target_ref });
           toast('Review queued; the result will appear as a new item', 'ok');
         }, 'small'))),
     (editable || draft) && h('footer', null,

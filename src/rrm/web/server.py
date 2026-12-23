@@ -1702,7 +1702,8 @@ class App:
         if dup and dup not in {x["external_id"] for x in cands}:
             raise ApiError(400, "duplicate_of must be one of the candidates")
         res = TriageResult(duplicate_of=dup, confidence=1.0, is_duplicate=bool(dup), candidates=cands,
-                           summary=detail.get("summary", ""),
+                           summary=detail.get("summary", ""), technical_review=detail.get("technical_review", ""),
+                           missing_info=detail.get("missing_info", []),
                            reasoning="Confirmed by a maintainer." if dup else "")
         labels = [x for x in item["labels"] if x != policy["duplicate_label"]]
         close = False
@@ -1712,7 +1713,7 @@ class App:
                 labels.insert(0, policy["duplicate_label"])
             close = policy["duplicate_action"] == "comment_close"
         else:
-            body = triage_comment(res, "") if policy["comment_on_non_duplicates"] else ""
+            body = triage_comment(res, "") if policy["comment_on_non_duplicates"] or res.technical_review or res.missing_info else ""
         detail["manual"] = True
         self.db.x("UPDATE outbox SET duplicate_of=?, verdict=?, body=?, labels_json=?, close=?, detail_json=?, edited=1 WHERE id=?",
                   (dup, "duplicate" if dup else "ok", body, json.dumps(labels), int(close), json.dumps(detail), item["id"]))

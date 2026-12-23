@@ -56,7 +56,7 @@ webhook -> verify -> policy filter -> job queue -> worker (review / triage)
 ```
 
 * PR review: posted as a PR review with the verdict (approve / comment / request changes), restricted by `allowed_verdicts`; a verdict outside the list is downgraded to `comment`.
-* Issue triage: finds likely duplicates in the project's issue memory, suggests topic labels; publishes a comment, labels and optionally closes the issue (`duplicate_action`).
+* Issue triage: finds likely duplicates in the project's issue memory and suggests topic labels. An LLM also drafts a technical assessment with hypotheses, investigation steps and tests, even when there are no duplicate candidates. It uses the issue text (up to 16,000 characters) and candidate snippets, not a source-code checkout or reproduced behavior; maintainers must verify its claims. The assessment appears in **Triage** and the editable comment draft. It requires human approval even when issue auto-publishing is enabled, and is included for non-duplicates even when `comment_on_non_duplicates` is off. The offline heuristic does not generate an assessment and retains the existing comment and auto-publish policies. Approved results can publish comments and labels and optionally close the issue (`duplicate_action`).
 * A newer result for the same PR/issue supersedes older pending items. Publishing is resumable: after a partial failure, *Retry* does not repeat completed steps.
 
 ## Policy (per project)
@@ -262,7 +262,9 @@ On a pending or failed PR review, each finding has Dismiss/Restore. A dismissed 
 
 ## Re-review on request
 
-A comment whose first line is `/rrm review` on a pull/merge request queues a fresh review (GitHub, GitLab, Forgejo/Gitea, Bitbucket; subscribe the webhook to comment events). On GitHub only owners, members and collaborators are honoured; other forges trust the signed delivery. A review already queued or running for that PR absorbs the command. Disable per project with `review_commands`. The queue's item view also has a **Re-review** button.
+A comment whose first line is `/rrm review` on a pull/merge request queues a fresh review (GitHub, GitLab, Forgejo/Gitea, Bitbucket; subscribe the webhook to comment events). On GitHub only owners, members and collaborators are honoured; other forges trust the signed delivery. A review already queued or running for that PR absorbs the command. Disable per project with `review_commands`.
+
+In the queue, global and project admins can use **Re-review** on a PR or issue item to queue a fresh review or triage job. Its result appears as a new queue item; a newer result supersedes pending results of the same kind for the same target.
 
 ## Triage labels and missing information
 
