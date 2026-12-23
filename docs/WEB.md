@@ -450,6 +450,8 @@ Admins can share presets between servers with "Export presets" (a JSON file, for
 
 Applying a preset copies its values: later edits or deletion of the preset do not touch projects that used it. A preset never holds an API key (each project has its own) and sets nothing else of the policy. Everyone can read presets; only admins save and delete them (`GET/POST /api/presets`, `PUT/DELETE /api/presets/<id>`, `GET /api/presets/export`, `POST /api/presets/import`; saves and deletes are in the audit log).
 
+OpenAI and Anthropic clients send an API key if configured (including through the provider's environment variable); otherwise they send no authentication header. The model endpoint may still require authentication and reject an unauthenticated request.
+
 ## LLM cost
 
 Set `llm_price_in` and `llm_price_out` (price per million tokens, in whatever currency you use) in the project policy and the usage panel shows spend per day, `/metrics` exposes `rrm_llm_cost_today`, and `daily_llm_cost` caps the day's spend: past it, jobs wait until midnight UTC exactly like the call and token budgets. Cost is computed from the tokens the provider reports, at the prices current when you look (changing a price re-prices history); there is no currency conversion or provider price list.
