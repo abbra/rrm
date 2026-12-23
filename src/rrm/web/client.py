@@ -10,7 +10,7 @@ from typing import Any
 
 def call(url: str, token: str, method: str, path: str, body: Any = None) -> Any:
     if not token:
-        raise ValueError("set --token or $RRM_TOKEN (create one under Users → API tokens)")
+        raise ValueError("set --token or $RRM_TOKEN (create one under Account → API tokens)")
     req = urllib.request.Request(url.rstrip("/") + path, method=method, data=json.dumps(body).encode() if body is not None else None,
                                  headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
     try:

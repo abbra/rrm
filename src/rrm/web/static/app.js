@@ -5,9 +5,12 @@ import { LANGS, currentLang, setLang, t, translatePage } from './i18n.js';
 const LIMIT = 25;
 const state = { session: { authenticated: false }, refresh: null };
 const drafts = new Map();
+let projectSettingsChanged = null;
+let projectSettingsHistoryIndex;
+let restoringSettingsLocation = false;
 const queueLink = document.querySelector('#nav [data-r="queue"]');
 window.addEventListener('beforeunload', (e) => {
-  if (drafts.size) { e.preventDefault(); e.returnValue = true; }
+  if (drafts.size || projectSettingsChanged?.()) { e.preventDefault(); e.returnValue = true; }
 });
 let renderToken = 0;
 let uid = 0;
@@ -198,6 +201,7 @@ const go = (route, params) => {
 function showAuth() {
   ++renderToken;
   drafts.clear();
+  projectSettingsChanged = null;
   state.queueKey = null;
   main.removeAttribute('aria-busy');
   delete queueLink.dataset.count;
@@ -296,11 +300,12 @@ function showApp() {
   const admin = state.session.role === 'admin';
   nav.querySelector('[data-r="audit"]').hidden = !admin;
   nav.querySelector('[data-r="channels"]').hidden = !admin;
+  nav.querySelector('[data-r="users"]').hidden = !admin;
   if (location.hash.length > 2) route();
   else location.hash = '#/dashboard';
 }
 
-const ROUTES = { dashboard: viewDashboard, workflow: viewWorkflow, needinfo: viewNeedinfo, queue: viewQueue, projects: viewProjects, jobs: viewJobs, job: viewJob, users: viewUsers, audit: viewAudit, channels: viewChannels };
+const ROUTES = { dashboard: viewDashboard, workflow: viewWorkflow, needinfo: viewNeedinfo, queue: viewQueue, projects: viewProjects, jobs: viewJobs, job: viewJob, users: viewUsers, account: viewAccount, audit: viewAudit, channels: viewChannels };
 
 async function route(silent = false) {
   if (!state.session.authenticated) return;
@@ -314,12 +319,14 @@ async function route(silent = false) {
     if (a.dataset.r === (key === 'job' ? 'jobs' : key)) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
   }
+  if (key === 'account') document.getElementById('account').setAttribute('aria-current', 'page');
+  else document.getElementById('account').removeAttribute('aria-current');
   main.setAttribute('aria-busy', 'true');
   try {
     const node = await ROUTES[key](new URLSearchParams(query), args);
     if (token !== renderToken) return;
     main.replaceChildren(node);
-    document.title = `${nav.querySelector(`[data-r="${key === 'job' ? 'jobs' : key}"]`).textContent} · RRM`;
+    document.title = `${key === 'account' ? document.getElementById('account').textContent : nav.querySelector(`[data-r="${key === 'job' ? 'jobs' : key}"]`).textContent} · RRM`;
     if (!silent) main.focus({ preventScroll: true });  // screen readers announce the new page
   } catch (e) {
     if (token === renderToken) main.replaceChildren(h('p', { class: 'error' }, `Failed to load: ${e.message}`));
@@ -335,15 +342,16 @@ async function viewNeedinfo(q) {
   const project = q.get('project') || '';
   const who = q.get('who') || '';
   const stage = q.get('stage') || '';
+  const admin = state.session.role === 'admin';
+  const manage = admin && q.get('manage') === '1';
   const [d, projects] = await Promise.all([api('GET', `/api/needinfo${qs({ project_id: project, who, stage })}`), api('GET', '/api/projects')]);
-  const go2 = (o) => go('needinfo', { project, who, stage, ...o });
+  const go2 = (o) => go('needinfo', { project, who, stage, manage: manage ? '1' : '', ...o });
   const chipsOf = Object.entries(d.counts).map(([k, n]) => `${n} ${k}`);
   const filters = h('div', { class: 'filters' },
     h('label', null, 'Project', sel([['', 'All'], ...projects.items.map((p) => [p.id, p.name || p.slug])], project, { onchange: (e) => go2({ project: e.target.value }) })),
     h('label', null, 'State', sel([['', 'All'], ...NEEDINFO_STAGES.map((s) => [s, `${s}${d.counts[s] ? ` (${d.counts[s]})` : ''}`])], stage, { onchange: (e) => go2({ stage: e.target.value }) })),
     searchBox(who, (v) => go2({ who: v }), 'Reporter'),
-    state.session.role === 'admin' && h('a', { class: 'btn small', href: `/api/needinfo/export${qs({ project_id: project, who, stage })}`, download: '' }, 'Export CSV'));
-  const admin = state.session.role === 'admin';
+    manage && h('a', { class: 'btn small', href: `/api/needinfo/export${qs({ project_id: project, who, stage })}`, download: '' }, 'Export CSV'));
   const checks = [];
   const pick = (i) => {
     if (!['waiting', 'reminder queued', 'close proposed', 'reminded'].includes(i.stage)) return '';
@@ -436,19 +444,25 @@ async function viewNeedinfo(q) {
     toast(`${r.queued} reminder(s) approved for publishing${r.skipped ? `, ${r.skipped} skipped` : ''}`, 'ok');
     await route();
   }, 'small');
-  return h('div', null, h('h1', null, 'Needinfo'),
+  return h('div', null,
+    h('div', { class: 'row' }, h('h1', { class: 'grow' }, manage ? 'Manage needinfo' : 'Needinfo'),
+      admin && h('a', { class: 'btn', href: `#/needinfo${qs({ project, who, stage, manage: manage ? '' : '1' })}` }, manage ? 'Back to needinfo' : 'Manage needinfo')),
     h('p', { class: 'muted' }, 'Bugzilla bugs where rrm asked the reporter for information and the flag is still set, oldest request first. A request disappears when the reporter answers or the bug is closed.'),
     filters,
     chipsOf.length > 0 && h('p', null, ...chipsOf.map((t) => h('span', { class: 'chip' }, t))),
-    admin && h('p', null, h('label', null, allBox, 'Select all'), ' ', remind, ' ', close, ' ', reassign, ' ', message, ' ', snooze, ' ', note, ' ', showNotes, ' ', exportNotes, ' ', deleteNotes, ' ', drop),
+    manage && h('div', null,
+      h('p', null, h('label', null, allBox, 'Select all')),
+      h('details', { class: 'panel' }, h('summary', null, 'Reminders and closure'), h('div', { class: 'row' }, remind, close, drop)),
+      h('details', { class: 'panel' }, h('summary', null, 'Request settings'), h('div', { class: 'row' }, reassign, message, snooze)),
+      h('details', { class: 'panel' }, h('summary', null, 'Audit notes'), h('div', { class: 'row' }, note, showNotes, exportNotes, deleteNotes))),
     notesBox,
-    table([...(admin ? ['Select'] : []), 'Project', 'Bug', 'Reporter', 'Waiting', 'State', ''], d.items.map((i) => [
-      ...(admin ? [pick(i)] : []),
+    table([...(manage ? ['Select'] : []), 'Project', 'Bug', 'Reporter', 'Waiting', 'State', ''], d.items.map((i) => [
+      ...(manage ? [pick(i)] : []),
       h('a', { href: `#/projects/${i.project_id}` }, i.project),
       i.url ? h('a', { href: i.url, target: '_blank', rel: 'noopener noreferrer' }, `#${i.ref} ${i.title}`) : `#${i.ref} ${i.title}`,
       i.who, `${i.days} d`,
       badge(i.stage, NEEDINFO_CLS[i.stage] ?? 'warn'),
-      i.stage === 'reminder queued' || i.stage === 'close proposed' ? h('a', { href: `#/queue?status=pending&project=${i.project_id}` }, 'Review') : i.snoozed_until ? `snoozed until ${i.snoozed_until.slice(0, 10)}` : i.reminds_in != null ? `reminder in ${i.reminds_in} d` : '',
+      i.pending_followup_id || i.failed_followup_id ? h('a', { href: `#/queue?status=${i.pending_followup_id ? 'pending' : 'failed'}&project=${i.project_id}&item=${i.pending_followup_id || i.failed_followup_id}` }, 'Review') : i.snoozed_until ? `snoozed until ${i.snoozed_until.slice(0, 10)}` : i.reminds_in != null ? `reminder in ${i.reminds_in} d` : '',
     ]), 'No open needinfo requests.'),
     d.total > d.items.length && h('p', { class: 'muted' }, `Showing the ${d.items.length} oldest of ${d.total}.`));
 }
@@ -472,8 +486,8 @@ async function viewWorkflow() {
       h('h2', null, h('a', { href: `#/projects/${p.id}` }, p.name || p.slug), !p.enabled && badge('disabled', '')),
       h('div', { class: 'pipeline' }, ...p.stages.map((st, i) => stage(st, i === p.stages.length - 1))),
       h('p', { class: 'side' },
-        h('a', { href: `#/queue?status=dropped&project=${p.id}` }, `${p.dropped} dropped (7 days)`),
-        p.failed.jobs > 0 && h('a', { class: 'bad', href: '#/jobs?status=failed' }, `${p.failed.jobs} failed jobs`),
+        h('a', { href: `#/queue?status=dropped&project=${p.id}&recent=7d` }, `${p.dropped} dropped (7 days)`),
+        p.failed.jobs > 0 && h('a', { class: 'bad', href: `#/jobs?status=failed&project=${p.id}` }, `${p.failed.jobs} failed jobs`),
         p.failed.outbox > 0 && h('a', { class: 'bad', href: `#/queue?status=failed&project=${p.id}` }, `${p.failed.outbox} failed to publish`)))),
     d.projects.length === 0 && h('p', { class: 'muted' }, 'No projects yet.'));
 }
@@ -528,9 +542,9 @@ async function viewDashboard() {
     body.replaceChildren(
       h('div', { class: 'stats' },
         stat(d.projects, 'Projects', '#/projects'),
-        stat(d.jobs_queued, 'Queued jobs', '#/jobs?status=queued'),
+        stat(d.jobs_queued, 'Queued and running', '#/jobs?status=active'),
         stat(d.jobs_failed, 'Failed jobs', '#/jobs?status=failed', true),
-        stat(d.published_7d, 'Published (7 days)', '#/queue?status=published')),
+        stat(d.published_7d, 'Published (7 days)', '#/queue?status=published&recent=7d')),
       h('h2', null, 'Last 30 days'),
       h('div', { class: 'trends' }, ...TRENDS.map(([k, label]) => trendChart(label, tr.days, tr.series[k]))),
       h('h2', null, 'Review process (30 days)'),
@@ -573,6 +587,8 @@ function canReview(item) {
   return [state.session.role, state.session.memberships?.[item.project_id]].some((r) => r === 'approver' || r === 'admin');
 }
 
+const canManageProject = (id) => state.session.role === 'admin' || state.session.memberships?.[id] === 'admin';
+
 function verdict(item) {
   return badge(({ request_changes: 'Request changes', comment: 'Comment', approve: 'Approve' })[item.verdict] || item.verdict,
     VERDICT_CLS[item.verdict] || '');
@@ -584,10 +600,11 @@ async function viewQueue(q) {
   const project = q.get('project') || '';
   let search = q.get('q') || '';
   const assignee = q.get('assignee') || '';
-  const filters = { status, project, q: search, assignee };
+  const recent = q.get('recent') || '';
+  const filters = { status, project, q: search, assignee, recent };
   let offset = +q.get('offset') || 0;
   let current = +q.get('item') || 0;
-  const fetchPage = (item) => api('GET', `/api/outbox${qs({ status, project_id: project, q: search, assignee, limit: LIMIT, offset, counts: 1, item })}`);
+  const fetchPage = (item) => api('GET', `/api/outbox${qs({ status, project_id: project, q: search, assignee, recent, limit: LIMIT, offset, counts: 1, item })}`);
   const [projects, saved, initial] = await Promise.all([
     api('GET', '/api/projects').then((r) => r.items), api('GET', '/api/me/filters').then((r) => r.items), fetchPage(current || null),
   ]);
@@ -659,13 +676,15 @@ async function viewQueue(q) {
     locationFor(null);
     await reload();
   }
-  const more = h('details', { open: !['all', 'pending', 'failed'].includes(status) || !!assignee && !(status === 'pending' && assignee === 'me') },
+  const more = h('details', { open: !!recent || !['all', 'pending', 'failed'].includes(status) || !!assignee && !(status === 'pending' && assignee === 'me') },
     h('summary', null, 'Filters'),
     h('div', { class: 'row' },
-      h('label', null, 'Status', sel(['pending', 'approved', 'publishing', 'published', 'dropped', 'failed', 'all'], status,
+      h('label', null, 'Status', sel(['pending', ['in_flight', 'Approved and publishing'], 'approved', 'publishing', 'published', 'dropped', 'failed', 'all'], status,
         { onchange: (e) => go('queue', { ...filters, status: e.target.value }) })),
       h('label', null, 'Assigned', sel([['', 'Anyone'], ['me', 'Me'], ['none', 'Unassigned']], assignee,
-        { onchange: (e) => go('queue', { ...filters, assignee: e.target.value }) }))), savedBar);
+        { onchange: (e) => go('queue', { ...filters, assignee: e.target.value }) })),
+      h('label', null, 'Decided or published', sel([['', 'Any time'], ['7d', 'Last 7 days']], recent,
+        { onchange: (e) => go('queue', { ...filters, recent: e.target.value }) }))), savedBar);
   const updated = btn('Queue changed · Refresh', () => reload(), 'small');
   updated.hidden = true;
   const root = h('div', { class: current ? 'queue reading' : 'queue' }, h('h1', null, 'Review queue'),
@@ -733,7 +752,7 @@ async function viewQueue(q) {
     const previousIndex = page?.items.findIndex((r) => r.id === current) ?? 0;
     page = d;
     updated.hidden = true;
-    if (!search && !project) queueLink.dataset.count = d.counts.pending;
+    if (!search && !project && !recent) queueLink.dataset.count = d.counts.pending;
     const quick = [['Pending', 'pending', '', d.counts.pending], ['Mine', 'pending', 'me', d.counts.mine],
       ['Failed', 'failed', '', d.counts.failed], ['All', 'all', '', d.counts.total]];
     tabs.replaceChildren(...quick.map(([name, s, a, n]) => h('a', {
@@ -1328,26 +1347,36 @@ const summarizeReplay = (t) => `Replayed ${t.replayed}: ${t.queued} queued, ${t.
 
 async function viewProjects(q, args) {
   const id = args[0];
-  if (id === 'new' || /^\d+$/.test(id || '')) return viewProject(id);
+  if (id === 'presets') return h('div', null, h('p', null, h('a', { href: '#/projects/manage' }, '← Manage projects')), presetsPanel());
+  if (id === 'new' || /^\d+$/.test(id || '')) return viewProject(id, args[1]);
   const items = (await api('GET', '/api/projects')).items;
-  return h('div', null,
+  if (id !== 'manage') return h('div', null,
     h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Projects'),
+      state.session.role === 'admin' && h('a', { class: 'btn', href: '#/projects/manage' }, 'Manage projects')),
+    table(['Name', 'Repository', 'Enabled', 'Pending', 'Queued'], items.map((p) => [
+      h('a', { href: `#/projects/${p.id}` }, p.name || p.slug),
+      p.host ? `${p.host}: ${p.repo}` : p.repo,
+      badge(p.enabled ? 'enabled' : 'disabled', p.enabled ? 'ok' : ''),
+      p.counts?.outbox_pending ?? 0, p.counts?.jobs_queued ?? 0,
+    ]), 'No projects yet.'));
+  return h('div', null,
+    h('p', null, h('a', { href: '#/projects' }, '← Projects')),
+    h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Manage projects'),
+      h('a', { class: 'btn', href: '#/projects/presets' }, 'Model presets'),
       importButton('Import project…', async (settings) => {
         const slug = prompt('Slug for the new project', settings.slug || '');
         if (!slug) return;
         const r = await api('POST', '/api/projects/import', { settings, slug });
-        toast('Project created; add its forge token on the project page', 'ok');
-        location.hash = `#/projects/${r.id}`;
+        toast('Project created; add its forge token in project settings', 'ok');
+        location.hash = `#/projects/${r.id}/settings`;
       }),
       h('a', { class: 'btn primary', href: '#/projects/new' }, 'New project')),
-    table(['Name', 'Slug', 'Forge', 'Repository', 'Enabled', 'Token', 'Pending', 'Queued'], items.map((p) => [
-      h('a', { href: `#/projects/${p.id}` }, p.name || p.slug), p.slug, p.forge,
+    table(['Name', 'Slug', 'Forge', 'Repository', 'Enabled', 'Token'], items.map((p) => [
+      h('a', { href: `#/projects/${p.id}/settings` }, p.name || p.slug), p.slug, p.forge,
       p.host ? `${p.host}: ${p.repo}` : p.repo,
       badge(p.enabled ? 'enabled' : 'disabled', p.enabled ? 'ok' : ''),
       badge(p.has_token ? 'set' : 'missing', p.has_token ? 'ok' : 'warn'),
-      p.counts?.outbox_pending ?? 0, p.counts?.jobs_queued ?? 0,
-    ]), 'No projects yet.'),
-    presetsPanel());
+    ]), 'No projects yet.'));
 }
 
 // Reusable model setups: a project's Model step can start from one and save its own as one.
@@ -1744,14 +1773,44 @@ function projectWizard(teams, presets) {
     },
   });
   return h('div', null, h('p', null, h('a', { href: '#/projects' }, '← Projects')), h('h1', null, 'New project'), form,
-    h('p', { class: 'muted' }, 'Every other option (paths, labels, notifications, limits and more) is on the project page once it exists.'));
+    h('p', { class: 'muted' }, 'Every other option (paths, labels, notifications, limits and more) is in project settings once it exists.'));
 }
 
-async function viewProject(id) {
+async function viewProject(id, page) {
+  const token = renderToken;
+  if (id === 'new') {
+    const teams = (await api('GET', '/api/teams')).items;
+    const presets = (await api('GET', '/api/presets')).items;
+    return projectWizard(teams, presets);
+  }
+  const p = await api('GET', `/api/projects/${id}`);
+  const admin = canManageProject(p.id);
+  if (page !== 'settings' && page !== 'administration') {
+    const root = h('div', null, h('p', null, h('a', { href: '#/projects' }, '← Projects')),
+      h('div', { class: 'row' }, h('h1', { class: 'grow' }, p.name || p.slug),
+        admin && h('a', { class: 'btn', href: `#/projects/${id}/settings` }, 'Project settings')),
+      !p.worker_running && h('p', { class: 'injection' }, 'No local background worker is running. Jobs wait unless another worker processes them or an admin starts them with Run now in Manage jobs & deliveries.'),
+      admin && projectActions(p, false));
+    if (p.forge !== 'bugzilla') root.append(releaseNotesPanel(p.id));
+    root.append(memoryPanel(p.id));
+    return root;
+  }
+  if (!admin) return h('div', null, h('p', null, h('a', { href: `#/projects/${p.id}` }, '← Project')),
+    h('h1', null, 'Project settings'), h('p', null, 'You do not have permission to manage this project.'));
+  if (page === 'administration') {
+    const del = btn('Delete project', async () => {
+      if (prompt(`This permanently deletes the project, its queue, history and review memory.\nType "${p.slug}" to confirm.`) !== p.slug) return;
+      await api('DELETE', `/api/projects/${p.id}`);
+      toast('Project deleted', 'ok');
+      location.hash = '#/projects';
+    }, 'danger');
+    return h('div', null, h('p', null, h('a', { href: `#/projects/${p.id}/settings` }, '← Project settings')),
+      h('h1', null, `Project administration: ${p.name || p.slug}`),
+      projectActions(p, true), membersPanel(p.id), usagePanel(p.id), thresholdPanel(p.id), backtestPanel(p.id),
+      state.session.role === 'admin' && h('div', { class: 'row' }, del));
+  }
   const teams = (await api('GET', '/api/teams')).items;
   const presets = (await api('GET', '/api/presets')).items;
-  if (id === 'new') return projectWizard(teams, presets);
-  const p = await api('GET', `/api/projects/${id}`);
   const base = (state.session.public_url || location.origin).replace(/\/+$/, '');
   const policy = policyEditor({ ...DEFAULT_POLICY, ...p.policy });
   const home = p.tracker || p;  // issues live here; pull requests too unless the project has a tracker
@@ -1856,25 +1915,24 @@ async function viewProject(id) {
     },
     submit: async () => {
       await api('PUT', `/api/projects/${p.id}`, collect());
-      toast('Project saved', 'ok');
-      await route();
+      if (token === renderToken) {
+        projectSettingsChanged = null;
+        toast('Project saved', 'ok');
+        await route();
+      }
     },
   });
-  const del = btn('Delete project', async () => {
-    if (prompt(`This permanently deletes the project, its queue, history and review memory.\nType "${p.slug}" to confirm.`) !== p.slug) return;
-    await api('DELETE', `/api/projects/${p.id}`);
-    toast('Project deleted', 'ok');
-    location.hash = '#/projects';
-  }, 'danger');
-
-  const root = h('div', null, h('p', null, h('a', { href: '#/projects' }, '← Projects')),
-    h('h1', null, p.name || p.slug),
-    !p.worker_running && h('p', { class: 'injection' }, 'No local worker is running. Jobs will wait unless another worker processes this database. Start the server with --workers 1.'),
-    form, h('div', { class: 'row' }, del));
-  root.append(projectActions(p), membersPanel(p.id), usagePanel(p.id), thresholdPanel(p.id), backtestPanel(p.id));
-  if (p.forge !== 'bugzilla') root.append(releaseNotesPanel(p.id));
-  root.append(memoryPanel(p.id));
-  return root;
+  const values = () => JSON.stringify([...form.querySelectorAll('input, select, textarea')].map((el) =>
+    el.type === 'checkbox' || el.type === 'radio' ? el.checked : el.value));
+  const initial = values();
+  if (token === renderToken) {
+    projectSettingsChanged = () => values() !== initial;
+    projectSettingsHistoryIndex = window.navigation?.currentEntry?.index;
+  }
+  return h('div', null, h('p', null, h('a', { href: `#/projects/${p.id}` }, '← Project')),
+    h('div', { class: 'row' }, h('h1', { class: 'grow' }, `Project settings: ${p.name || p.slug}`),
+      h('a', { class: 'btn', href: `#/projects/${p.id}/administration` }, 'Project administration')),
+    form);
 }
 
 function importButton(label, onload) {
@@ -1889,7 +1947,7 @@ function importButton(label, onload) {
   return h('span', null, btn(label, () => file.click()), file);
 }
 
-function projectActions(p) {
+function projectActions(p, admin) {
   const since = inp('date', '', { 'aria-label': 'Received from (UTC, inclusive)' });
   const until = inp('date', '', { 'aria-label': 'Received until (UTC, inclusive)' });
   const bugzilla = p.forge === 'bugzilla';
@@ -1898,64 +1956,64 @@ function projectActions(p) {
   const result = h('div', { role: 'status' });
   const queued = (id) => result.replaceChildren(h('a', { href: `#/jobs/${id}` }, `Job #${id} queued · View progress`));
   const path = (s) => `/api/projects/${p.id}/${s}`;
-  return h('section', { class: 'panel' }, h('h2', null, 'Actions'),
-    (p.tracker || p).forge === 'bugzilla' && h('p', { class: 'help' },
+  return h('section', { class: 'panel' }, h('h2', null, admin ? 'Administration' : 'Actions'),
+    !admin && (p.tracker || p).forge === 'bugzilla' && h('p', { class: 'help' },
       p.policy.dry_run && badge('Dry run', 'warn'), ' Actions use saved settings. Sync imports up to 200 bugs for duplicate detection only. "Poll now" queues the bugs matching your statuses and owners for review; or triage one bug by number.'),
-    (p.tracker || p).forge !== 'bugzilla' && h('p', { class: 'help' },
+    !admin && (p.tracker || p).forge !== 'bugzilla' && h('p', { class: 'help' },
       'Sync only fills the duplicate-detection memory. "Poll now" queues open issues for triage (up to the per-poll limit in Polling and sync), including ones that were open before; the results wait in the review queue.'),
     h('div', { class: 'row' },
-      h('a', { class: 'btn', href: path('export'), download: '' }, 'Export settings'),
-      importButton('Import settings…', async (settings) => {
+      admin && h('a', { class: 'btn', href: path('export'), download: '' }, 'Export settings'),
+      admin && state.session.role === 'admin' && importButton('Import settings…', async (settings) => {
         if (!confirm('Replace this project\'s policy, LLM choice and name with the file? Its repository and credentials stay.')) return;
         await api('POST', '/api/projects/import', { settings, project_id: p.id });
         toast('Settings imported', 'ok');
         await route();
       }),
-      !bugzilla && btn('Register webhook on forge', async () => {
+      admin && !bugzilla && btn('Register webhook on forge', async () => {
         const r = await api('POST', path('webhook'));
         toast(r.created ? 'Webhook created on the forge' : 'Existing webhook updated', 'ok');
       }),
-      p.tracker && p.tracker.forge !== 'bugzilla' && btn('Register webhook on issue forge', async () => {
+      admin && p.tracker && p.tracker.forge !== 'bugzilla' && btn('Register webhook on issue forge', async () => {
         const r = await api('POST', path('webhook?tracker=1'));
         toast(r.created ? 'Webhook created on the issue forge' : 'Existing webhook updated', 'ok');
       }),
-      btn('Erase a person…', async () => {
+      admin && btn('Erase a person…', async () => {
         const who = prompt('Login, name or e-mail address to erase from this project:');
         if (!who) return;
         const content = confirm('Also delete the pull requests, issues, commits and messages they wrote?\nOK = delete them, Cancel = keep them with the author removed.');
         const r = await api('POST', path('erase'), { identifier: who, delete_content: content });
         toast(`Erased: ${Object.entries({ ...r.memory, ...r.web }).filter(([, v]) => v).map(([k, v]) => `${v} ${k}`).join(', ') || 'nothing found'}`, 'ok');
       }, 'danger'),
-      btn('Test connection', async () => {
+      admin && btn('Test connection', async () => {
         const r = await api('POST', path('test'));
         toast(r.message || (r.ok ? 'OK' : 'Failed'), r.ok ? 'ok' : 'error');
       }),
-      btn('Sync issues into memory', async () => {
+      !admin && btn('Sync issues into memory', async () => {
         const r = await api('POST', path('sync'));
         queued(r.job_id);
       }),
-      btn(p.forge === 'bugzilla' ? 'Poll now: triage matching bugs' : 'Poll now: triage open issues', async () => {
+      !admin && btn(p.forge === 'bugzilla' ? 'Poll now: triage matching bugs' : 'Poll now: triage open issues', async () => {
         const r = await api('POST', path('poll'));
         queued(r.job_id);
       }),
-      btn('Redeliver ALL webhooks', async () => {
+      admin && btn('Redeliver ALL webhooks', async () => {
         if (!await confirmReplay(path('redeliver-all'), 'Replay EVERY stored webhook delivery of this project through its current policy? '
           + 'This can queue many reviews and triage runs.')) return;
         toast(summarizeReplay(await pagedReplay(path('redeliver-all'))), 'ok');
       }, 'danger'),
-      btn('Redeliver failed webhooks', async () => {
+      admin && btn('Redeliver failed webhooks', async () => {
         if (!await confirmReplay(path('redeliver-failed'), 'Re-run every webhook delivery whose job failed? Each creates a new job.')) return;
         const r = await api('POST', path('redeliver-failed'));
         toast(`Replayed ${r.replayed}: ${r.queued} queued, ${r.ignored} now ignored` +
           `${r.capped ? '; hourly replay limit reached' : ''}${r.failed ? `, ${r.failed} failed` : ''}${r.more ? '; more remain, run again' : ''}`, 'ok');
       }),
-      btn('Redeliver ignored webhooks', async () => {
+      admin && btn('Redeliver ignored webhooks', async () => {
         if (!await confirmReplay(path('redeliver-ignored'), 'Re-run all ignored webhook deliveries of this project through its current policy?')) return;
         const r = await api('POST', path('redeliver-ignored'));
         toast(`Replayed ${r.replayed}: ${r.queued} queued, ${r.ignored} still ignored` +
           `${r.failed ? `, ${r.failed} failed` : ''}${r.more ? '; more remain, run again' : ''}`, 'ok');
       })),
-    h('form', {
+    !admin && h('form', {
       class: 'row',
       onsubmit: guard(async (e) => {
         const r = await api('POST', path('enqueue'), { kind: kind.value, ref: ref.value.trim() });
@@ -1964,7 +2022,7 @@ function projectActions(p) {
       }),
     }, h('strong', null, bugzilla ? 'Bug number:' : 'Enqueue manually:'), !bugzilla && kind, ref,
     h('button', { type: 'submit', class: 'btn' }, bugzilla ? 'Triage bug' : 'Enqueue')), result,
-    h('form', {
+    admin && h('form', {
       class: 'row',
       onsubmit: guard(async () => {
         if (!since.value && !until.value) throw new Error('Pick a start and/or end date');
@@ -2036,10 +2094,10 @@ function teamMembersForm(t, roles, users, close) {
   return form;
 }
 
-async function teamsPanel() {
-  const [d, users] = await Promise.all([api('GET', '/api/teams'), api('GET', '/api/users')]);
+async function teamsPanel(users) {
+  const d = await api('GET', '/api/teams');
   const editor = h('div');
-  return h('section', { class: 'panel' }, h('h2', null, 'Teams'),
+  return h('section', { class: 'panel' },
     h('p', { class: 'muted' }, 'A team owns projects (set on the project) and gives its members a role on all of them. Quotas: number of projects and LLM tokens per day across the team.'),
     table(['Team', 'Projects', 'Quota', 'Daily tokens', 'Members', ''], d.items.map((t) => [
       t.name, t.projects.join(', '), t.max_projects || '∞', t.daily_llm_tokens || '∞',
@@ -2158,7 +2216,7 @@ function memoryPanel(id) {
       h('div', { class: 'row' }, q, btn('Search', paint, 'small')),
       table(['#', 'Title', 'Status', 'Author', 'Updated'], (m.issues || []).map((x) => [
         x.url ? h('a', { href: x.url, target: '_blank', rel: 'noopener noreferrer' }, x.id) : x.id,
-        x.title, x.status, x.author, when(x.updated_at)]), 'No issues synced yet. Run "Sync issues into memory" in Actions.'),
+        x.title, x.status, x.author, when(x.updated_at)]), 'No issues synced yet.'),
       h('h3', null, 'Contributors'),
       table(['Name', 'Email', 'Submissions', 'Findings', 'Expertise'], (m.contributors || []).map((x) => [
         x.name, x.email, x.total_submissions, x.total_findings, chips(x.expertise)]), 'No contributors recorded.'));
@@ -2187,6 +2245,8 @@ async function viewJob(q, [id]) {
 
 
 async function viewJobs(q) {
+  const canManage = state.session.role === 'admin' || Object.values(state.session.memberships || {}).includes('admin');
+  const manage = canManage && q.get('manage') === '1';
   const tab = ['events', 'deliveries'].includes(q.get('tab')) ? q.get('tab') : 'jobs';
   const status = tab === 'jobs' ? q.get('status') || '' : '';
   const outcome = tab === 'deliveries' ? q.get('outcome') || '' : '';
@@ -2195,9 +2255,10 @@ async function viewJobs(q) {
   const offset = +q.get('offset') || 0;
   const projects = (await api('GET', '/api/projects')).items;
   const psel = sel([['', 'All projects'], ...projects.map((p) => [p.id, p.name || p.slug])], project,
-    { onchange: (e) => go('jobs', { tab, status, project: e.target.value, q: search }) });
+    { onchange: (e) => go('jobs', { tab, status, outcome, project: e.target.value, q: search, manage: manage ? '1' : '' }) });
   const d = await api('GET', `/api/${tab}${qs({ status, outcome, project_id: project, q: search, limit: LIMIT, offset })}`);
-  const nextPage = (o) => go('jobs', { tab, status, outcome, project, q: search, offset: o });
+  const canSelect = manage && tab === 'deliveries' && d.items.some((x) => x.has_payload && canManageProject(x.project_id));
+  const nextPage = (o) => go('jobs', { tab, status, outcome, project, q: search, offset: o, manage: manage ? '1' : '' });
   const allBox = cbox(false, {
     'aria-label': 'Select all replayable deliveries on page',
     onchange: () => root.querySelectorAll('input.sel').forEach((c) => { c.checked = allBox.checked; }),
@@ -2223,10 +2284,10 @@ async function viewJobs(q) {
   }, 'small');
 
   const content = tab === 'jobs'
-    ? table(['ID', 'Project', 'Kind', 'Ref', 'Status', 'Attempts', 'Error', 'Created', 'Finished', ''], d.items.map((j) => [
+    ? table(['ID', 'Project', 'Kind', 'Ref', 'Status', 'Attempts', 'Error', 'Created', 'Finished', ...(manage ? [''] : [])], d.items.map((j) => [
       h('a', { href: `#/job/${j.id}` }, `#${j.id}`), j.project_slug, j.kind, j.ref, statusBadge(j.status), j.attempts,
       h('span', { title: j.error }, (j.error || '').slice(0, 80)), when(j.created_at), when(j.finished_at),
-      h('span', null,
+      ...(manage ? [canManageProject(j.project_id) && h('span', null,
         (j.status === 'failed' || j.status === 'cancelled') && btn('Retry', async () => {
           await api('POST', `/api/jobs/${j.id}/retry`);
           toast(`Job #${j.id} requeued`, 'ok');
@@ -2245,35 +2306,37 @@ async function viewJobs(q) {
           await api('POST', `/api/jobs/${j.id}/cancel`);
           toast(`Job #${j.id} cancelled`, 'ok');
           await route();
-        }, 'small')),
+        }, 'small'))] : []),
     ]), 'No jobs.')
     : tab === 'events' ? eventRows(d.items, true)
-    : table(['Select', 'Received', 'Project', 'Event', 'Outcome', 'HTTP', 'Reason', 'Delivery', 'From', 'Bytes', ''], d.items.map((x) => [
-      x.has_payload ? cbox(false, { class: 'sel', 'aria-label': `Select delivery ${x.id}`, 'data-id': x.id, 'data-project': x.project_id }) : '',
+    : table([...(canSelect ? ['Select'] : []), 'Received', 'Project', 'Event', 'Outcome', 'HTTP', 'Reason', 'Delivery', 'From', 'Bytes', ...(manage && state.session.role === 'admin' ? [''] : [])], d.items.map((x) => [
+      ...(canSelect ? [x.has_payload && canManageProject(x.project_id) ? cbox(false, { class: 'sel', 'aria-label': `Select delivery ${x.id}`, 'data-id': x.id, 'data-project': x.project_id }) : ''] : []),
       when(x.received_at), x.project_slug, x.event, statusBadge(x.outcome), x.http_status, x.reason,
       h('code', null, x.delivery_id), x.ip, x.size,
-      x.has_payload ? btn('Redeliver', async () => {
+      ...(manage && state.session.role === 'admin' ? [x.has_payload ? btn('Redeliver', async () => {
         if (!confirm(`Re-run this delivery through ${x.project_slug}'s current policy?`)) return;
         const r = await api('POST', `/api/deliveries/${x.id}/redeliver`);
         toast(`Redelivered: ${r.status}${r.reason ? ` (${r.reason})` : ''}`, 'ok');
         await route();
-      }, 'small') : '',
+      }, 'small') : ''] : []),
     ]), 'No webhook deliveries yet. Add the webhook on the forge, then use its "redeliver" or ping button.');
 
-  const root = h('div', null, h('h1', null, 'Jobs & events'),
+  const root = h('div', null,
+    h('div', { class: 'row' }, h('h1', { class: 'grow' }, manage ? 'Manage jobs & deliveries' : 'Jobs & events'),
+      canManage && h('a', { class: 'btn', href: `#/jobs${qs({ tab: tab === 'jobs' ? '' : tab, status, outcome, project, q: search, offset: offset || '', manage: manage ? '' : '1' })}` }, manage ? 'Back to jobs & events' : 'Manage jobs & deliveries')),
     h('div', { class: 'tabs' },
-      h('a', { href: '#/jobs', 'aria-current': tab === 'jobs' ? 'page' : null }, 'Jobs'),
-      h('a', { href: '#/jobs?tab=events', 'aria-current': tab === 'events' ? 'page' : null }, 'Events'),
-      h('a', { href: '#/jobs?tab=deliveries', 'aria-current': tab === 'deliveries' ? 'page' : null }, 'Deliveries')),
+      h('a', { href: `#/jobs${qs({ project, manage: manage ? '1' : '' })}`, 'aria-current': tab === 'jobs' ? 'page' : null }, 'Jobs'),
+      h('a', { href: `#/jobs${qs({ tab: 'events', project, manage: manage ? '1' : '' })}`, 'aria-current': tab === 'events' ? 'page' : null }, 'Events'),
+      h('a', { href: `#/jobs${qs({ tab: 'deliveries', project, manage: manage ? '1' : '' })}`, 'aria-current': tab === 'deliveries' ? 'page' : null }, 'Deliveries')),
     h('div', { class: 'filters' },
-      tab === 'jobs' && h('label', null, 'Status', sel([['', 'All'], 'queued', 'running', 'done', 'failed', 'cancelled'], status,
-        { onchange: (e) => go('jobs', { tab, status: e.target.value, project, q: search }) })),
+      tab === 'jobs' && h('label', null, 'Status', sel([['', 'All'], ['active', 'Queued and running'], 'queued', 'running', 'done', 'failed', 'cancelled'], status,
+        { onchange: (e) => go('jobs', { tab, status: e.target.value, project, q: search, manage: manage ? '1' : '' }) })),
       tab === 'deliveries' && h('label', null, 'Outcome', sel([['', 'All'], 'queued', 'ignored', 'duplicate', 'rejected'], outcome,
-        { onchange: (e) => go('jobs', { tab, outcome: e.target.value, project }) })),
+        { onchange: (e) => go('jobs', { tab, outcome: e.target.value, project, manage: manage ? '1' : '' }) })),
       h('label', null, 'Project', psel),
-      tab === 'jobs' && searchBox(search, (v) => go('jobs', { tab, status, project, q: v })),
-      tab === 'deliveries' && h('label', null, allBox, 'Select all on page'),
-      tab === 'deliveries' && redeliverSelected),
+      tab === 'jobs' && searchBox(search, (v) => go('jobs', { tab, status, project, q: v, manage: manage ? '1' : '' })),
+      canSelect && h('label', null, allBox, 'Select all on page'),
+      canSelect && redeliverSelected),
     content, pager(d.total, offset, nextPage));
   if (tab !== 'deliveries') state.refresh = () => route(true);  // deliveries have a selection that a re-render would lose
   return root;
@@ -2322,14 +2385,12 @@ function userWizard(roles, teams) {
   });
 }
 
-async function viewUsers() {
+async function viewAccount() {
   const d = await api('GET', '/api/users');
   const cur = inp('password', '', { required: true, autocomplete: 'current-password' });
   const next = inp('password', '', { required: true, autocomplete: 'new-password' });
-  const admin = d.role === 'admin';
-  const teams = admin ? (await api('GET', '/api/teams')).items : [];
   const sec = await securityPanel();
-  const own = [sec,
+  return h('div', null, h('h1', null, 'Account'), h('p', { class: 'muted' }, `Signed in as ${d.me} (${d.role}).`), sec,
     h('form', {
       class: 'panel',
       onsubmit: guard(async (e) => {
@@ -2338,9 +2399,20 @@ async function viewUsers() {
         e.target.reset();
       }),
     }, h('h2', null, 'Change your password'), h('div', { class: 'fields' }, field('Current password', cur), field('New password', next)),
-    h('button', { type: 'submit', class: 'btn primary' }, 'Change password'))];
-  if (!admin) return h('div', null, h('h1', null, 'Account'), h('p', { class: 'muted' }, `Signed in as ${d.me} (${d.role}).`), own);
-  return h('div', null, h('h1', null, 'Users'), await teamsPanel(),
+    h('button', { type: 'submit', class: 'btn primary' }, 'Change password')));
+}
+
+async function viewUsers(q, [page]) {
+  const d = await api('GET', '/api/users');
+  if (d.role !== 'admin') return viewAccount();
+  if (page === 'teams') {
+    return h('div', null,
+      h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Teams'), h('a', { class: 'btn', href: '#/users' }, 'Back to users')),
+      await teamsPanel(d));
+  }
+  const teams = (await api('GET', '/api/teams')).items;
+  return h('div', null,
+    h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Users'), h('a', { class: 'btn', href: '#/users/teams' }, 'Manage teams')),
     table(['Username', 'Role', 'Created', ''], d.items.map((u) => [
       [u.username, u.username === d.me && [' ', badge('you', 'info')]],
       u.username === d.me ? u.role : sel(d.roles, u.role, { 'aria-label': `Role of ${u.username}`, onchange: guard(async (e) => {
@@ -2356,8 +2428,7 @@ async function viewUsers() {
         await route();
       }, 'small danger'),
     ])),
-    addPanel('Add user…', () => userWizard(d.roles, teams)),
-    own);
+    addPanel('Add user…', () => userWizard(d.roles, teams)));
 }
 
 const b64u = {
@@ -2452,13 +2523,16 @@ async function securityPanel() {
 }
 
 // ---------------------------------------------------------------- notification channels
-async function viewChannels() {
-  const [d, projects] = await Promise.all([api('GET', '/api/channels'), api('GET', '/api/projects')]);
-  return h('div', null, h('h1', null, 'Notifications'),
-    table(['Name', 'Kind', 'Target', 'Events', 'Last result', ''], d.items.map((c) => [
+async function viewChannels(q, [page]) {
+  const manage = page === 'manage';
+  const [d, projects] = await Promise.all([api('GET', '/api/channels'), manage ? api('GET', '/api/projects') : null]);
+  return h('div', null,
+    h('div', { class: 'row' }, h('h1', { class: 'grow' }, manage ? 'Manage notification channels' : 'Notifications'),
+      h('a', { class: 'btn', href: manage ? '#/channels' : '#/channels/manage' }, manage ? 'Back to notifications' : 'Manage notification channels')),
+    table(['Name', 'Kind', 'Target', 'Events', 'Last result', ...(manage ? [''] : [])], d.items.map((c) => [
       c.name + (c.enabled ? '' : ' (off)'), c.kind, c.target_hint, chips(c.events),
       c.last_at ? [when(c.last_at), ' ', c.last_error ? badge(c.last_error, 'bad') : badge('ok', 'ok')] : 'never',
-      h('span', null,
+      ...(manage ? [h('span', null,
         btn('Test', async () => {
           const r = await api('POST', `/api/channels/${c.id}/test`);
           toast(r.ok ? 'Sent' : r.error, r.ok ? 'ok' : 'err');
@@ -2468,9 +2542,9 @@ async function viewChannels() {
           if (!confirm(`Delete channel ${c.name}?`)) return;
           await api('DELETE', `/api/channels/${c.id}`);
           await route();
-        }, 'danger')),
+        }, 'danger'))] : []),
     ]), 'No channels yet.'),
-    addPanel('Add channel…', () => channelWizard(d, projects.items)));
+    manage && addPanel('Add channel…', () => channelWizard(d, projects.items)));
 }
 
 const KIND_INFO = {
@@ -2544,20 +2618,29 @@ function channelWizard(d, projects) {
 }
 
 // ---------------------------------------------------------------- audit
-async function viewAudit(q) {
+async function viewAudit(q, [page]) {
   const offset = +q.get('offset') || 0;
   const search = q.get('q') || '';
+  const context = qs({ q: search, offset: offset || '' });
+  if (page === 'maintenance') {
+    if (state.session.role !== 'admin') return h('p', { class: 'error' }, 'Only administrators can run cleanup.');
+    return h('div', null,
+      h('p', null, h('a', { href: `#/audit${context}` }, '← Audit log')),
+      h('h1', null, 'Retention cleanup'),
+      h('p', null, 'Delete finished data and audit entries older than their configured retention periods. Project retention overrides apply. This cannot be undone.'),
+      btn('Run cleanup now', async () => {
+        if (!confirm('Delete finished data older than the retention settings now? This cannot be undone.')) return;
+        const { removed } = await api('POST', '/api/maintenance/cleanup');
+        const parts = Object.entries(removed).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`);
+        toast(parts.length ? `Removed ${parts.join(', ')}` : 'Nothing to remove', 'ok');
+        await route();
+      }, 'danger'));
+  }
   const d = await api('GET', `/api/audit${qs({ q: search, limit: LIMIT, offset })}`);
   const text = (x) => (typeof x === 'string' ? x : JSON.stringify(x));
-  const cleanup = btn('Run cleanup now', async () => {
-    if (!confirm('Delete finished data older than the retention settings now? This cannot be undone.')) return;
-    const { removed } = await api('POST', '/api/maintenance/cleanup');
-    const parts = Object.entries(removed).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`);
-    toast(parts.length ? `Removed ${parts.join(', ')}` : 'Nothing to remove', 'ok');
-    await route();
-  });
   const exportLink = (fmt) => h('a', { class: 'btn small', href: `/api/audit/export${qs({ format: fmt, q: search })}`, download: '' }, `Export ${fmt.toUpperCase()}`);
-  return h('div', null, h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Audit log'), exportLink('csv'), exportLink('json'), cleanup),
+  return h('div', null, h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Audit log'), exportLink('csv'), exportLink('json'),
+    h('a', { class: 'btn small', href: `#/audit/maintenance${context}` }, 'Retention cleanup')),
     h('div', { class: 'filters' }, searchBox(search, (v) => go('audit', { q: v }))),
     table(['When', 'Actor', 'Action', 'Detail'], d.items.map((a) => [when(a.at), a.actor, a.action, h('span', { class: 'msg' }, text(a.detail ?? ''))]), 'No audit entries.'),
     pager(d.total, offset, (o) => go('audit', { q: search, offset: o })));
@@ -2565,6 +2648,7 @@ async function viewAudit(q) {
 
 // ---------------------------------------------------------------- boot
 document.getElementById('logout').addEventListener('click', guard(async () => {
+  if (projectSettingsChanged?.() && !confirm(t('Sign out and discard unsaved project settings?'))) return;
   if (drafts.size && !confirm('Sign out and discard unsaved drafts?')) return;
   await api('POST', '/api/logout');
   stopLive();
@@ -2605,7 +2689,30 @@ nav.addEventListener('click', (e) => {
   if (e.target.closest('a')) { nav.classList.remove('open'); menuBtn.setAttribute('aria-expanded', 'false'); }
 });
 
-window.addEventListener('hashchange', () => route());
+document.addEventListener('click', (e) => {
+  const a = e.target.closest('a[href^="#/"]');
+  if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey ||
+      !a || (a.target && a.target !== '_self') || a.hasAttribute('download') ||
+      a.hash === location.hash || !projectSettingsChanged?.()) return;
+  if (!confirm(t('Discard unsaved project settings?'))) e.preventDefault();
+  else projectSettingsChanged = null;
+});
+window.addEventListener('hashchange', (e) => {
+  if (restoringSettingsLocation) { restoringSettingsLocation = false; return; }
+  if (projectSettingsChanged?.() && !confirm(t('Discard unsaved project settings?'))) {
+    const delta = projectSettingsHistoryIndex - window.navigation?.currentEntry?.index;
+    if (Number.isInteger(delta) && delta !== 0) {
+      restoringSettingsLocation = true;
+      history.go(delta);
+    } else {
+      // shortcut: browsers without navigation entry indices lose forward history; use indices when supported.
+      history.pushState(null, '', e.oldURL);
+    }
+    return;
+  }
+  projectSettingsChanged = null;
+  route();
+});
 document.addEventListener('visibilitychange', () => { if (!document.hidden) state.refresh?.().catch(() => {}); });
 setInterval(() => {
   if (!document.hidden && (!state.queueKey || live?.readyState !== 1)) state.refresh?.().catch(() => {});

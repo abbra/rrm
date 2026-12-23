@@ -47,6 +47,8 @@ def build(db: WebDB, project_id: int | None = None, who: str = "", state: str = 
             until = until if until > now.isoformat() else ""  # an elapsed snooze is no snooze
             items.append({"snoozed_until": until, "project_id": project["id"], "project": project["name"] or project["slug"], "ref": r["target_ref"], "title": meta.get("target_title", ""),
                           "url": meta.get("target_url", ""), "who": r["who"], "requested_at": r["published_at"], "days": int(days), "stage": stage,
+                          "pending_followup_id": f["id"] if f and f["status"] == "pending" else None,
+                          "failed_followup_id": f["id"] if f and f["status"] == "failed" else None,
                           "reminds_in": max(0, pol["needinfo_remind_days"] - int(days)) if stage == "waiting" and pol["needinfo_remind_days"] else None,
                           "auto": bool(pol["needinfo_remind_days"] or pol["needinfo_close_days"])})
     counts: dict[str, int] = {}
