@@ -535,7 +535,7 @@ class App:
             raise ApiError(403, "manage your account in the web UI, not with an API token")
 
     # ---- saved review-queue filters, private to the user ----
-    FILTER_KEYS = ("status", "project", "q", "assignee")
+    FILTER_KEYS = ("status", "project", "q", "assignee", "recent")
 
     def filter_list(self, c: "Request") -> dict[str, Any]:
         return {"items": [{"id": r["id"], "name": r["name"], "filter": json.loads(r["filter_json"])}
@@ -883,7 +883,7 @@ class App:
             "outbox_failed": n("SELECT COUNT(*) n FROM outbox WHERE status='failed'"),
             "jobs_queued": n("SELECT COUNT(*) n FROM jobs WHERE status IN ('queued','running')"),
             "jobs_failed": n("SELECT COUNT(*) n FROM jobs WHERE status='failed'"),
-            "published_7d": n("SELECT COUNT(*) n FROM outbox WHERE status='published' AND published_at >= ?", since),
+            "published_7d": n("SELECT COUNT(*) n FROM outbox WHERE status='published' AND COALESCE(NULLIF(published_at,''), decided_at) >= ?", since),
             "recent_events": self.db.q(
                 "SELECT x.*, (SELECT slug FROM projects WHERE id = x.project_id) AS project_slug "
                 "FROM events x ORDER BY x.id DESC LIMIT 10"),
@@ -896,7 +896,8 @@ class App:
         rows = self.db.q(f"SELECT {select} FROM {table} x{clause} ORDER BY {order} LIMIT ? OFFSET ?", [*params, limit, offset])
         return {"items": rows, "total": total}
 
-    def _filters(self, c: "Request", status_ok: tuple[str, ...] = (), search: tuple[str, ...] = ()) -> tuple[list[str], list[Any]]:
+    def _filters(self, c: "Request", status_ok: tuple[str, ...] = (), search: tuple[str, ...] = (),
+                 status_groups: dict[str, tuple[str, ...]] | None = None) -> tuple[list[str], list[Any]]:
         where: list[str] = []
         params: list[Any] = []
         where_q, params_q = _search(c.query.get("q", ""), search)
@@ -904,10 +905,15 @@ class App:
         params += params_q
         status = c.query.get("status", "")
         if status and status != "all":
-            if status_ok and status not in status_ok:
-                raise ApiError(400, f"status must be one of {', '.join(status_ok)}, all")
-            where.append("x.status = ?")
-            params.append(status)
+            groups = status_groups or {}
+            if status_ok and status not in status_ok and status not in groups:
+                raise ApiError(400, f"status must be one of {', '.join((*status_ok, *groups))}, all")
+            if status in groups:
+                where.append(f"x.status IN ({', '.join('?' for _ in groups[status])})")
+                params.extend(groups[status])
+            else:
+                where.append("x.status = ?")
+                params.append(status)
         if c.query.get("project_id"):
             where.append("x.project_id = ?")
             params.append(_int(c.query["project_id"], 0))
@@ -919,7 +925,7 @@ class App:
                           "x.*, (SELECT slug FROM projects WHERE id = x.project_id) AS project_slug", "x.id DESC")
 
     def jobs_list(self, c: "Request") -> dict[str, Any]:
-        where, params = self._filters(c, search=("x.ref", "x.kind", "x.error"))
+        where, params = self._filters(c, search=("x.ref", "x.kind", "x.error"), status_groups={"active": ("queued", "running")})
         page = self._page("jobs", where, params, c,
                           "x.id, x.project_id, x.kind, x.ref, x.status, x.priority, x.attempts, x.error, x.created_at, x.started_at, "
                           "x.finished_at, (SELECT slug FROM projects WHERE id = x.project_id) AS project_slug", "x.id DESC")
@@ -1553,7 +1559,14 @@ class App:
     # ---- outbox -----------------------------------------------------------------------
     def outbox_list(self, c: "Request") -> dict[str, Any]:
         search = ("x.target_title", "x.target_ref", "x.body", "x.verdict")
-        where, params = self._filters(c, OUTBOX_STATUSES, search)
+        where, params = self._filters(c, OUTBOX_STATUSES, search, {"in_flight": ("approved", "publishing")})
+        recent = c.query.get("recent", "")
+        if recent not in ("", "7d"):
+            raise ApiError(400, "recent must be 7d")
+        since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 7 * 86400)) if recent else ""
+        if since:
+            where.append("COALESCE(NULLIF(x.published_at,''), x.decided_at) >= ?")
+            params.append(since)
         who = c.query.get("assignee", "")
         if who:  # "me", "none" (unassigned) or a user name
             where.append("x.assignee = ?")
@@ -1568,11 +1581,14 @@ class App:
         if c.query.get("item"):
             page["offset"] = int(c.query["offset"])
         if c.query.get("counts") == "1":
-            # Quick views share the project and text search, but replace status and assignee.
+            # Quick views share the project, text search and date filter, but replace status and assignee.
             scope, args = _search(c.query.get("q", ""), search)
             if c.query.get("project_id"):
                 scope.append("x.project_id = ?")
                 args.append(_int(c.query["project_id"], 0))
+            if since:
+                scope.append("COALESCE(NULLIF(x.published_at,''), x.decided_at) >= ?")
+                args.append(since)
             clause = " WHERE " + " AND ".join(scope) if scope else ""
             page["counts"] = self.db.q(
                 "SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE status='pending') AS pending, "

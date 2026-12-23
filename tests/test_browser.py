@@ -119,7 +119,7 @@ def test_every_page_renders_without_script_errors(web: Harness, chrome: CDP) -> 
     chrome.call("Log.enable")
     name, value = web.cookie.split("=", 1)
     assert chrome.call("Network.setCookie", name=name, value=value, url=web.base)["success"], web.cookie
-    for route in ("dashboard", "workflow", "queue", "projects", "jobs", "users", "audit", "channels", f"jobs/{item['id']}"):
+    for route in ("dashboard", "workflow", "queue", "projects", "jobs", "users", "account", "audit", "channels", f"jobs/{item['id']}"):
         chrome.call("Page.navigate", url=f"{web.base}/#/{route}")
         chrome.eval("location.reload()")
         chrome.wait_for("document.querySelector('main h1') !== null && !document.querySelector('main').textContent.includes('Loading…')")
@@ -375,7 +375,7 @@ def test_presets_are_renamed_and_edited_on_the_projects_page(web: Harness, chrom
     chrome.call("Runtime.enable")
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
-    chrome.call("Page.navigate", url=f"{web.base}/#/projects")
+    chrome.call("Page.navigate", url=f"{web.base}/#/projects/presets")
     chrome.eval("location.reload()")
     chrome.wait_for("[...document.querySelectorAll('button')].some((b) => b.textContent === 'Edit')")
     chrome.eval("[...document.querySelectorAll('button')].find((b) => b.textContent === 'Edit').click()")
@@ -436,6 +436,223 @@ def test_bugzilla_wizard_has_a_needinfo_step_that_other_forges_skip(web: Harness
     assert (pol["needinfo_remind_days"], pol["needinfo_close_days"]) == (7, 7)
 
 
+def test_needinfo_review_opens_its_actionable_followup(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    p = make_project(web)
+    followups = []
+    for ref, title, verdict, status in (("5", "Crash", "needinfo_reminder", "pending"), ("6", "Freeze", "needinfo_close", "pending"),
+                                        ("8", "Slow", "needinfo_reminder", "failed"), ("9", "Hang", "needinfo_close", "failed")):
+        request = web.db.add_outbox(p["id"], None, "issue_triage", ref, title=title, body="Details?", detail={"needinfo": "bob@example.org"})
+        web.db.x("UPDATE outbox SET status='published', published_at=?, result_json=? WHERE id=?",
+                 ("2026-01-01T00:00:00+00:00", json.dumps({"needinfo": True}), request))
+        followup = web.db.add_outbox(p["id"], None, "issue_triage", ref, title=title, body="Follow-up",
+                                     verdict=verdict, detail={"request": request})
+        web.db.x("UPDATE outbox SET status=? WHERE id=?", (status, followup))
+        followups.append((title, followup, status))
+    waiting = web.db.add_outbox(p["id"], None, "issue_triage", "7", title="Waiting", body="Details?", detail={"needinfo": "bob@example.org"})
+    web.db.x("UPDATE outbox SET status='published', published_at=?, result_json=? WHERE id=?",
+             ("2026-01-01T00:00:00+00:00", json.dumps({"needinfo": True}), waiting))
+    for n in range(30):
+        web.db.add_outbox(p["id"], None, "issue_triage", str(100 + n), body="Other")
+        failed = web.db.add_outbox(p["id"], None, "issue_triage", str(200 + n), body="Other")
+        web.db.x("UPDATE outbox SET status='failed' WHERE id=?", (failed,))
+    items = web.req("GET", "/api/needinfo")[1]["items"]
+    for title, followup, status in followups:
+        item = next(i for i in items if i["title"] == title)
+        assert item[f"{status}_followup_id"] == followup
+        assert item[f"{'failed' if status == 'pending' else 'pending'}_followup_id"] is None
+    waiting_item = next(i for i in items if i["ref"] == "7")
+    assert waiting_item["pending_followup_id"] is None and waiting_item["failed_followup_id"] is None
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/needinfo")
+    chrome.eval("location.reload()")
+    for title, followup, status in followups:
+        row = f"[...document.querySelectorAll('main tr')].find(r => r.textContent.includes('{title}'))"
+        chrome.wait_for(f"!!{row}?.querySelector('a[href*=\"item=\"]')")
+        chrome.eval(f"{row}.querySelector('a[href*=\"item=\"]').click()")
+        chrome.wait_for(f"location.hash.includes('item={followup}') && document.querySelector('.queue-item.current')?.dataset.id === '{followup}'")
+        assert chrome.eval(f"location.hash.includes('status={status}') && location.hash.includes('offset=25')")
+        if status == "failed":
+            chrome.wait_for("[...document.querySelectorAll('.review button')].some(b => b.textContent === 'Retry')")
+        chrome.eval("location.hash = '#/needinfo'")
+
+
+def test_needinfo_management_is_separate_and_preserves_filters(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    p = make_project(web)
+    oid = web.db.add_outbox(p["id"], None, "issue_triage", "5", title="Crash", body="Please provide details", detail={"needinfo": "bob@example.org"})
+    web.db.x("UPDATE outbox SET status='published', published_at=?, result_json=? WHERE id=?",
+             ("2026-01-01T00:00:00+00:00", json.dumps({"needinfo": True}), oid))
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/needinfo?stage=waiting")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('main').innerText.includes('Crash')")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Select all')")
+    chrome.eval("[...document.querySelectorAll('main a')].find(a => a.textContent === 'Manage needinfo').click()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Manage needinfo'")
+    assert chrome.eval("location.hash.includes('stage=waiting') && location.hash.includes('manage=1')")
+    assert chrome.eval("document.querySelectorAll('main details').length") == 3
+    assert chrome.eval("document.querySelectorAll('main details[open]').length") == 0
+    chrome.eval("(() => { window.previousNeedinfo = document.querySelector('main').firstElementChild; const s = [...document.querySelectorAll('main select')].find(e => [...e.options].some(o => o.value === 'waiting')); s.value = ''; s.dispatchEvent(new Event('change', {bubbles: true})); })()")
+    chrome.wait_for("location.hash.includes('manage=1') && !location.hash.includes('stage=waiting') && document.querySelector('main').firstElementChild !== window.previousNeedinfo")
+    chrome.eval("document.querySelector('input[aria-label=\"Select all requests that can be acted on\"]').click()")
+    assert chrome.eval("document.querySelector('input[aria-label=\"Select #5\"]').checked")
+    chrome.eval("document.querySelector('main details').open = true")
+    assert chrome.eval("document.querySelector('main details').innerText.includes('Send reminder to selected')")
+    chrome.eval("document.querySelectorAll('main details')[2].open = true")
+    chrome.eval("[...document.querySelectorAll('main button')].find(b => b.textContent === 'Show audit notes').click()")
+    chrome.wait_for("document.querySelector('main').innerText.includes('Audit notes (0)')")
+    chrome.eval("[...document.querySelectorAll('main a')].find(a => a.textContent === 'Back to needinfo').click()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Needinfo'")
+    assert not chrome.eval("location.hash.includes('manage=1')")
+
+    web.db.create_user("viewer", "correct horse", "viewer")
+    web.cookie = ""
+    assert web.req("POST", "/api/login", {"username": "viewer", "password": "correct horse"})[0] == 200
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/needinfo?manage=1")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('main').innerText.includes('Crash')")
+    assert not chrome.eval("document.querySelector('main input[type=checkbox]')")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Manage needinfo')")
+
+
+def test_account_is_separate_from_user_administration(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/users")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Users'")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Change your password')")
+    chrome.eval("document.querySelector('#account').click()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Account'")
+    assert chrome.eval("document.querySelector('main').innerText.includes('Change your password')")
+    assert chrome.eval("document.querySelector('main').innerText.includes('API tokens')")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Add user')")
+    assert chrome.eval("document.querySelector('#account').getAttribute('aria-current')") == "page"
+
+    web.db.create_user("viewer", "correct horse", "viewer")
+    web.cookie = ""
+    assert web.req("POST", "/api/login", {"username": "viewer", "password": "correct horse"})[0] == 200
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/account")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Account'")
+    assert chrome.eval("document.querySelector('#nav [data-r=users]').hidden")
+    assert chrome.eval("document.querySelector('main').innerText.includes('API tokens')")
+    chrome.call("Page.navigate", url=f"{web.base}/#/users")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Account' && !document.querySelector('main').hasAttribute('aria-busy')")
+
+
+def test_project_settings_protect_unsaved_changes(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    p = make_project(web)
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/projects/{p['id']}/settings")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('form.wizard') !== null")
+    field = "document.querySelector('form.wizard input[type=text]')"
+    original = chrome.eval(f"{field}.value")
+    set_name = lambda value: chrome.eval(f"(() => {{ const e = {field}; e.value = {json.dumps(value)}; e.dispatchEvent(new Event('input', {{bubbles: true}})); }})()")  # noqa: E731
+    beforeunload = "() => { const e = new Event('beforeunload', {cancelable: true}); dispatchEvent(e); return e.defaultPrevented; }"
+    assert not chrome.eval(f"({beforeunload})()")
+    set_name("Unsaved")
+    assert chrome.eval(f"({beforeunload})()")
+    chrome.eval("window.prompts = []; window.confirm = m => { window.prompts.push(m); return false; }; window.historyLength = history.length")
+    chrome.eval(f"document.querySelector('a[href=\"#/projects/{p['id']}/administration\"]').click()")
+    chrome.wait_for("window.prompts.length === 1")
+    assert chrome.eval(f"location.hash === '#/projects/{p['id']}/settings' && {field}.value === 'Unsaved'")
+    assert chrome.eval("history.length === window.historyLength")
+    chrome.eval("document.querySelector('#logout').click()")
+    chrome.wait_for("window.prompts.length === 2")
+    assert chrome.eval("document.querySelector('form.wizard') !== null")
+    set_name(original)
+    assert not chrome.eval(f"({beforeunload})()")
+    chrome.eval(f"document.querySelector('a[href=\"#/projects/{p['id']}/administration\"]').click()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent.startsWith('Project administration:')")
+    assert chrome.eval("window.prompts.length") == 2
+
+    chrome.eval(f"location.hash = '#/projects/{p['id']}/settings'")
+    chrome.wait_for("document.querySelector('form.wizard') !== null")
+    set_name("Saved")
+    chrome.eval("document.querySelector('form.wizard button[type=submit]').click()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Project settings: Saved'")
+    assert web.req("GET", f"/api/projects/{p['id']}")[1]["name"] == "Saved"
+    assert not chrome.eval(f"({beforeunload})()")
+    set_name("Discarded")
+    chrome.eval("history.back()")
+    chrome.wait_for(f"window.prompts.length === 3 && location.hash === '#/projects/{p['id']}/settings'")
+    assert chrome.eval(f"{field}.value === 'Discarded'")
+    chrome.eval("window.confirm = () => true")
+    chrome.eval("history.back()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent.startsWith('Project administration:')")
+    assert web.req("GET", f"/api/projects/{p['id']}")[1]["name"] == "Saved"
+
+
+def test_cancelled_settings_navigation_preserves_forward_history(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    p = make_project(web)
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/projects/{p['id']}/settings")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('form.wizard') !== null")
+    if not chrome.eval("Number.isInteger(window.navigation?.currentEntry?.index)"):
+        pytest.skip("browser does not expose navigation entry indices")
+    chrome.eval(f"document.querySelector('a[href=\"#/projects/{p['id']}/administration\"]').click()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent.startsWith('Project administration:')")
+    chrome.eval("history.back()")
+    chrome.wait_for("document.querySelector('form.wizard') !== null")
+    chrome.eval("(() => { const e = document.querySelector('form.wizard input[type=text]'); e.value = 'Unsaved'; e.dispatchEvent(new Event('input', {bubbles: true})); })()")
+    chrome.eval("window.prompts = 0; window.confirm = () => { window.prompts++; return false; }")
+    chrome.eval("history.forward()")
+    chrome.wait_for(f"window.prompts === 1 && location.hash === '#/projects/{p['id']}/settings'")
+    assert chrome.eval("document.querySelector('form.wizard input[type=text]').value") == "Unsaved"
+    chrome.eval("window.confirm = () => true")
+    chrome.eval("history.forward()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent.startsWith('Project administration:')")
+
+
+def test_users_and_teams_have_separate_views(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    web.db.create_user("viewer", "correct horse", "viewer")
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/users")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Users'")
+    assert chrome.eval("document.querySelector('main').innerText.includes('viewer')")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Add team…')")
+    chrome.eval("document.querySelector('main a[href=\"#/users/teams\"]').click()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Teams'")
+    assert chrome.eval("document.querySelector('main').innerText.includes('Add team…')")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Add user…')")
+    chrome.eval("document.querySelector('main a[href=\"#/users\"]').click()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Users'")
+    assert chrome.eval("document.querySelector('main').innerText.includes('Add user…')")
+
+    web.cookie = ""
+    assert web.req("POST", "/api/login", {"username": "viewer", "password": "correct horse"})[0] == 200
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/users/teams")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Account'")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Add team…')")
+
+
 def test_add_user_and_channel_wizards(web: Harness, chrome: CDP) -> None:  # noqa: F811
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
@@ -469,7 +686,7 @@ def test_add_user_and_channel_wizards(web: Harness, chrome: CDP) -> None:  # noq
     assert [u["role"] for u in web.req("GET", "/api/users")[1]["items"] if u["username"] == "newbie"] == ["approver"]
 
     # channel: the secret is asked for only by kinds that sign or authenticate
-    open_panel("channels", "Add channel")
+    open_panel("channels/manage", "Add channel")
     chrome.eval(f"{submit}.click()")  # slack
     assert chrome.eval(f"!{step}.innerText.includes('Signing secret')")
     chrome.eval("document.querySelector('.panel.add .stepper a').click()")
@@ -485,6 +702,132 @@ def test_add_user_and_channel_wizards(web: Harness, chrome: CDP) -> None:  # noq
     chrome.wait_for("document.body.innerText.includes('webhook')")
     ch = web.req("GET", "/api/channels")[1]["items"]
     assert [(c["kind"], c["events"]) for c in ch] == [("webhook", ["outbox_pending"])]
+
+
+def test_notification_channels_separate_status_and_management(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    status, channel = web.req("POST", "/api/channels", {"name": "ops", "kind": "slack", "target": "https://example.invalid/h", "events": ["job_failed"]})
+    assert status == 200
+    web.db.create_user("viewer", "correct horse", "viewer")
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/channels")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('main').innerText.includes('ops')")
+    assert not chrome.eval("[...document.querySelectorAll('main button')].some(b => ['Test', 'Delete', 'Add channel…'].includes(b.textContent))")
+    chrome.eval("document.querySelector('main a[href=\"#/channels/manage\"]').click()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Manage notification channels'")
+    assert chrome.eval("[...document.querySelectorAll('main button')].some(b => b.textContent === 'Test')")
+    assert chrome.eval("[...document.querySelectorAll('main button')].some(b => b.textContent === 'Add channel…')")
+    chrome.eval("window.confirm = () => false")
+    chrome.eval("[...document.querySelectorAll('main button')].find(b => b.textContent === 'Delete').click()")
+    assert web.req("GET", "/api/channels")[1]["items"][0]["id"] == channel["id"]
+    chrome.eval("window.confirm = () => true")
+    chrome.eval("[...document.querySelectorAll('main button')].find(b => b.textContent === 'Delete').click()")
+    chrome.wait_for("document.querySelector('main').innerText.includes('No channels yet.')")
+    assert web.req("GET", "/api/channels")[1]["items"] == []
+    chrome.eval("document.querySelector('main a[href=\"#/channels\"]').click()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Notifications'")
+    assert not chrome.eval("document.querySelector('.panel.add')")
+
+    web.cookie = ""
+    assert web.req("POST", "/api/login", {"username": "viewer", "password": "correct horse"})[0] == 200
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/channels/manage")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('main').innerText.includes('Failed to load:')")
+    assert not chrome.eval("document.querySelector('.panel.add')")
+
+
+def test_project_list_separates_browsing_from_management(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    p = make_project(web)
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/projects")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('main a[href=\"#/projects/manage\"]') !== null")
+    assert chrome.eval(f"document.querySelector('main a[href=\"#/projects/{p['id']}\"]') !== null")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Import project')")
+    chrome.eval("document.querySelector('main a[href=\"#/projects/manage\"]').click()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Manage projects'")
+    assert chrome.eval("document.querySelector('main').innerText.includes('Import project')")
+    assert chrome.eval("document.querySelector('main a[href=\"#/projects/new\"]') !== null")
+    assert chrome.eval("document.querySelector('main a[href=\"#/projects/presets\"]') !== null")
+    assert chrome.eval(f"document.querySelector('main a[href=\"#/projects/{p['id']}/settings\"]') !== null")
+
+    web.db.create_user("viewer", "correct horse", "viewer")
+    web.cookie = ""
+    assert web.req("POST", "/api/login", {"username": "viewer", "password": "correct horse"})[0] == 200
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/projects")
+    chrome.eval("location.reload()")
+    chrome.wait_for(f"document.querySelector('main a[href=\"#/projects/{p['id']}\"]') !== null")
+    assert not chrome.eval("document.querySelector('main a[href=\"#/projects/manage\"]')")
+
+
+def test_project_controls_follow_project_roles(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    p = make_project(web)
+    other = web.req("POST", "/api/projects", {"slug": "other", "name": "Other", "forge": "github", "repo": "acme/other"})[1]
+    web.db.create_user("scoped", "correct horse", "viewer")
+    assert web.req("PUT", f"/api/projects/{p['id']}/members", {"username": "scoped", "role": "admin"})[0] == 200
+    web.app.setup_token = ""
+    web.cookie = ""
+    assert web.req("POST", "/api/login", {"username": "scoped", "password": "correct horse"})[0] == 200
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+
+    def visit(path: str, ready: str) -> None:
+        chrome.call("Page.navigate", url=f"{web.base}/#/{path}")
+        chrome.eval("location.reload()")
+        chrome.wait_for(ready)
+
+    visit(f"projects/{other['id']}", "document.querySelector('main h1')?.textContent === 'Other'")
+    assert not chrome.eval("document.querySelector('main a[href$=\"/settings\"]')")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Enqueue manually')")
+    visit(f"projects/{other['id']}/settings", "document.querySelector('main').innerText.includes('You do not have permission')")
+    assert not chrome.eval("document.querySelector('form.wizard')")
+
+    visit(f"projects/{p['id']}", "document.querySelector('main a[href$=\"/settings\"]') !== null")
+    assert chrome.eval("document.querySelector('main').innerText.includes('Enqueue manually')")
+    chrome.eval("document.querySelector('main a[href$=\"/settings\"]').click()")
+    chrome.wait_for("document.querySelector('form.wizard') !== null")
+    chrome.eval("document.querySelector('main a[href$=\"/administration\"]').click()")
+    chrome.wait_for("document.querySelector('main').innerText.includes('Redeliver ALL webhooks')")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Delete project')")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Import settings')")
+    assert chrome.eval("document.querySelector('main').innerText.includes('Project roles')")
+
+
+def test_project_use_and_settings_are_separate(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    p = make_project(web)
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/projects/{p['id']}")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('main a[href$=\"/settings\"]') !== null")
+    assert chrome.eval("document.querySelector('main').innerText.includes('Enqueue manually')")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Delete project')")
+    chrome.eval("document.querySelector('main a[href$=\"/settings\"]').click()")
+    chrome.wait_for("document.querySelector('form.wizard') !== null")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Delete project')")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Enqueue manually')")
+    chrome.eval("document.querySelector('main a[href$=\"/administration\"]').click()")
+    chrome.wait_for("document.querySelector('main').innerText.includes('Redeliver ALL webhooks')")
+    assert chrome.eval("document.querySelector('main').innerText.includes('Delete project')")
+    assert not chrome.eval("document.querySelector('form.wizard')")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Enqueue manually')")
+    chrome.eval("document.querySelector('main a').click()")
+    chrome.wait_for("document.querySelector('form.wizard') !== null")
+    chrome.eval("document.querySelector('main a').click()")
+    chrome.wait_for("document.querySelector('main').innerText.includes('Enqueue manually')")
 
 
 def test_team_and_project_edit_wizards(web: Harness, chrome: CDP) -> None:  # noqa: F811
@@ -505,7 +848,7 @@ def test_team_and_project_edit_wizards(web: Harness, chrome: CDP) -> None:  # no
         chrome.eval(f"(() => {{ const e = document.querySelector({json.dumps(sel)}); e.value = {json.dumps(v)}; e.dispatchEvent(new Event({json.dumps(ev)}, {{bubbles: true}})); }})()")
 
     # team: quota fields appear only when limits are asked for; ticked members are added with their role
-    go("users", "[...document.querySelectorAll('.panel.add button')].some((b) => b.textContent.startsWith('Add team'))")
+    go("users/teams", "[...document.querySelectorAll('.panel.add button')].some((b) => b.textContent.startsWith('Add team'))")
     chrome.eval("[...document.querySelectorAll('.panel.add button')].find((b) => b.textContent.startsWith('Add team')).click()")
     chrome.wait_for("document.querySelector('.panel.add form.wizard') !== null")
     set_(".panel.add input[type=text]", "QA")
@@ -531,14 +874,288 @@ def test_team_and_project_edit_wizards(web: Harness, chrome: CDP) -> None:  # no
 
     # project edit: every step is open at once, nothing else changes when one field is saved
     before = web.req("GET", f"/api/projects/{p['id']}")[1]
-    go(f"projects/{p['id']}", "document.querySelector('form.wizard') !== null")
+    go(f"projects/{p['id']}/settings", "document.querySelector('form.wizard') !== null")
     assert chrome.eval("[...document.querySelectorAll('.stepper li')].map((l) => l.innerText).join()") == "Project,Pull requests,Behaviour,Model,Webhook"
     assert chrome.eval("document.querySelectorAll('.stepper a').length") == 4  # all but the current step are links
     set_("form.wizard input[type=text]", "Renamed")
     chrome.eval(f"{submit}.click()")
-    chrome.wait_for("document.querySelector('main h1').textContent === 'Renamed'")
+    chrome.wait_for("document.querySelector('main h1').textContent === 'Project settings: Renamed'")
     after = web.req("GET", f"/api/projects/{p['id']}")[1]
     assert after["name"] == "Renamed" and {**after, "name": ""} == {**before, "name": ""}
+
+
+def test_overview_analytics_links_match_job_and_published_counts(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    p = make_project(web)
+    queued = web.db.enqueue_job(p["id"], "review_pr", "queued")
+    running = web.db.enqueue_job(p["id"], "review_pr", "running")
+    failed = web.db.enqueue_job(p["id"], "review_pr", "failed")
+    web.db.x("UPDATE jobs SET status='running' WHERE id=?", (running,))
+    web.db.x("UPDATE jobs SET status='failed' WHERE id=?", (failed,))
+    published = web.db.add_outbox(p["id"], None, "issue_triage", "1", body="", title="Recent")
+    fallback = web.db.add_outbox(p["id"], None, "issue_triage", "2", body="", title="Fallback")
+    old = web.db.add_outbox(p["id"], None, "issue_triage", "3", body="", title="Old")
+    recent_date = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - 6 * 86400))
+    old_date = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - 8 * 86400))
+    web.db.x("UPDATE outbox SET status='published', published_at=? WHERE id=?", (recent_date, published))
+    web.db.x("UPDATE outbox SET status='published', published_at='', decided_at=? WHERE id=?", (recent_date, fallback))
+    web.db.x("UPDATE outbox SET status='published', published_at=? WHERE id=?", (old_date, old))
+    dashboard = web.req("GET", "/api/dashboard")[1]
+    assert dashboard["jobs_queued"] == 2 and dashboard["published_7d"] == 2
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/dashboard")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('.analytics') !== null")
+    chrome.eval("document.querySelector('.analytics').open = true")
+    chrome.wait_for("document.querySelector('.analytics a[href=\"#/jobs?status=active\"]') !== null")
+    assert chrome.eval("document.querySelector('.analytics a[href=\"#/jobs?status=active\"] .num').textContent") == "2"
+    assert chrome.eval("document.querySelector('.analytics a[href=\"#/queue?status=published&recent=7d\"] .num').textContent") == "2"
+    chrome.eval("document.querySelector('.analytics a[href=\"#/jobs?status=active\"]').click()")
+    chrome.wait_for(f"document.querySelector('a[href=\"#/job/{running}\"]') !== null")
+    assert chrome.eval(f"document.querySelector('a[href=\"#/job/{queued}\"]') !== null")
+    assert not chrome.eval(f"document.querySelector('a[href=\"#/job/{failed}\"]')")
+    chrome.eval("location.hash = '#/dashboard'")
+    chrome.wait_for("document.querySelector('.analytics') !== null")
+    chrome.eval("document.querySelector('.analytics').open = true")
+    chrome.wait_for("document.querySelector('.analytics a[href=\"#/queue?status=published&recent=7d\"]') !== null")
+    chrome.eval("document.querySelector('.analytics a[href=\"#/queue?status=published&recent=7d\"]').click()")
+    chrome.wait_for(f"document.querySelector('.queue-item[data-id=\"{published}\"]') !== null")
+    assert chrome.eval(f"document.querySelector('.queue-item[data-id=\"{fallback}\"]') !== null")
+    assert not chrome.eval(f"document.querySelector('.queue-item[data-id=\"{old}\"]')")
+
+
+def test_workflow_recent_links_match_project_and_time_counts(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    p = make_project(web)
+    other = web.req("POST", "/api/projects", {"slug": "other", "name": "Other", "forge": "github", "repo": "acme/other"})[1]
+    published = web.db.add_outbox(p["id"], None, "issue_triage", "1", body="", title="Recent published")
+    fallback = web.db.add_outbox(p["id"], None, "issue_triage", "2", body="", title="Decision fallback")
+    old_published = web.db.add_outbox(p["id"], None, "issue_triage", "3", body="", title="Old published")
+    dropped = web.db.add_outbox(p["id"], None, "issue_triage", "4", body="", title="Recent dropped")
+    old_dropped = web.db.add_outbox(p["id"], None, "issue_triage", "5", body="", title="Old dropped")
+    foreign = web.db.add_outbox(other["id"], None, "issue_triage", "6", body="", title="Foreign published")
+    recent = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 6 * 86400))
+    old = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 8 * 86400))
+    web.db.x("UPDATE outbox SET status='published', published_at=? WHERE id IN (?, ?)", (recent, published, foreign))
+    web.db.x("UPDATE outbox SET status='published', published_at='', decided_at=? WHERE id=?", (recent, fallback))
+    web.db.x("UPDATE outbox SET status='published', published_at=?, decided_at=? WHERE id=?", (old, recent, old_published))
+    web.db.x("UPDATE outbox SET status='dropped', decided_at=? WHERE id=?", (recent, dropped))
+    web.db.x("UPDATE outbox SET status='dropped', decided_at=? WHERE id=?", (old, old_dropped))
+    result = web.req("GET", f"/api/outbox?status=published&project_id={p['id']}&recent=7d&counts=1")[1]
+    assert {r["id"] for r in result["items"]} == {published, fallback}
+    assert result["counts"]["total"] == 3
+    assert [r["id"] for r in web.req("GET", f"/api/outbox?status=published&project_id={p['id']}&recent=7d&q=Decision")[1]["items"]] == [fallback]
+    assert web.req("GET", "/api/outbox?recent=other")[0] == 400
+    assert web.req("POST", "/api/me/filters", {"name": "recent", "filter": {"recent": "7d"}})[1]["items"][0]["filter"]["recent"] == "7d"
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/workflow")
+    chrome.eval("location.reload()")
+    section = f"document.querySelector('a[href=\"#/projects/{p['id']}\"]').closest('section')"
+    chrome.wait_for(f"{section}?.querySelector('.s-done') !== null")
+    assert chrome.eval(f"{section}.querySelector('.s-done .num').textContent") == "2"
+    assert chrome.eval(f"{section}.querySelector('.side a').textContent").startswith("1 dropped")
+    chrome.eval(f"{section}.querySelector('.s-done').click()")
+    chrome.wait_for(f"document.querySelector('.queue-item[data-id=\"{published}\"]') !== null")
+    assert chrome.eval(f"document.querySelector('.queue-item[data-id=\"{fallback}\"]') !== null")
+    assert not chrome.eval(f"document.querySelector('.queue-item[data-id=\"{old_published}\"]')")
+    assert not chrome.eval(f"document.querySelector('.queue-item[data-id=\"{foreign}\"]')")
+    assert chrome.eval("[...document.querySelectorAll('.queue-tools details select')].some(s => s.value === '7d')")
+    chrome.eval("location.hash = '#/workflow'")
+    chrome.wait_for(f"{section}?.querySelector('.side a') !== null")
+    chrome.eval(f"{section}.querySelector('.side a').click()")
+    chrome.wait_for(f"document.querySelector('.queue-item[data-id=\"{dropped}\"]') !== null")
+    assert not chrome.eval(f"document.querySelector('.queue-item[data-id=\"{old_dropped}\"]')")
+    chrome.eval("const s = [...document.querySelectorAll('.queue-tools details select')].find(x => x.value === '7d'); s.value = ''; s.dispatchEvent(new Event('change', {bubbles: true}))")
+    chrome.wait_for(f"document.querySelector('.queue-item[data-id=\"{old_dropped}\"]') !== null")
+    chrome.eval("(() => { const s = [...document.querySelectorAll('.queue-tools details select')].find(x => [...x.options].some(o => o.textContent === 'recent')); s.value = [...s.options].find(o => o.textContent === 'recent').value; s.dispatchEvent(new Event('change', {bubbles: true})); })()")
+    chrome.wait_for("location.hash.includes('recent=7d') && [...document.querySelectorAll('.queue-tools details select')].some(s => s.value === '7d')")
+
+
+def test_workflow_publishing_link_matches_project_and_status_count(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    p = make_project(web)
+    other = web.req("POST", "/api/projects", {"slug": "other", "name": "Other", "forge": "github", "repo": "acme/other"})[1]
+    approved = web.db.add_outbox(p["id"], None, "issue_triage", "1", body="", title="Approved")
+    publishing = web.db.add_outbox(p["id"], None, "issue_triage", "2", body="", title="Publishing")
+    pending = web.db.add_outbox(p["id"], None, "issue_triage", "3", body="", title="Pending")
+    foreign = web.db.add_outbox(other["id"], None, "issue_triage", "4", body="", title="Foreign")
+    web.db.x("UPDATE outbox SET status='approved' WHERE id IN (?, ?)", (approved, foreign))
+    web.db.x("UPDATE outbox SET status='publishing' WHERE id=?", (publishing,))
+    results = web.req("GET", f"/api/outbox?status=in_flight&project_id={p['id']}&q=Publish")[1]["items"]
+    assert [r["id"] for r in results] == [publishing]
+    assert web.req("GET", "/api/outbox?status=invalid")[0] == 400
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/workflow")
+    chrome.eval("location.reload()")
+    section = f"document.querySelector('a[href=\"#/projects/{p['id']}\"]').closest('section')"
+    chrome.wait_for(f"{section}?.querySelector('.s-publish') !== null")
+    assert chrome.eval(f"{section}.querySelector('.s-publish .num').textContent") == "2"
+    chrome.eval(f"{section}.querySelector('.s-publish').click()")
+    chrome.wait_for(f"document.querySelector('.queue-item[data-id=\"{publishing}\"]') !== null")
+    assert chrome.eval(f"document.querySelector('.queue-item[data-id=\"{approved}\"]') !== null")
+    assert not chrome.eval(f"document.querySelector('.queue-item[data-id=\"{pending}\"]')")
+    assert not chrome.eval(f"document.querySelector('.queue-item[data-id=\"{foreign}\"]')")
+    assert chrome.eval("document.querySelector('.queue-tools details select').value") == "in_flight"
+
+
+def test_workflow_job_links_match_project_and_status_counts(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    p = make_project(web)
+    other = web.req("POST", "/api/projects", {"slug": "other", "name": "Other", "forge": "github", "repo": "acme/other"})[1]
+    queued = web.db.enqueue_job(p["id"], "review_pr", "alpha")
+    running = web.db.enqueue_job(p["id"], "review_pr", "beta")
+    failed = web.db.enqueue_job(p["id"], "review_pr", "gamma")
+    foreign = web.db.enqueue_job(other["id"], "review_pr", "foreign")
+    foreign_failed = web.db.enqueue_job(other["id"], "review_pr", "foreign-failed")
+    web.db.x("UPDATE jobs SET status='running' WHERE id=?", (running,))
+    web.db.x("UPDATE jobs SET status='failed' WHERE id IN (?, ?)", (failed, foreign_failed))
+    assert [j["id"] for j in web.req("GET", f"/api/jobs?status=active&project_id={p['id']}&q=alpha")[1]["items"]] == [queued]
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/workflow")
+    chrome.eval("location.reload()")
+    section = f"document.querySelector('a[href=\"#/projects/{p['id']}\"]').closest('section')"
+    chrome.wait_for(f"{section}?.querySelector('.s-analysing') !== null")
+    assert chrome.eval(f"{section}.querySelector('.s-analysing .num').textContent") == "2"
+    chrome.eval(f"{section}.querySelector('.s-analysing').click()")
+    chrome.wait_for(f"document.querySelector('a[href=\"#/job/{running}\"]') !== null")
+    assert chrome.eval(f"document.querySelector('a[href=\"#/job/{queued}\"]') !== null")
+    assert not chrome.eval(f"document.querySelector('a[href=\"#/job/{failed}\"]')")
+    assert not chrome.eval(f"document.querySelector('a[href=\"#/job/{foreign}\"]')")
+    assert chrome.eval("document.querySelector('main select').value") == "active"
+    chrome.eval("location.hash = '#/workflow'")
+    chrome.wait_for(f"{section}?.querySelector('.side a.bad') !== null")
+    chrome.eval(f"{section}.querySelector('.side a.bad').click()")
+    chrome.wait_for(f"document.querySelector('a[href=\"#/job/{failed}\"]') !== null")
+    assert not chrome.eval(f"document.querySelector('a[href=\"#/job/{queued}\"]')")
+    assert not chrome.eval(f"document.querySelector('a[href=\"#/job/{foreign_failed}\"]')")
+
+
+def test_jobs_management_is_separate_and_project_scoped(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    p = make_project(web)
+    other = web.req("POST", "/api/projects", {"slug": "other", "name": "Other", "forge": "github", "repo": "acme/other"})[1]
+    job = web.db.enqueue_job(p["id"], "review_pr", "1")
+    other_job = web.db.enqueue_job(other["id"], "review_pr", "2")
+    delivery = web.db.log_delivery(p["id"], "d1", "pull_request", "queued", 200, "", "", 2, payload=b"{}")
+    other_delivery = web.db.log_delivery(other["id"], "d2", "pull_request", "queued", 200, "", "", 2, payload=b"{}")
+    web.db.create_user("scoped", "correct horse", "viewer")
+    assert web.req("PUT", f"/api/projects/{p['id']}/members", {"username": "scoped", "role": "admin"})[0] == 200
+    web.db.create_user("viewer", "correct horse", "viewer")
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/jobs?status=queued")
+    chrome.eval("location.reload()")
+    chrome.wait_for(f"document.querySelector('a[href=\"#/job/{job}\"]') !== null")
+    assert not chrome.eval("[...document.querySelectorAll('main button')].some(b => b.textContent === 'Run next')")
+    chrome.eval("[...document.querySelectorAll('main a')].find(a => a.textContent === 'Manage jobs & deliveries').click()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Manage jobs & deliveries'")
+    assert chrome.eval("location.hash.includes('status=queued') && location.hash.includes('manage=1')")
+    assert chrome.eval("[...document.querySelectorAll('main button')].filter(b => b.textContent === 'Run next').length") == 2
+    chrome.eval("[...document.querySelectorAll('main .tabs a')].find(a => a.textContent === 'Deliveries').click()")
+    chrome.wait_for(f"document.querySelector('input[aria-label=\"Select delivery {delivery}\"]') !== null")
+    assert chrome.eval("location.hash.includes('manage=1')")
+    assert chrome.eval("[...document.querySelectorAll('main button')].filter(b => b.textContent === 'Redeliver').length") == 2
+    chrome.eval("[...document.querySelectorAll('main a')].find(a => a.textContent === 'Back to jobs & events').click()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Jobs & events'")
+    assert not chrome.eval("document.querySelector('main input[type=checkbox]')")
+
+    web.cookie = ""
+    assert web.req("POST", "/api/login", {"username": "scoped", "password": "correct horse"})[0] == 200
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/jobs?manage=1")
+    chrome.eval("location.reload()")
+    chrome.wait_for(f"document.querySelector('a[href=\"#/job/{job}\"]') !== null")
+    assert chrome.eval(f"document.querySelector('a[href=\"#/job/{job}\"]').closest('tr').innerText.includes('Run next')")
+    assert not chrome.eval(f"document.querySelector('a[href=\"#/job/{other_job}\"]').closest('tr').innerText.includes('Run next')")
+    chrome.eval(f"[...document.querySelector('a[href=\"#/job/{job}\"]').closest('tr').querySelectorAll('button')].find(b => b.textContent === 'Run next').click()")
+    chrome.wait_for(f"document.querySelector('a[href=\"#/job/{job}\"]')?.closest('tr').innerText.includes('Normal')")
+    assert web.db.one("SELECT priority FROM jobs WHERE id=?", (job,))["priority"] == 10
+    chrome.eval("[...document.querySelectorAll('main .tabs a')].find(a => a.textContent === 'Deliveries').click()")
+    chrome.wait_for(f"document.querySelector('input[aria-label=\"Select delivery {delivery}\"]') !== null")
+    assert not chrome.eval(f"document.querySelector('input[aria-label=\"Select delivery {other_delivery}\"]')")
+    assert not chrome.eval("[...document.querySelectorAll('main button')].some(b => b.textContent === 'Redeliver')")
+    chrome.eval("document.querySelector('input[aria-label=\"Select all replayable deliveries on page\"]').click()")
+    assert chrome.eval(f"document.querySelector('input[aria-label=\"Select delivery {delivery}\"]').checked")
+
+    web.cookie = ""
+    assert web.req("POST", "/api/login", {"username": "viewer", "password": "correct horse"})[0] == 200
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/jobs?tab=deliveries&manage=1")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('main').innerText.includes('d1')")
+    assert not chrome.eval("document.querySelector('main input[type=checkbox]')")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Manage jobs & deliveries')")
+
+
+def test_run_now_executes_only_the_selected_job_without_background_workers(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    p = make_project(web)
+    first = web.db.enqueue_job(p["id"], "review_pr", "1")
+    selected = web.db.enqueue_job(p["id"], "review_pr", "2")
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/jobs?manage=1")
+    chrome.eval("location.reload()")
+    row = f"document.querySelector('a[href=\"#/job/{selected}\"]')?.closest('tr')"
+    chrome.wait_for(f"{row} && [...{row}.querySelectorAll('button')].some(b => b.textContent === 'Run now')")
+    chrome.eval(f"[...{row}.querySelectorAll('button')].find(b => b.textContent === 'Run now').click()")
+    chrome.wait_for(f"document.body.innerText.includes('Job #{selected} started')")
+    web.worker._manual_thread.join(timeout=10)
+    assert web.db.one("SELECT status FROM jobs WHERE id=?", (selected,))["status"] == "done"
+    assert web.db.one("SELECT status FROM jobs WHERE id=?", (first,))["status"] == "queued"
+    assert web.db.one("SELECT target_ref FROM outbox WHERE job_id=?", (selected,))["target_ref"] == "2"
+
+
+def test_retention_cleanup_is_separate_from_audit_browsing(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    p = make_project(web, retention_days=30)
+    web.db.x("INSERT INTO events(project_id, delivery_id, kind, status, received_at) VALUES (?,?,?,?,?)",
+             (p["id"], "old", "issue", "queued", "2001-01-01T00:00:00+00:00"))
+    web.db.audit("admin", "needle", "example")
+    web.db.create_user("viewer", "correct horse", "viewer")
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/audit?q=needle")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('main').innerText.includes('needle')")
+    assert not chrome.eval("[...document.querySelectorAll('main button')].some(b => b.textContent === 'Run cleanup now')")
+    assert chrome.eval("document.querySelector('main a[download]').getAttribute('href').includes('q=needle')")
+    chrome.eval("[...document.querySelectorAll('main a')].find(a => a.textContent === 'Retention cleanup').click()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Retention cleanup'")
+    assert chrome.eval("location.hash.includes('q=needle')")
+    chrome.eval("window.confirm = () => false")
+    chrome.eval("[...document.querySelectorAll('main button')].find(b => b.textContent === 'Run cleanup now').click()")
+    assert web.db.one("SELECT 1 FROM events WHERE delivery_id='old'")
+    chrome.eval("window.confirm = () => true")
+    chrome.eval("[...document.querySelectorAll('main button')].find(b => b.textContent === 'Run cleanup now').click()")
+    chrome.wait_for("document.querySelector('#toasts').innerText.includes('Removed 1 events')")
+    assert not web.db.one("SELECT 1 FROM events WHERE delivery_id='old'")
+    assert web.db.one("SELECT 1 FROM audit WHERE action='cleanup_now'")
+    chrome.eval("document.querySelector('main a').click()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Audit log'")
+    assert chrome.eval("document.querySelector('main input[type=search]').value") == "needle"
+
+    web.cookie = ""
+    assert web.req("POST", "/api/login", {"username": "viewer", "password": "correct horse"})[0] == 200
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/audit/maintenance")
+    chrome.eval("location.reload()")
+    chrome.wait_for("document.querySelector('main').innerText.includes('Only administrators can run cleanup.')")
+    assert not chrome.eval("[...document.querySelectorAll('main button')].some(b => b.textContent === 'Run cleanup now')")
 
 
 def test_tables_fit_a_phone(web: Harness, chrome: CDP) -> None:  # noqa: F811
@@ -583,7 +1200,7 @@ def test_bugzilla_product_picker_replaces_an_invalid_product(web: Harness, chrom
     try:
         server.responses["GET", "/rest.cgi/product"] = {"products": [{"name": product}]}
         p = web.req("POST", "/api/projects", {"slug": "bz", "forge": "bugzilla", "repo": "samba-bugzilla", "host": server.url})[1]
-        chrome.call("Page.navigate", url=f"{web.base}/#/projects/{p['id']}")
+        chrome.call("Page.navigate", url=f"{web.base}/#/projects/{p['id']}/settings")
         chrome.eval("location.reload()")
         chrome.wait_for("document.querySelector('form.wizard') !== null")
         chrome.eval("[...document.querySelectorAll('.wizard button')].find(b => b.textContent.includes('load products')).click()")
@@ -607,16 +1224,16 @@ def test_edit_wizard_shows_the_needinfo_step_for_bugzilla_projects(web: Harness,
     bz = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": "https://bugzilla.example.org"})[1]
     gh = web.req("POST", "/api/projects", {"slug": "gh", "name": "GH", "forge": "github", "repo": "o/r"})[1]
     steps = "[...document.querySelectorAll('.stepper li')].map((l) => l.innerText).join()"
-    chrome.call("Page.navigate", url=f"{web.base}/#/projects/{gh['id']}")
+    chrome.call("Page.navigate", url=f"{web.base}/#/projects/{gh['id']}/settings")
     chrome.eval("location.reload()")
     chrome.wait_for("document.querySelector('form.wizard') !== null")
     assert "Needinfo" not in chrome.eval(steps)
-    chrome.call("Page.navigate", url=f"{web.base}/#/projects/{bz['id']}")
+    chrome.call("Page.navigate", url=f"{web.base}/#/projects/{bz['id']}/settings")
     chrome.eval("location.reload()")
     chrome.wait_for("document.querySelector('form.wizard') !== null")
     assert chrome.eval(steps) == "Project,Pull requests,Behaviour,Needinfo,Model,Webhook"
     assert chrome.eval("document.querySelector('main').innerText.includes('Bugzilla API key')")
-    assert chrome.eval("document.querySelector('main').innerText.includes('Triage bug')")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Triage bug')")
     chrome.eval("[...document.querySelectorAll('.stepper a')].find((a) => a.textContent === 'Needinfo').click()")
     chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'Needinfo'")
     chrome.eval("(() => { const b = [...document.querySelectorAll('.wizard-step:not([hidden]) input[type=checkbox]')][0]; b.click(); })()")
@@ -678,6 +1295,8 @@ def test_needinfo_dashboard_has_project_reporter_and_state_filters(web: Harness,
     assert chrome.eval("[...document.querySelectorAll('.filters label')].map((l) => l.firstChild.textContent).join()") == "Project,State,Reporter"
     assert chrome.eval("document.querySelector('.filters input[type=search]').value") == "zed"
     assert "BZ" in chrome.eval("document.querySelector('.filters select').innerText")
+    chrome.eval("[...document.querySelectorAll('main a')].find(a => a.textContent === 'Manage needinfo').click()")
+    chrome.wait_for("document.querySelector('.filters a[download]') !== null")
     assert chrome.eval("document.querySelector('.filters a[download]').getAttribute('href')") == "/api/needinfo/export?who=zed"  # follows the filters
     assert "No open needinfo requests" in chrome.eval("document.querySelector('main, #main').innerText")
     assert chrome.eval("[...document.querySelectorAll('button')].some((b) => b.textContent === 'Send reminder to selected')")
