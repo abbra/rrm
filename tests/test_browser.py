@@ -163,6 +163,64 @@ def test_every_page_renders_without_script_errors(web: Harness, chrome: CDP) -> 
     assert not bad, bad
 
 
+def test_issue_technical_assessment_is_visible_and_not_html(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    p = make_project(web)
+    assessment = "Investigate the parser. <script>window.injected = true</script>"
+    item = web.db.add_outbox(p["id"], None, "issue_triage", "22", title="Crash",
+                             body="Draft", detail={"technical_review": assessment})
+    web.app.setup_token = ""
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/queue?item={item}")
+    chrome.wait_for("document.querySelector('.review')?.innerText.includes('Technical assessment')")
+    assert assessment in chrome.eval("document.querySelector('.review').innerText")
+    assert chrome.eval("window.injected") is None
+
+
+def test_queue_rereview_enqueues_pr_and_issue_for_project_admins(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    p = make_project(web)
+    pr = web.db.add_outbox(p["id"], None, "pr_review", "7", title="Pull request", body="Review")
+    issue = web.db.add_outbox(p["id"], None, "issue_triage", "22", title="Issue", body="Triage")
+    web.db.create_user("scoped", "correct horse", "viewer")
+    assert web.req("PUT", f"/api/projects/{p['id']}/members", {"username": "scoped", "role": "admin"})[0] == 200
+    web.db.create_user("viewer", "correct horse", "viewer")
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+
+    def open_item(item: int) -> None:
+        chrome.call("Page.navigate", url=f"{web.base}/#/queue?item={item}")
+        chrome.eval("location.reload()")
+        chrome.wait_for(f"location.hash.includes('item={item}') && document.querySelector('.review') !== null")
+
+    def login_as(user: str) -> None:
+        web.cookie = ""
+        assert web.req("POST", "/api/login", {"username": user, "password": "correct horse"})[0] == 200
+        name, value = web.cookie.split("=", 1)
+        chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+
+    button = "[...document.querySelectorAll('.review button')].find(b => b.textContent === 'Re-review')"
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    open_item(pr)
+    chrome.wait_for(f"!!{button}")
+    chrome.eval(f"{button}.click()")
+    chrome.wait_for("document.body.innerText.includes('Review queued; the result will appear as a new item')")
+    job = web.db.one("SELECT project_id, kind, ref FROM jobs WHERE kind='review_pr'")
+    assert (job["project_id"], job["kind"], job["ref"]) == (p["id"], "review_pr", "7")
+
+    login_as("scoped")
+    open_item(issue)
+    chrome.wait_for(f"!!{button}")
+    chrome.eval(f"{button}.click()")
+    chrome.wait_for("document.body.innerText.includes('Review queued; the result will appear as a new item')")
+    job = web.db.one("SELECT project_id, kind, ref FROM jobs WHERE kind='triage_issue'")
+    assert (job["project_id"], job["kind"], job["ref"]) == (p["id"], "triage_issue", "22")
+
+    login_as("viewer")
+    open_item(issue)
+    assert not chrome.eval(f"!!{button}")
+
+
 def test_new_project_wizard_places_issues_and_pull_requests_on_different_forges(web: Harness, chrome: CDP) -> None:  # noqa: F811
     web.app.setup_token = ""
     chrome.call("Runtime.enable")

@@ -1902,7 +1902,7 @@ def test_label_vocabulary_restricts_model_suggestions() -> None:
 
         def chat(self, messages, **kw):  # type: ignore[no-untyped-def]
             self.system = messages[0]["content"]
-            return LLMResponse(content='{"duplicate_of":"","confidence":0,"labels":["Bug","wontfix","docs"],"summary":"s"}')
+            return LLMResponse(content='{"duplicate_of":"","confidence":0,"labels":["Bug","wontfix","docs"],"summary":"s","technical_review":"Investigate and test."}')
 
     def item(i: str, title: str) -> ForumItem:
         return ForumItem(source_kind="github_issue", external_id=i, title=title, author="a", status="open",
@@ -1918,6 +1918,68 @@ def test_label_vocabulary_restricts_model_suggestions() -> None:
     assert res.suggested_labels == ["bug", "docs"] and "bug, docs" in stub.system
     free = triage_issue(Bundle(), stub, item("2", "crash on start"), threshold=0.9, use_topic_labels=False)  # type: ignore[arg-type]
     assert free.suggested_labels == ["Bug", "wontfix", "docs"]
+
+
+def test_llm_issue_review_requires_approval_and_survives_duplicate_correction(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm.llm.base import LLMClient, LLMResponse
+
+    class Stub(LLMClient):
+        model_name = "stub"
+
+        def chat(self, messages, **kw):  # type: ignore[no-untyped-def]
+            self.messages = messages
+            return LLMResponse(content=json.dumps({
+                "duplicate_of": "1", "confidence": 0.99, "labels": [], "summary": "Reported crash",
+                "reasoning": "Similar report", "technical_review": "Check the parser; add an empty-input test.",
+            }))
+
+    stub = Stub()
+    monkeypatch.setattr(web.worker, "_llm", lambda project: stub)
+    p = make_project(web, publish={"pr_review": "manual", "issue_triage": "auto"},
+                     auto_publish_min_confidence=0, duplicate_action="comment_close")
+    web.hook(p, "issues", issue_payload(1, "Crash", "Empty input crashes. ```\nlogs\n```", "2026-12-01T10:00:00+00:00"), "llm1")
+    web.drain()
+    first = web.req("GET", "/api/outbox?status=pending")[1]["items"][0]
+    detail = web.req("GET", f"/api/outbox/{first['id']}")[1]
+    assert detail["duplicate_of"] == ""
+    assert detail["detail"]["technical_review"] in detail["body"]
+    assert "(none)" in stub.messages[1]["content"] and "````" in stub.messages[1]["content"]
+    assert web.adapter.calls == []
+
+    web.hook(p, "issues", issue_payload(2, "Crash", "Empty input crashes.", "2026-12-02T10:00:00+00:00"), "llm2")
+    web.drain()
+    items = web.req("GET", "/api/outbox?status=pending")[1]["items"]
+    second = next(i for i in items if i["target_ref"] == "2")
+    assert second["duplicate_of"] == "1" and second["close"] is True
+    assert web.adapter.calls == []
+    status, corrected = web.req("POST", f"/api/outbox/{second['id']}/duplicate", {"duplicate_of": ""})
+    assert status == 200 and corrected["close"] is False
+    assert corrected["detail"]["technical_review"] in corrected["body"]
+    assert web.req("POST", f"/api/outbox/{second['id']}/approve")[0] == 200
+    web.drain()
+    assert [call[0] for call in web.adapter.calls] == ["comment"]
+    assert "empty-input test" in web.adapter.calls[0][1][1]
+
+
+def test_issue_triage_rejects_missing_technical_review() -> None:
+    from rrm.llm.base import LLMClient, LLMResponse
+    from rrm.models import ForumItem
+    from rrm.web.triage import triage_issue
+
+    class Stub(LLMClient):
+        model_name = "stub"
+
+        def chat(self, messages, **kw):  # type: ignore[no-untyped-def]
+            return LLMResponse(content='{"summary":"no assessment"}')
+
+    class Bundle:
+        def fanout_search(self, *a, **k):  # type: ignore[no-untyped-def]
+            return []
+
+    item = ForumItem(source_kind="github_issue", external_id="1", title="Crash", author="a", status="open",
+                     created_at="", updated_at="", url="", body="Broken", labels=[], topics=[])
+    with pytest.raises(RuntimeError, match="did not return a technical review"):
+        triage_issue(Bundle(), Stub(), item, threshold=0.8, use_topic_labels=False)  # type: ignore[arg-type]
 
 
 def test_threshold_endpoint_reports_samples_for_the_project(web: Harness) -> None:
