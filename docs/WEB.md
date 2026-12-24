@@ -23,7 +23,7 @@ Listen on 127.0.0.1 and put a TLS reverse proxy in front; the server speaks plai
 ## Tracking a project
 
 *Projects → Manage projects → New project*: forge, repo, API token (needs read on PRs/issues and write for comments/labels), optional LLM (default is the offline heuristic reviewer), and a policy.
-Open a project for release notes and memory. Project administrators can run manual jobs and use **Project settings** for configuration and **Project administration** for roles, diagnostics and administrative actions. Manage reusable model presets from **Projects → Manage projects → Model presets**.
+Open a project for its status, release notes and memory. Project administrators can also start jobs under **Run now**, and get two more tabs: **Settings** for configuration and **Administration** for roles, diagnostics and administrative actions. Manage reusable model presets from **Projects → Manage projects → Model presets**.
 Then add a webhook on the forge pointing to `<public-url>/hooks/<slug>` with the shown secret (GitHub/Forgejo: content type JSON, events *Pull requests* and *Issues*; GitLab: *Merge request* and *Issue* events, secret token). Deliveries are authenticated by HMAC-SHA256 (GitLab: token compare) and de-duplicated by delivery id.
 *Sync* queues an import of existing issues so that duplicate detection has history.
 
@@ -125,7 +125,7 @@ Choose **bugzilla** as the **Project** forge for issue triage; Bugzilla has no p
 1. **Bugzilla server URL** (`host`): enter the installation URL, for example `https://bugzilla.samba.org`. Do not append `/rest`, `/rest.cgi` or a bug link.
 2. **Bugzilla API key** (`token`): create a key under Bugzilla → Preferences → API Keys. Public products may be visible anonymously. Publishing requires an account allowed to comment and edit bugs. Leave the key blank to retain it on the same server; changing the forge or server requires entering a new key.
 3. **Test connection & load products** reads the product list without saving or publishing. Choose the exact **Bugzilla product** (`repo`), e.g. `Samba 4.1 and newer`, not the RRM project slug. You can also enter the name manually.
-4. Save the project. Under **Actions**, enter a bug number and choose **Triage bug** to process one existing report. **Sync issues into memory** imports up to 200 bugs for duplicate detection; it does not create review queue items. Follow the job link to check progress. Manually queued jobs run with a background worker (`--workers 1`), or can be started individually with **Run now** in **Jobs & events → Manage jobs & deliveries** even when automatic processing is disabled.
+4. Save the project. On the project page, under **Run now → Triage one bug**, enter a bug number and choose **Run** to process one existing report. **Sync issues** imports up to 200 bugs for duplicate detection; it does not create review queue items. Follow the job link to check progress. Manually queued jobs run with a background worker (`--workers 1`), or can be started individually with **Run now** in **Jobs & events → Manage jobs & deliveries** even when automatic processing is disabled.
 
 Publishing a triage result adds a comment; labels are written to the bug's *whiteboard* as `[label]` tags (keywords are read as labels but not written, because Bugzilla only accepts predefined ones); closing resolves the bug as `DUPLICATE` (with `dupe_of` when the duplicate is a bug of this server) or else `INVALID`.
 

@@ -1417,7 +1417,8 @@ async function pagedReplay(url, body = {}) {
   }
   return total;
 }
-const summarizeReplay = (t) => `Replayed ${t.replayed}: ${t.queued} queued, ${t.ignored} ignored${t.failed ? `, ${t.failed} failed` : ''}`;
+const failedText = (n) => (n ? t(', {n} failed', { n }) : '');
+const summarizeReplay = (r) => t('Replayed {n}: {queued} queued, {ignored} ignored', { n: r.replayed, queued: r.queued, ignored: r.ignored }) + failedText(r.failed);
 
 async function viewProjects(q, args) {
   const id = args[0];
@@ -1781,7 +1782,7 @@ function projectWizard(teams, presets) {
       h('details', { class: 'policy-section' }, h('summary', null, 'Lenses, second opinion and prices (optional)'), lensOpts.model)] },
     { title: 'Connect', ok: () => true, body: [
       when_(prs.possible, h('p', { class: 'muted' }, 'Check the choices, then create the project and add the webhook in the forge.')),
-      when_(() => !prs.possible(), h('p', null, 'After creation, enter an existing bug number under Actions to triage it. No webhook is needed.')),
+      when_(() => !prs.possible(), h('p', null, 'After creation, enter an existing bug number under Run now to triage it. No webhook is needed.')),
       summary,
       teams.length > 0 && field('Team', c.team, 'The team\'s members get their team role on this project; its quotas apply.'),
       when_(prs.possible,
@@ -1878,7 +1879,7 @@ async function viewProject(id, page) {
         stat('Awaiting review', p.counts.outbox_pending, `#/queue?status=pending&project=${p.id}`),
         stat('Active jobs', p.counts.jobs_queued, `#/jobs?status=active&project=${p.id}`)),
       !p.worker_running && h('p', { class: 'injection' }, 'No local background worker is running. Jobs wait unless another worker processes them or an admin starts them with Run now in Manage jobs & deliveries.'),
-      admin && projectActions(p, false));
+      admin && projectActions(p));
     if (p.forge !== 'bugzilla') root.append(fold('Release notes draft', () => releaseNotes(p.id)));
     root.append(fold('Review memory', () => memory(p.id)));
     return root;
@@ -1892,9 +1893,10 @@ async function viewProject(id, page) {
       toast('Project deleted', 'ok');
       location.hash = '#/projects';
     }, 'danger');
-    return h('div', null, head,
-      projectActions(p, true), membersPanel(p.id), usagePanel(p.id), thresholdPanel(p.id), backtestPanel(p.id),
-      state.session.role === 'admin' && h('div', { class: 'row' }, del));
+    return h('div', null, head, membersPanel(p.id), usagePanel(p.id), projectMaintenance(p), thresholdPanel(p.id), backtestPanel(p.id),
+      h('section', { class: 'panel danger-zone' }, h('h2', null, 'Danger zone'),
+        h('p', { class: 'muted' }, 'These actions cannot be undone.'),
+        h('div', { class: 'row' }, erasePerson(p), state.session.role === 'admin' && del)));
   }
   const teams = (await api('GET', '/api/teams')).items;
   const presets = (await api('GET', '/api/presets')).items;
@@ -2031,90 +2033,99 @@ function importButton(label, onload) {
   return h('span', null, btn(label, () => file.click()), file);
 }
 
-function projectActions(p, admin) {
+const projectPath = (p, s) => `/api/projects/${p.id}/${s}`;
+
+// Everyday: look for work now, or run one item.
+function projectActions(p) {
+  const bugzilla = p.forge === 'bugzilla';
+  const tracker = (p.tracker || p).forge;
+  const kind = sel((bugzilla ? ['triage_issue'] : ['review_pr', 'triage_issue']).map((k) => [k, kindName(k)]), bugzilla ? 'triage_issue' : 'review_pr', { 'aria-label': 'What to run' });
+  const ref = inp('text', '', { required: true, inputmode: 'numeric', pattern: '\\d+', 'aria-label': bugzilla ? 'Bug number' : 'PR / issue number', placeholder: bugzilla ? 'Bug number' : 'PR / issue number' });
+  const result = h('div', { role: 'status' });
+  const queued = (id) => result.replaceChildren(h('a', { href: `#/job/${id}` }, t('Job #{id} queued · View progress', { id })));
+  const start = (label, path) => btn(label, async () => queued((await api('POST', projectPath(p, path))).job_id));
+  return h('section', { class: 'panel' }, h('h2', null, 'Run now', p.policy.dry_run && [' ', badge('Dry run', 'warn')]),
+    h('div', { class: 'tool' }, h('div', null, h('strong', null, 'Look for new work'),
+      h('p', { class: 'help' }, tracker === 'bugzilla' ? 'Queues the bugs that match your statuses and owners. Results wait in the review queue.'
+        : 'Queues open issues for triage, up to the per-poll limit, including ones that were open before. Results wait in the review queue.')),
+    start('Poll now', 'poll')),
+    h('form', { class: 'tool', onsubmit: guard(async (e) => {
+      const r = await api('POST', projectPath(p, 'enqueue'), { kind: kind.value, ref: ref.value.trim() });
+      queued(r.job_id);
+      e.target.reset();
+    }) }, h('div', null, h('strong', null, bugzilla ? 'Triage one bug' : 'Run one item'),
+      h('p', { class: 'help' }, bugzilla ? 'Triage a bug by its number.' : 'Review a pull request or triage an issue by its number.')),
+    h('div', { class: 'row' }, !bugzilla && kind, ref, h('button', { type: 'submit', class: 'btn' }, 'Run'))),
+    h('div', { class: 'tool' }, h('div', null, h('strong', null, 'Update duplicate detection'),
+      h('p', { class: 'help' }, tracker === 'bugzilla' ? 'Reads up to 200 bugs into the review memory. Nothing is triaged.' : 'Reads issues into the review memory. Nothing is triaged.')),
+    start('Sync issues', 'sync')),
+    result);
+}
+
+function erasePerson(p) {
+  return btn('Erase a person…', async () => {
+    const who = inp('text', '', { autocomplete: 'off' });
+    const content = cbox(false);
+    const answer = await dialog('Erase a person', {
+      body: [field('Login, name or e-mail address', who, 'Removed from the memory, history and queue of this project.'),
+        checkField('Also delete what they wrote', content, 'Pull requests, issues, commits and messages. Otherwise these stay with the author removed.')],
+      valid: () => who.value.trim() !== '', value: () => ({ identifier: who.value.trim(), delete_content: content.checked }), ok: 'Erase', danger: true });
+    if (!answer) return;
+    const r = await api('POST', projectPath(p, 'erase'), answer);
+    toast(t('Erased: {what}', { what: Object.entries({ ...r.memory, ...r.web }).filter(([, v]) => v).map(([k, v]) => `${v} ${k}`).join(', ') || t('nothing found') }), 'ok');
+  }, 'danger');
+}
+
+function projectMaintenance(p) {
   const since = inp('date', '', { 'aria-label': 'Received from (UTC, inclusive)' });
   const until = inp('date', '', { 'aria-label': 'Received until (UTC, inclusive)' });
   const bugzilla = p.forge === 'bugzilla';
-  const kind = sel(bugzilla ? ['triage_issue'] : ['review_pr', 'triage_issue'], bugzilla ? 'triage_issue' : 'review_pr', { 'aria-label': 'Job kind' });
-  const ref = inp('text', '', { required: true, inputmode: 'numeric', pattern: '\\d+', 'aria-label': bugzilla ? 'Bug number' : 'PR / issue number', placeholder: '123' });
-  const result = h('div', { role: 'status' });
-  const queued = (id) => result.replaceChildren(h('a', { href: `#/jobs/${id}` }, `Job #${id} queued · View progress`));
-  const path = (s) => `/api/projects/${p.id}/${s}`;
-  return h('section', { class: 'panel' }, h('h2', null, admin ? 'Administration' : 'Actions'),
-    !admin && (p.tracker || p).forge === 'bugzilla' && h('p', { class: 'help' },
-      p.policy.dry_run && badge('Dry run', 'warn'), ' Actions use saved settings. Sync imports up to 200 bugs for duplicate detection only. "Poll now" queues the bugs matching your statuses and owners for review; or triage one bug by number.'),
-    !admin && (p.tracker || p).forge !== 'bugzilla' && h('p', { class: 'help' },
-      'Sync only fills the duplicate-detection memory. "Poll now" queues open issues for triage (up to the per-poll limit in Polling and sync), including ones that were open before; the results wait in the review queue.'),
-    h('div', { class: 'row' },
-      admin && h('a', { class: 'btn', href: path('export'), download: '' }, 'Export settings'),
-      admin && state.session.role === 'admin' && importButton('Import settings…', async (settings) => {
-        if (!confirm('Replace this project\'s policy, LLM choice and name with the file? Its repository and credentials stay.')) return;
-        await api('POST', '/api/projects/import', { settings, project_id: p.id });
-        toast('Settings imported', 'ok');
-        await route();
-      }),
-      admin && !bugzilla && btn('Register webhook on forge', async () => {
+  const path = (s) => projectPath(p, s);
+  const tool = (title, help, ...controls) => h('div', { class: 'tool' }, h('div', null, h('strong', null, title), h('p', { class: 'help' }, help)), h('div', { class: 'row' }, controls));
+  const redeliver = (label, url, what, still) => btn(label, async () => {
+    if (!await confirmReplay(path(url), what)) return;
+    const r = await api('POST', path(url));
+    toast(t(still ? 'Replayed {n}: {queued} queued, {ignored} still ignored' : 'Replayed {n}: {queued} queued, {ignored} ignored', { n: r.replayed, queued: r.queued, ignored: r.ignored }) +
+      (r.capped ? t('; hourly replay limit reached') : '') + failedText(r.failed) + (r.more ? t('; more remain, run again') : ''), 'ok');
+  });
+  return h('div', null, h('section', { class: 'panel' }, h('h2', null, 'Connection'),
+    tool('Forge connection', 'Checks the saved server, repository and credentials.', btn('Test connection', async () => {
+      const r = await api('POST', path('test'));
+      toast(r.message || (r.ok ? 'OK' : 'Failed'), r.ok ? 'ok' : 'error');
+    })),
+    (!bugzilla || (p.tracker && p.tracker.forge !== 'bugzilla')) && tool('Webhook', 'Creates the webhook on the forge, or updates the existing one.',
+      !bugzilla && btn('Register webhook on forge', async () => {
         const r = await api('POST', path('webhook'));
         toast(r.created ? 'Webhook created on the forge' : 'Existing webhook updated', 'ok');
       }),
-      admin && p.tracker && p.tracker.forge !== 'bugzilla' && btn('Register webhook on issue forge', async () => {
+      p.tracker && p.tracker.forge !== 'bugzilla' && btn('Register webhook on issue forge', async () => {
         const r = await api('POST', path('webhook?tracker=1'));
         toast(r.created ? 'Webhook created on the issue forge' : 'Existing webhook updated', 'ok');
-      }),
-      admin && btn('Erase a person…', async () => {
-        const who = prompt('Login, name or e-mail address to erase from this project:');
-        if (!who) return;
-        const content = confirm('Also delete the pull requests, issues, commits and messages they wrote?\nOK = delete them, Cancel = keep them with the author removed.');
-        const r = await api('POST', path('erase'), { identifier: who, delete_content: content });
-        toast(`Erased: ${Object.entries({ ...r.memory, ...r.web }).filter(([, v]) => v).map(([k, v]) => `${v} ${k}`).join(', ') || 'nothing found'}`, 'ok');
-      }, 'danger'),
-      admin && btn('Test connection', async () => {
-        const r = await api('POST', path('test'));
-        toast(r.message || (r.ok ? 'OK' : 'Failed'), r.ok ? 'ok' : 'error');
-      }),
-      !admin && btn('Sync issues into memory', async () => {
-        const r = await api('POST', path('sync'));
-        queued(r.job_id);
-      }),
-      !admin && btn(p.forge === 'bugzilla' ? 'Poll now: triage matching bugs' : 'Poll now: triage open issues', async () => {
-        const r = await api('POST', path('poll'));
-        queued(r.job_id);
-      }),
-      admin && btn('Redeliver ALL webhooks', async () => {
-        if (!await confirmReplay(path('redeliver-all'), 'Replay EVERY stored webhook delivery of this project through its current policy? '
-          + 'This can queue many reviews and triage runs.')) return;
-        toast(summarizeReplay(await pagedReplay(path('redeliver-all'))), 'ok');
-      }, 'danger'),
-      admin && btn('Redeliver failed webhooks', async () => {
-        if (!await confirmReplay(path('redeliver-failed'), 'Re-run every webhook delivery whose job failed? Each creates a new job.')) return;
-        const r = await api('POST', path('redeliver-failed'));
-        toast(`Replayed ${r.replayed}: ${r.queued} queued, ${r.ignored} now ignored` +
-          `${r.capped ? '; hourly replay limit reached' : ''}${r.failed ? `, ${r.failed} failed` : ''}${r.more ? '; more remain, run again' : ''}`, 'ok');
-      }),
-      admin && btn('Redeliver ignored webhooks', async () => {
-        if (!await confirmReplay(path('redeliver-ignored'), 'Re-run all ignored webhook deliveries of this project through its current policy?')) return;
-        const r = await api('POST', path('redeliver-ignored'));
-        toast(`Replayed ${r.replayed}: ${r.queued} queued, ${r.ignored} still ignored` +
-          `${r.failed ? `, ${r.failed} failed` : ''}${r.more ? '; more remain, run again' : ''}`, 'ok');
       })),
-    !admin && h('form', {
-      class: 'row',
-      onsubmit: guard(async (e) => {
-        const r = await api('POST', path('enqueue'), { kind: kind.value, ref: ref.value.trim() });
-        queued(r.job_id);
-        e.target.reset();
-      }),
-    }, h('strong', null, bugzilla ? 'Bug number:' : 'Enqueue manually:'), !bugzilla && kind, ref,
-    h('button', { type: 'submit', class: 'btn' }, bugzilla ? 'Triage bug' : 'Enqueue')), result,
-    admin && h('form', {
-      class: 'row',
-      onsubmit: guard(async () => {
-        if (!since.value && !until.value) throw new Error('Pick a start and/or end date');
-        const range = { since: since.value, until: until.value };
-        if (!await confirmReplay(path('redeliver-range'), `Replay all webhook deliveries received ${since.value || '…'} to ${until.value || '…'} (UTC)?`, range)) return;
-        toast(summarizeReplay(await pagedReplay(path('redeliver-range'), { since: since.value, until: until.value })), 'ok');
-      }),
-    }, h('strong', null, 'Redeliver by date:'), since, '–', until, h('button', { type: 'submit', class: 'btn' }, 'Redeliver range')));
+    tool('Settings file', 'Policy, model choice and name; never credentials.',
+      h('a', { class: 'btn', href: path('export'), download: '' }, 'Export settings'),
+      state.session.role === 'admin' && importButton('Import settings…', async (settings) => {
+        if (!await dialog('Replace project settings?', { body: 'The file replaces this project\'s policy, model choice and name. Its repository and credentials stay.', ok: 'Replace settings', danger: true })) return;
+        await api('POST', '/api/projects/import', { settings, project_id: p.id });
+        toast('Settings imported', 'ok');
+        await route();
+      }))),
+  h('section', { class: 'panel' }, h('h2', null, 'Redeliver webhooks'),
+    h('p', { class: 'muted' }, 'Run stored webhook deliveries again through the current policy. You see how many before anything runs.'),
+    tool('Failed or ignored', 'Deliveries whose job failed, or that the policy ignored at the time.',
+      redeliver('Redeliver failed webhooks', 'redeliver-failed', 'Every delivery whose job failed runs again as a new job.', 'now'),
+      redeliver('Redeliver ignored webhooks', 'redeliver-ignored', 'All ignored deliveries of this project run through its current policy.', 'still')),
+    h('form', { class: 'tool', onsubmit: guard(async () => {
+      if (!since.value && !until.value) throw new Error('Pick a start and/or end date');
+      const range = { since: since.value, until: until.value };
+      if (!await confirmReplay(path('redeliver-range'), t('All deliveries received {from} to {to} (UTC) run again.', { from: since.value || '…', to: until.value || '…' }), range)) return;
+      toast(summarizeReplay(await pagedReplay(path('redeliver-range'), range)), 'ok');
+    }) }, h('div', null, h('strong', null, 'By date'), h('p', { class: 'help' }, 'Received in this period (UTC, inclusive).')),
+    h('div', { class: 'row' }, since, '–', until, h('button', { type: 'submit', class: 'btn' }, 'Redeliver range'))),
+    tool('Everything', 'Can queue many reviews and triage runs.', btn('Redeliver ALL webhooks', async () => {
+      if (!await confirmReplay(path('redeliver-all'), 'EVERY stored delivery of this project runs again. This can queue many reviews and triage runs.')) return;
+      toast(summarizeReplay(await pagedReplay(path('redeliver-all'))), 'ok');
+    }, 'danger'))));
 }
 
 // Ask the server what a bulk replay would touch (dry run) before the admin confirms it.
@@ -2285,7 +2296,7 @@ function backtestPanel(id) {
   };
   return h('section', { class: 'panel' }, h('h2', null, 'Policy backtest'),
     h('p', { class: 'muted' }, 'Replay past results under changed policy fields (JSON) without calling the model. Only stricter filtering can be simulated.'),
-    patch, h('div', { class: 'row' }, btn('Replay', run, 'small')), out);
+    patch, h('div', { class: 'row' }, btn('Replay', run)), out);
 }
 
 function memory(id) {

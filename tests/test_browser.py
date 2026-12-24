@@ -801,13 +801,13 @@ def test_project_controls_follow_project_roles(web: Harness, chrome: CDP) -> Non
 
     visit(f"projects/{other['id']}", "document.querySelector('main h1')?.textContent === 'Other'")
     assert not chrome.eval("document.querySelector('main a[href$=\"/settings\"]')")
-    assert not chrome.eval("document.querySelector('main').innerText.includes('Enqueue manually')")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Look for new work')")
     visit(f"projects/{other['id']}/settings", "document.querySelector('main').innerText.includes('You do not have permission')")
     assert not chrome.eval("document.querySelector('form.wizard')")
     assert not chrome.eval("document.querySelector('main .page-head .tabs')")
 
     visit(f"projects/{p['id']}", "document.querySelector('main a[href$=\"/settings\"]') !== null")
-    assert chrome.eval("document.querySelector('main').innerText.includes('Enqueue manually')")
+    assert chrome.eval("document.querySelector('main').innerText.includes('Look for new work')")
     chrome.eval("document.querySelector('main a[href$=\"/settings\"]').click()")
     chrome.wait_for("document.querySelector('form.wizard') !== null")
     chrome.eval("document.querySelector('main a[href$=\"/administration\"]').click()")
@@ -826,19 +826,49 @@ def test_project_use_and_settings_are_separate(web: Harness, chrome: CDP) -> Non
     chrome.call("Page.navigate", url=f"{web.base}/#/projects/{p['id']}")
     chrome.eval("location.reload()")
     chrome.wait_for("document.querySelector('main a[href$=\"/settings\"]') !== null")
-    assert chrome.eval("document.querySelector('main').innerText.includes('Enqueue manually')")
+    assert chrome.eval("document.querySelector('main').innerText.includes('Look for new work')")
     assert not chrome.eval("document.querySelector('main').innerText.includes('Delete project')")
     chrome.eval("document.querySelector('main a[href$=\"/settings\"]').click()")
     chrome.wait_for("document.querySelector('form.wizard') !== null")
     assert not chrome.eval("document.querySelector('main').innerText.includes('Delete project')")
-    assert not chrome.eval("document.querySelector('main').innerText.includes('Enqueue manually')")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Look for new work')")
     chrome.eval("document.querySelector('main a[href$=\"/administration\"]').click()")
     chrome.wait_for("document.querySelector('main').innerText.includes('Redeliver ALL webhooks')")
     assert chrome.eval("document.querySelector('main').innerText.includes('Delete project')")
     assert not chrome.eval("document.querySelector('form.wizard')")
-    assert not chrome.eval("document.querySelector('main').innerText.includes('Enqueue manually')")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Look for new work')")
     chrome.eval(f"document.querySelector('main a[href=\"#/projects/{p['id']}\"]').click()")
-    chrome.wait_for("document.querySelector('main').innerText.includes('Enqueue manually')")
+    chrome.wait_for("document.querySelector('main').innerText.includes('Look for new work')")
+
+
+def test_deleting_a_project_needs_its_name(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    p = make_project(web)
+    web.app.setup_token = ""
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/projects/{p['id']}/administration")
+    chrome.eval("location.reload()")
+    button = "[...document.querySelectorAll('.danger-zone button')].find(b => b.textContent === 'Delete project')"
+    chrome.wait_for(f"!!{button}")
+    chrome.eval(f"(() => {{ const b = {button}; b.focus(); b.click(); }})()")
+    chrome.wait_for("document.querySelector('dialog[open]') !== null")
+    type_ = lambda v: chrome.eval(f"(() => {{ const e = document.querySelector('dialog input'); e.value = {json.dumps(v)}; e.dispatchEvent(new Event('input', {{bubbles: true}})); }})()")  # noqa: E731
+    disabled = "document.querySelector('dialog button[type=submit]').disabled"
+    assert chrome.eval(disabled) and chrome.eval("document.activeElement === document.querySelector('dialog input')")
+    type_("wrong")
+    assert chrome.eval(disabled)
+    for kind in ("keyDown", "keyUp"):
+        chrome.call("Input.dispatchKeyEvent", type=kind, key="Escape", code="Escape", windowsVirtualKeyCode=27)
+    chrome.wait_for("document.querySelector('dialog') === null")
+    chrome.wait_for(f"document.activeElement === {button}")
+    assert web.req("GET", f"/api/projects/{p['id']}")[0] == 200
+    chrome.eval(f"{button}.click()")
+    chrome.wait_for("document.querySelector('dialog[open]') !== null")
+    type_(p["slug"])
+    assert not chrome.eval(disabled)
+    answer(chrome, "Delete project")
+    chrome.wait_for("location.hash === '#/projects'")
+    assert web.req("GET", f"/api/projects/{p['id']}")[0] == 404
 
 
 def test_team_and_project_edit_wizards(web: Harness, chrome: CDP) -> None:  # noqa: F811
@@ -1244,7 +1274,7 @@ def test_edit_wizard_shows_the_needinfo_step_for_bugzilla_projects(web: Harness,
     chrome.wait_for("document.querySelector('form.wizard') !== null")
     assert chrome.eval(steps) == "Project,Pull requests,Behaviour,Needinfo,Model,Webhook"
     assert chrome.eval("document.querySelector('main').innerText.includes('Bugzilla API key')")
-    assert not chrome.eval("document.querySelector('main').innerText.includes('Triage bug')")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Triage one bug')")
     chrome.eval("[...document.querySelectorAll('.stepper a')].find((a) => a.textContent === 'Needinfo').click()")
     chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'Needinfo'")
     chrome.eval("(() => { const b = [...document.querySelectorAll('.wizard-step:not([hidden]) input[type=checkbox]')][0]; b.click(); })()")
