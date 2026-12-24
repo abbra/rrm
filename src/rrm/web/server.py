@@ -1226,9 +1226,13 @@ class App:
     def _write_project(self, c: "Request", pid: int | None) -> dict[str, Any]:
         data = c.json()
         if not _is_admin(c):
-            for slot in (data, data.get("tracker") or {}):
-                if str(slot.get("token", "")).startswith(("env:", "file:")):
-                    raise ApiError(403, "only a global admin can set a server-side token reference")
+            old = self._project(str(pid))
+            for slot, key in ((data, "token"), (data.get("tracker") or {}, "token"), (data.get("llm") or {}, "api_key"), (data, "webhook_secret")):
+                v = str(slot.get(key, ""))
+                # the settings form sends a stored webhook secret reference back unchanged
+                if v.startswith(("env:", "file:")) and not (key == "webhook_secret" and v == old["refs"][key]):
+                    raise ApiError(403, "only a global admin can set a server-side secret reference")
+            self._check_new_address(data, old)
         try:
             new_id = self.db.save_project(data, pid)
         except ValueError as exc:
@@ -1301,6 +1305,27 @@ class App:
         out = self.db.get_project(new_id)
         self.db.audit(c.user["username"], "project_import", f"{out['slug']} ({'updated' if p else 'created'})")
         return self.project_public(out)
+
+    def _check_new_address(self, data: dict[str, Any], old: dict[str, Any]) -> None:
+        """A project admin who points the project at another server must bring the credentials for it: the stored ones,
+        and those in this server's environment that an empty token falls back to, would be sent there."""
+        def known(forge: Any, host: Any) -> bool:
+            name = str(forge).lower()
+            return any(same_forge(s, "forgejo" if name == "gitea" else name, str(host).strip()) for s in (old, old["tracker"]) if s)
+
+        def given(slot: dict[str, Any], key: str) -> bool:
+            return bool(str(slot.get(key) or "").strip())
+
+        tracker, llm, app = data.get("tracker") or {}, data.get("llm") or {}, data.get("github_app")
+        forge, host = data.get("forge", old["forge"]), data.get("host", old["host"])
+        if not known(forge, host) and not given(data, "token") or tracker.get("forge") and not known(tracker["forge"], tracker.get("host", "")) and not given(tracker, "token"):
+            raise ApiError(403, "enter a token for the new server; only a global admin can change the server without one")
+        # the app belongs to the project's own forge: an address the tracker already uses is new to it
+        if old["llm"].get("github_app") and not same_forge(old, str(forge).lower(), str(host).strip()) and not (app == {} or app and given(app, "private_key")):
+            raise ApiError(403, "enter the GitHub App private key again, or remove the app, to change the server")
+        provider, url = (str(llm.get(k, old["llm"][k])).strip() for k in ("provider", "base_url"))
+        if url and (provider, url) != (old["llm"]["provider"], old["llm"]["base_url"]) and provider in ("openai", "anthropic") and not given(llm, "api_key"):
+            raise ApiError(403, "enter an API key for the new model address; only a global admin can change it without one")
 
     def project_update(self, c: "Request", pid: str) -> dict[str, Any]:
         self._project(pid)
