@@ -564,7 +564,7 @@ With `track_replies` (off by default), a comment by the pull request's own autho
 
 ## Teams and quotas
 
-Admins create teams under **Users → Manage teams** (`/api/teams`). A project joins a team through its **Team** field. Team members hold their team role on every project of the team (the higher of project role and team role wins). Two quotas, `0` meaning unlimited:
+Admins create teams under **Users & teams → Teams** (`/api/teams`). A project joins a team through its **Team** field. Team members hold their team role on every project of the team (the higher of project role and team role wins). Two quotas, `0` meaning unlimited:
 
 - `max_projects`: a project cannot be created in or moved to a team that has used it up.
 - `daily_llm_tokens`: tokens (in + out) across all the team's projects per UTC day. Once used up, jobs are deferred until midnight like the per-project budget.

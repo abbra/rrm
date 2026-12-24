@@ -95,6 +95,10 @@ def answer(chrome: CDP, label: str) -> None:
     chrome.wait_for("document.querySelector('dialog') === null")
 
 
+def tab_is(label: str) -> str:
+    return f"document.querySelector('main .page-head .tabs a[aria-current=page]')?.textContent === {json.dumps(label)}"
+
+
 @pytest.fixture
 def chrome(tmp_path: Path):
     port = socket.socket()
@@ -537,8 +541,8 @@ def test_account_is_separate_from_user_administration(web: Harness, chrome: CDP)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/users")
     chrome.eval("location.reload()")
-    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Users'")
-    assert not chrome.eval("document.querySelector('main').innerText.includes('Change your password')")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Users & teams'")
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Change password')")
     chrome.eval("document.querySelector('#account').click()")
     chrome.wait_for("document.querySelector('main h1')?.textContent === 'Account'")
     assert chrome.eval("document.querySelector('main').innerText.includes('Change your password')")
@@ -640,15 +644,15 @@ def test_users_and_teams_have_separate_views(web: Harness, chrome: CDP) -> None:
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/users")
     chrome.eval("location.reload()")
-    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Users'")
+    chrome.wait_for(tab_is("Users"))
     assert chrome.eval("document.querySelector('main').innerText.includes('viewer')")
     assert not chrome.eval("document.querySelector('main').innerText.includes('Add team…')")
     chrome.eval("document.querySelector('main a[href=\"#/users/teams\"]').click()")
-    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Teams'")
+    chrome.wait_for(tab_is("Teams"))
     assert chrome.eval("document.querySelector('main').innerText.includes('Add team…')")
     assert not chrome.eval("document.querySelector('main').innerText.includes('Add user…')")
     chrome.eval("document.querySelector('main a[href=\"#/users\"]').click()")
-    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Users'")
+    chrome.wait_for(tab_is("Users"))
     assert chrome.eval("document.querySelector('main').innerText.includes('Add user…')")
 
     web.cookie = ""
