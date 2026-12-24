@@ -732,10 +732,10 @@ class App:
     def user_create(self, c: "Request") -> dict[str, Any]:
         b = c.json()
         try:
-            uid = self.db.create_user(str(b.get("username", "")), str(b.get("password", "")), str(b.get("role", "admin")))
+            uid = self.db.create_user(str(b.get("username", "")), str(b.get("password", "")), str(b.get("role", "")))
         except ValueError as exc:
             raise ApiError(400, str(exc)) from None
-        self.db.audit(c.user["username"], "user_create", f"{b['username']} ({b.get('role', 'admin')})")
+        self.db.audit(c.user["username"], "user_create", f"{b['username']} ({b['role']})")
         return {"id": uid, "username": b["username"].strip()}
 
     def user_update(self, c: "Request", uid: str) -> dict[str, Any]:

@@ -374,7 +374,7 @@ Pull requests and issues can live on different forges: `forge`, `repo`, `host` a
 | `GET /api/stats/feedback`, `/trends?days=`, `/process?days=` | Analytics |
 | `GET /api/audit/export?format=csv\|json` | `q`, `since`, `until`; at most 100,000 rows |
 | `GET /api/audit/feed?after=<id>&limit=<n>` | Oldest first. Continue with `after=<next>` to read each entry once; `action` filters |
-| `/api/presets`, `/api/teams`, `/api/channels`, `/api/users` | Administration |
+| `/api/presets`, `/api/teams`, `/api/channels`, `/api/users` | Administration. `POST /api/users` takes `{username, password, role}`; all three are required |
 
 `GET /api/stream` sends server-sent events whenever the database changes. The page then loads its data again. A stream ends after an hour, and at most 64 are open at once.
 
