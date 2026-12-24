@@ -2168,10 +2168,12 @@ function teamMembersForm(team, roles, users, close) {
   return form;
 }
 
-async function teamsPanel(users) {
+const usersHead = (page) => pageHead('Users & teams', { tabs: [['#/users', 'Users', page !== 'teams'], ['#/users/teams', 'Teams', page === 'teams']] });
+
+async function viewTeams(users) {
   const d = await api('GET', '/api/teams');
   const editor = h('div');
-  return h('section', { class: 'panel' },
+  return h('div', null, usersHead('teams'),
     h('p', { class: 'muted' }, 'A team owns projects (set on the project) and gives its members a role on all of them. Quotas: number of projects and LLM tokens per day across the team.'),
     table(['Team', 'Projects', 'Quota', 'Daily tokens', 'Members', ''], d.items.map((team) => [
       team.name, team.projects.join(', '), team.max_projects || '∞', team.daily_llm_tokens || '∞',
@@ -2185,7 +2187,7 @@ async function teamsPanel(users) {
           if (!await dialog(t('Delete team "{name}"?', { name: team.name }), { body: 'Its projects stay, without a team. Its members lose the role the team gave them.', ok: 'Delete team', danger: true })) return;
           await api('DELETE', `/api/teams/${team.id}`);
           await route();
-        }, 'danger small'))]), 'No teams.'),
+        }, 'danger small'))]), emptyState('No teams.', 'Add one to give several people the same role on a group of projects.')),
     editor,
     addPanel('Add team…', () => teamWizard(d.roles, users)));
 }
@@ -2480,14 +2482,9 @@ async function viewAccount() {
 async function viewUsers(q, [page]) {
   const d = await api('GET', '/api/users');
   if (d.role !== 'admin') return viewAccount();
-  if (page === 'teams') {
-    return h('div', null,
-      h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Teams'), h('a', { class: 'btn', href: '#/users' }, 'Back to users')),
-      await teamsPanel(d));
-  }
+  if (page === 'teams') return viewTeams(d);
   const teams = (await api('GET', '/api/teams')).items;
-  return h('div', null,
-    h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Users'), h('a', { class: 'btn', href: '#/users/teams' }, 'Manage teams')),
+  return h('div', null, usersHead('users'),
     table(['Username', 'Role', 'Created', ''], d.items.map((u) => [
       [u.username, u.username === d.me && [' ', badge('you', 'info')]],
       u.username === d.me ? u.role : sel(d.roles, u.role, { 'aria-label': `Role of ${u.username}`, onchange: guard(async (e) => {
