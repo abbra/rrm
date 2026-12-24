@@ -676,8 +676,8 @@ def test_add_user_and_channel_wizards(web: Harness, chrome: CDP) -> None:  # noq
     def open_panel(route: str, label: str) -> None:
         chrome.call("Page.navigate", url=f"{web.base}/#/{route}")
         chrome.eval("location.reload()")
-        chrome.wait_for(f"[...document.querySelectorAll('.panel.add button')].some((b) => b.textContent.startsWith('{label}'))")
-        chrome.eval(f"[...document.querySelectorAll('.panel.add button')].find((b) => b.textContent.startsWith('{label}')).click()")
+        chrome.wait_for(f"[...document.querySelectorAll('.page-head button')].some((b) => b.textContent.startsWith('{label}'))")
+        chrome.eval(f"[...document.querySelectorAll('.page-head button')].find((b) => b.textContent.startsWith('{label}')).click()")
         chrome.wait_for("document.querySelector('.panel.add form.wizard') !== null")
 
     def set_(sel: str, v: str, ev: str = "input") -> None:
@@ -860,8 +860,8 @@ def test_team_and_project_edit_wizards(web: Harness, chrome: CDP) -> None:  # no
         chrome.eval(f"(() => {{ const e = document.querySelector({json.dumps(sel)}); e.value = {json.dumps(v)}; e.dispatchEvent(new Event({json.dumps(ev)}, {{bubbles: true}})); }})()")
 
     # team: quota fields appear only when limits are asked for; ticked members are added with their role
-    go("users/teams", "[...document.querySelectorAll('.panel.add button')].some((b) => b.textContent.startsWith('Add team'))")
-    chrome.eval("[...document.querySelectorAll('.panel.add button')].find((b) => b.textContent.startsWith('Add team')).click()")
+    go("users/teams", "[...document.querySelectorAll('.page-head button')].some((b) => b.textContent.startsWith('Add team'))")
+    chrome.eval("[...document.querySelectorAll('.page-head button')].find((b) => b.textContent.startsWith('Add team')).click()")
     chrome.wait_for("document.querySelector('.panel.add form.wizard') !== null")
     set_(".panel.add input[type=text]", "QA")
     assert chrome.eval(f"!{step}.innerText.includes('Project quota')")
