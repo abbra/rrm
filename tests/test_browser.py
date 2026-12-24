@@ -1382,8 +1382,7 @@ def test_invitation_link_creates_a_confined_account(web: Harness, chrome: CDP) -
     chrome.wait_for("document.body.innerText.includes('You are already signed in') && location.hash === '#/dashboard'")
 
     chrome.call("Network.clearBrowserCookies")
-    chrome.call("Page.navigate", url="about:blank")
-    chrome.call("Page.navigate", url=link)
+    chrome.call("Page.navigate", url=link.replace("/#", "/?first#"))  # another query, or only the hash changes and nothing loads
     chrome.wait_for("document.querySelector('main').innerText.includes('You are invited to the project Demo as viewer.')")
     chrome.eval(f"""(() => {{ const [u, p] = document.querySelectorAll('main form input'); u.value = 'ann'; p.value = {json.dumps(web.password)};
         document.querySelector('main form button').click(); }})()""")
@@ -1399,8 +1398,7 @@ def test_invitation_link_creates_a_confined_account(web: Harness, chrome: CDP) -
     assert not bad, bad
 
     chrome.call("Network.clearBrowserCookies")
-    chrome.call("Page.navigate", url="about:blank")
-    chrome.call("Page.navigate", url=link)
+    chrome.call("Page.navigate", url=link.replace("/#", "/?second#"))
     chrome.wait_for("document.querySelector('main h1')?.textContent === 'This invitation does not work'")
     chrome.eval("document.querySelector('main a').click()")
     chrome.wait_for("document.querySelector('main h1')?.textContent === 'Sign in'")
