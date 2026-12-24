@@ -1362,6 +1362,39 @@ def test_needinfo_dashboard_has_project_reporter_and_state_filters(web: Harness,
     assert chrome.eval("[...document.querySelectorAll('button')].some((b) => b.textContent === 'Drop pending reminders')")
 
 
+def test_invitation_survives_single_sign_on(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    from test_web import FakeIdP
+    from rrm.web.oidc import OIDC
+
+    class LocalIdP(FakeIdP):
+        """Its sign-in page returns to the callback at once."""
+        def __call__(self, url: str, data: dict[str, str] | None = None) -> dict[str, Any]:
+            out = super().__call__(url, data)
+            if "authorization_endpoint" in out:
+                out["authorization_endpoint"] = f"{web.base}/api/oidc/callback?code=x&page="
+            return out
+
+    idp = LocalIdP()
+    web.app.public_url, web.app.setup_token = web.base, ""
+    web.app.oidc = OIDC("https://idp.example", "rrm", "", "member", fetch=idp)
+    authorize = web.app.oidc.authorize_url
+
+    def authorize_url(redirect_uri: str) -> tuple[str, dict[str, str]]:
+        url, rec = authorize(redirect_uri)
+        idp.claims = {"iss": "https://idp.example", "aud": "rrm", "exp": time.time() + 60, "nonce": rec["nonce"], "sub": "u1", "email": "dana@corp.example"}
+        return url, rec
+    web.app.oidc.authorize_url = authorize_url  # type: ignore[method-assign]
+    p = make_project(web)
+    token = web.req("POST", f"/api/projects/{p['id']}/invites", {"role": "viewer"})[1]["token"]
+    chrome.call("Page.navigate", url=f"{web.base}/#/invite/{token}")
+    for tag, label in (("a", "Sign in with single sign-on"), ("button", "Join project")):
+        control = f"[...document.querySelectorAll('main {tag}')].find((x) => x.textContent === '{label}')"
+        chrome.wait_for(f"{control} !== undefined")
+        chrome.eval(f"{control}.click()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Projects' && document.querySelector('main').innerText.includes('Demo')")
+    assert [(m["username"], m["role"]) for m in web.db.members(p["id"])] == [("dana@corp.example", "viewer")]
+
+
 def test_invitation_link_creates_a_confined_account(web: Harness, chrome: CDP) -> None:  # noqa: F811
     p = make_project(web)
     web.req("POST", "/api/projects", {"slug": "hidden", "name": "Hidden", "forge": "github", "repo": "acme/hidden"})
@@ -1377,9 +1410,12 @@ def test_invitation_link_creates_a_confined_account(web: Harness, chrome: CDP) -
     link = chrome.wait_for("[...document.querySelectorAll('main code')].map((c) => c.textContent).find((x) => x.includes('/#/invite/'))")
     assert link.startswith(web.base)
     assert chrome.eval("document.querySelector('main').innerText.includes('0 / 1')")
-    # opened while signed in: explained, and not used up
+    # opened while signed in: asks first, and is not used up by someone who has the access already
+    join = "[...document.querySelectorAll('main button')].find((b) => b.textContent === 'Join project')"
     chrome.eval(f"location.href = {json.dumps(link)}")
-    chrome.wait_for("document.body.innerText.includes('You are already signed in') && location.hash === '#/dashboard'")
+    chrome.wait_for(f"{join} !== undefined")
+    chrome.eval(f"{join}.click()")
+    chrome.wait_for("document.body.innerText.includes('you already have this access')")
 
     chrome.call("Network.clearBrowserCookies")
     chrome.call("Page.navigate", url=link.replace("/#", "/?first#"))  # another query, or only the hash changes and nothing loads
@@ -1402,3 +1438,19 @@ def test_invitation_link_creates_a_confined_account(web: Harness, chrome: CDP) -
     chrome.wait_for("document.querySelector('main h1')?.textContent === 'This invitation does not work'")
     chrome.eval("document.querySelector('main a').click()")
     chrome.wait_for("document.querySelector('main h1')?.textContent === 'Sign in'")
+
+    # an existing account signs in from the invitation and is brought back to it
+    hidden = web.db.one("SELECT id FROM projects WHERE slug='hidden'")["id"]
+    token = web.req("POST", f"/api/projects/{hidden}/invites", {"role": "approver"})[1]["token"]
+    chrome.call("Page.navigate", url=f"{web.base}/?third#/invite/{token}")
+    signin = "[...document.querySelectorAll('main a')].find((a) => a.textContent === 'Sign in with an existing account')"
+    chrome.wait_for(f"document.querySelector('main h1')?.textContent === 'Create your account' && {signin} !== undefined")
+    chrome.eval(f"{signin}.click()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Sign in'")
+    chrome.eval(f"""(() => {{ const [u, p] = document.querySelectorAll('main form input'); u.value = 'ann'; p.value = {json.dumps(web.password)};
+        document.querySelector('main form button').click(); }})()""")
+    chrome.wait_for(f"{join} !== undefined")
+    assert chrome.eval("document.title") == "Join a project · RRM"
+    chrome.eval(f"{join}.click()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Projects' && document.querySelector('main').innerText.includes('Hidden')")
+    assert chrome.eval("location.hash === '#/projects' && sessionStorage.length === 0")

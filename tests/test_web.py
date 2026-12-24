@@ -4709,6 +4709,26 @@ def test_invite_signs_up_into_the_project_with_its_role(web: Harness) -> None:
         assert web.req("POST", f"/api/projects/{p['id']}/invites", {"role": "viewer", **bad})[0] == 400, bad
 
 
+def test_invite_gives_an_existing_account_the_project_role(web: Harness) -> None:
+    p = make_project(web)
+    admin = web.cookie
+    low, high, spare = _invite(web, p["id"]), _invite(web, p["id"], role="approver"), _invite(web, p["id"])
+    assert web.req("POST", "/api/invite/join", {"token": low})[0] == 409  # a global admin gains nothing
+    _login_as(web, "ann", "member")
+    join = lambda token: web.req("POST", "/api/invite/join", {"token": token})[0]  # noqa: E731
+    role = lambda: web.req("GET", "/api/session")[1]["memberships"].get(str(p["id"]))  # noqa: E731
+    assert [join("nope"), join(low), role(), join(low)] == [404, 200, "viewer", 404]
+    assert [join(high), role()] == [200, "approver"]  # raises a role ...
+    assert [join(spare), role()] == [409, "approver"]  # ... never lowers it, and stays usable
+    assert web.req("GET", "/api/session")[1]["role"] == "member"
+    _, bearer = web.db.create_api_token(web.db.one("SELECT id FROM users WHERE username='ann'")["id"], "ci")
+    web.cookie = ""
+    assert web.req("POST", "/api/invite/join", {"token": spare})[0] == 401
+    assert web.req("POST", "/api/invite/join", {"token": spare}, headers={"Authorization": f"Bearer {bearer}"})[0] == 403
+    web.cookie = admin
+    assert [i["uses"] for i in web.req("GET", f"/api/projects/{p['id']}/invites")[1]["items"]] == [0]
+
+
 @pytest.mark.parametrize("source", ["oidc", "ldap", "scim"])
 def test_external_accounts_can_default_to_member(web: Harness, source: str) -> None:
     from rrm.web import scim
