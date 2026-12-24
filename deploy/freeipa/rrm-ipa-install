@@ -148,7 +148,7 @@ cat <<DONE
 
 Done. Next:
   1. Sign in at https://$FQDN:$PORT/ with an IPA user in the group ${PFX}admins (add one: ipa group-add-member ${PFX}admins --users=NAME).
-  2. Create projects: rrm web provision --help (needs an admin API token). Forge setup: docs/WEB.md.
+  2. Create projects: rrm web provision --help (needs an admin API token). Forge setup: docs/WEB_USER_GUIDE.md.
   3. Webhooks from your forge must reach https://$FQDN:$PORT/hooks/<slug>; the certificate is signed by the IPA CA, so a forge
      outside the realm will not trust it: put a proxy with a public certificate in front, or use polling (policy poll_minutes).
 DONE

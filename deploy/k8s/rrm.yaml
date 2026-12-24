@@ -14,7 +14,7 @@ metadata:
 type: Opaque
 stringData:
   RRM_ADMIN_PASSWORD: change-me-before-applying   # first admin only; ignored once a user exists
-  # RRM_SECRET_KEY: ""         # optional: keep the encryption key outside the volume (see docs/WEB.md)
+  # RRM_SECRET_KEY: ""         # optional: keep the encryption key outside the volume (see docs/WEB_DEVELOPER_GUIDE.md)
   # RRM_METRICS_TOKEN: ""      # optional: protects /metrics
 ---
 apiVersion: v1
