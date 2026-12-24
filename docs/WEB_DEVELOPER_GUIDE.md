@@ -348,6 +348,7 @@ curl -H "Authorization: Bearer $RRM_TOKEN" https://rrm.example.org/api/outbox?st
 | `POST …/<id>/poll`, `/sync`, `/test`, `/webhook` | `/webhook?tracker=1` registers on the issue forge |
 | `GET …/<id>/export`, `POST /api/projects/import` | `{settings, slug}` creates; `{settings, project_id}` replaces |
 | `GET`/`PUT …/<id>/members`, `DELETE …/members/<user>` | Project roles |
+| `GET`/`POST …/<id>/invites`, `DELETE …/invites/<n>` | `{role, max_uses: 1, days: 7}`; up to 1000 uses and 90 days. The token is returned once. Sign-up link: `<public-url>/#/invite/<token>` |
 | `GET …/<id>/usage`, `/threshold`, `/memory`, `/release-notes?days=14` | |
 | `POST …/<id>/backtest` | `{policy, limit}`; saves nothing |
 | `POST …/<id>/erase` | `{identifier, delete_content}` |
@@ -368,6 +369,7 @@ Pull requests and issues can live on different forges: `forge`, `repo`, `host` a
 | `GET /api/needinfo` | `project_id`, `who`, `stage`; at most 500 |
 | `POST /api/needinfo/<action>` | `{items: [{project_id, ref}]}`, at most 200, plus: `reassign` `{who}`, `message` `{message}`, `snooze` `{days}`, `note` `{note}`. Also `remind`, `close`, `drop`, `notes/delete` |
 | `GET /api/needinfo/notes?items=<project_id>:<ref>,…` | Audit notes; `/notes/export` and `/api/needinfo/export` return CSV |
+| `POST /api/invite`, `/api/invite/accept` | No sign-in needed. `{token}` shows the project and role; `{token, username, password}` creates the account |
 | `GET /api/stats/feedback`, `/trends?days=`, `/process?days=` | Analytics |
 | `GET /api/audit/export?format=csv\|json` | `q`, `since`, `until`; at most 100,000 rows |
 | `GET /api/audit/feed?after=<id>&limit=<n>` | Oldest first. Continue with `after=<next>` to read each entry once; `action` filters |
@@ -602,8 +604,9 @@ Stored per project as `policy`. Defaults and validation are in `src/rrm/web/poli
 
 - Session cookies are HttpOnly and SameSite=Strict. Writes need the CSRF header or an API token.
 - Ten failed sign-ins in five minutes lock the address and the account name.
-- API tokens and recovery codes are stored only as hashes.
+- API tokens, invitations and recovery codes are stored only as hashes.
 - Project administrators who are not global administrators cannot use `env:` or `file:` references, and must enter credentials when they change a forge or model address. Otherwise the server's own would be sent there.
+- Invited accounts have the global role `member`, so a project administrator cannot give anyone access to other projects.
 - Administrative actions are in the audit log.
 
 **Secrets**

@@ -1360,3 +1360,47 @@ def test_needinfo_dashboard_has_project_reporter_and_state_filters(web: Harness,
     assert chrome.eval("[...document.querySelectorAll('button')].some((b) => b.textContent === 'Delete audit notes')")
     assert chrome.eval("[...document.querySelectorAll('button')].some((b) => b.textContent === 'Close selected as incomplete')")
     assert chrome.eval("[...document.querySelectorAll('button')].some((b) => b.textContent === 'Drop pending reminders')")
+
+
+def test_invitation_link_creates_a_confined_account(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    p = make_project(web)
+    web.req("POST", "/api/projects", {"slug": "hidden", "name": "Hidden", "forge": "github", "repo": "acme/hidden"})
+    web.app.setup_token = ""
+    chrome.call("Runtime.enable")
+    chrome.call("Log.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    chrome.call("Page.navigate", url=f"{web.base}/#/projects/{p['id']}/administration")
+    create = "[...document.querySelectorAll('main button')].find((b) => b.textContent === 'Create invitation')"
+    chrome.wait_for(f"{create} !== undefined")
+    chrome.eval(f"{create}.click()")
+    link = chrome.wait_for("[...document.querySelectorAll('main code')].map((c) => c.textContent).find((x) => x.includes('/#/invite/'))")
+    assert link.startswith(web.base)
+    assert chrome.eval("document.querySelector('main').innerText.includes('0 / 1')")
+    # opened while signed in: explained, and not used up
+    chrome.eval(f"location.href = {json.dumps(link)}")
+    chrome.wait_for("document.body.innerText.includes('You are already signed in') && location.hash === '#/dashboard'")
+
+    chrome.call("Network.clearBrowserCookies")
+    chrome.call("Page.navigate", url="about:blank")
+    chrome.call("Page.navigate", url=link)
+    chrome.wait_for("document.querySelector('main').innerText.includes('You are invited to the project Demo as viewer.')")
+    chrome.eval(f"""(() => {{ const [u, p] = document.querySelectorAll('main form input'); u.value = 'ann'; p.value = {json.dumps(web.password)};
+        document.querySelector('main form button').click(); }})()""")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Projects' && document.querySelector('main').innerText.includes('Demo')")
+    assert chrome.eval("location.hash") == "#/projects"
+    assert not chrome.eval("document.querySelector('main').innerText.includes('Hidden')")
+    for route in ("dashboard", "workflow", "needinfo", "queue", "jobs", "account", f"projects/{p['id']}"):
+        chrome.eval(f"location.hash = '#/{route}'")
+        chrome.wait_for("!document.querySelector('main').hasAttribute('aria-busy') && document.querySelector('main h1') !== null")
+        assert not chrome.eval("document.querySelector('main .error') !== null"), route
+    bad = [e for e in chrome.events if e.get("method") == "Runtime.exceptionThrown"
+           or (e.get("method") == "Log.entryAdded" and " 403 " in e["params"]["entry"].get("text", ""))]
+    assert not bad, bad
+
+    chrome.call("Network.clearBrowserCookies")
+    chrome.call("Page.navigate", url="about:blank")
+    chrome.call("Page.navigate", url=link)
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'This invitation does not work'")
+    chrome.eval("document.querySelector('main a').click()")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Sign in'")

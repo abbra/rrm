@@ -43,6 +43,8 @@ Words used in the app:
 
 Use your username and password. Your server may also offer **Sign in with a passkey** or **Sign in with single sign-on**. Company directory (LDAP) users sign in on the normal form. If you use two-factor authentication, enter the code from your app, or one of your recovery codes, in the **Authentication code** field.
 
+If someone sent you an invitation link, open it and choose a username and password. You are signed in at once, with the project and role from the invitation.
+
 Ten failed sign-ins within five minutes lock the account name and your address for a while.
 
 ### Find your way
@@ -65,7 +67,7 @@ Pages update by themselves while they are open.
 
 | Role | You can |
 |---|---|
-| **member** | See only the projects you have a role on |
+| **member** | See only the projects you have a role on. People who sign up with an invitation get this |
 | **viewer** | Look at all projects, results and jobs |
 | **approver** | Also approve, drop, edit and assign results |
 | **admin** | Do everything, including projects, users and notifications |
@@ -366,6 +368,7 @@ Project administrators find these on the **Administration** tab.
 - **Test connection** checks the saved server, repository and credentials.
 - **Redeliver webhooks** runs stored webhook requests again, for example after you enabled reviews. You see how many before anything runs. Prefer *failed*, *ignored* or a date range; **Redeliver ALL webhooks** also repeats work that is already done.
 - **Project roles** gives someone a role on this project only.
+- **Invitations** creates a sign-up link for this project. Choose the role, how many people can use it and how long it is valid. The link is shown once. New accounts see only the projects they have a role on. **Revoke** stops a link; accounts already created stay. A link also stops working when its creator is no longer an administrator of the project. A link for several people lets one person create several accounts, so avoid it for approvers if results need more than one approval.
 - **LLM usage** shows calls, tokens and cost.
 - **Duplicate threshold tuning** suggests a threshold from your past decisions. It needs at least ten.
 - **Policy backtest** shows what a changed setting would have done to past results. Nothing is saved.
@@ -381,7 +384,7 @@ These pages are for global administrators.
 
 ### Users and teams
 
-**Users & teams → Add user…** creates an account with a password and a role. Choose **member** for someone who should see only certain projects, then give them a role there. With single sign-on or a directory, accounts appear at the first sign-in. The last administrator cannot be demoted or deleted.
+**Users & teams → Add user…** creates an account with a password and a role. Choose **member** for someone who should see only certain projects, then give them a role there. Project administrators can also [invite people](#look-after-a-project). With single sign-on or a directory, accounts appear at the first sign-in. The last administrator cannot be demoted or deleted.
 
 A **team** gives its members a role on all of the team's projects. Choose the team in each project's settings. A team can limit the number of projects and the daily model tokens. Deleting a team keeps its projects.
 
