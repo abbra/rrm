@@ -38,9 +38,10 @@ const link = (url, text) => {
 };
 
 function toast(msg, kind = 'info') {
-  const t = h('div', { class: `toast ${kind}`, role: kind === 'error' ? 'alert' : null }, msg);
-  document.getElementById('toasts').append(t);
-  setTimeout(() => t.remove(), kind === 'error' ? 9000 : 4500);
+  const el = h('div', { class: `toast ${kind}`, role: kind === 'error' ? 'alert' : null }, h('span', null, msg),
+    h('button', { type: 'button', class: 'close', 'aria-label': 'Dismiss', onclick: () => el.remove() }, '×'));
+  document.getElementById('toasts').append(el);
+  setTimeout(() => el.remove(), kind === 'error' ? 9000 : 4500);
 }
 
 // Wraps an event handler: no default action, disables the pressed button while running,
