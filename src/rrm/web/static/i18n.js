@@ -1,6 +1,6 @@
 // UI translations. Strings are looked up by their English text, so an untranslated string simply stays English.
-// To add a language: add a catalogue below and its name to LANGS. Dynamic sentences (built with template
-// strings, server error messages) are not translated.
+// To add a language: add a catalogue below and its name to LANGS. Sentences with values in them are one entry with
+// {name} placeholders: t('{n} selected', { n }). Server error messages are not translated.
 const CATALOGS = {
   de: {
     'Source': 'Quelle', 'Bugzilla server URL': 'Bugzilla-Server-URL', 'Bugzilla API key': 'Bugzilla-API-Schlüssel',
@@ -158,7 +158,11 @@ export function currentLang() {
 }
 
 const catalog = CATALOGS[currentLang()] || {};
-export const t = (s) => (typeof s === 'string' && Object.hasOwn(catalog, s) ? catalog[s] : s);
+// vars fills the {name} placeholders, so a sentence with values in it is one catalogue entry.
+export function t(s, vars) {
+  const text = typeof s === 'string' && Object.hasOwn(catalog, s) ? catalog[s] : s;
+  return vars ? text.replace(/\{(\w+)\}/g, (m, k) => (Object.hasOwn(vars, k) ? vars[k] : m)) : text;
+}
 
 export function setLang(lang) {
   localStorage.setItem('rrm-lang', lang);

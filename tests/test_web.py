@@ -2427,9 +2427,9 @@ def test_ui_translation_catalogue_falls_back_to_english(tmp_path: Path) -> None:
         "const store = {'rrm-lang': 'de'}; globalThis.localStorage = {getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = v; }};\n"
         "Object.defineProperty(globalThis, 'navigator', {value: {language: 'en-US'}, configurable: true});\n"
         f"const {{ t, currentLang }} = await import({json.dumps((static / 'i18n.js').as_uri())});\n"
-        "console.log(JSON.stringify([currentLang(), t('Dashboard'), t('No such string'), t('constructor'), t(7)]));\n")
+        "console.log(JSON.stringify([currentLang(), t('Dashboard'), t('No such string'), t('constructor'), t(7), t('{x} {n}', {n: 0})]));\n")
     out = subprocess.run(["node", str(script)], capture_output=True, text=True, check=True).stdout
-    assert json.loads(out) == ["de", "Übersicht", "No such string", "constructor", 7]
+    assert json.loads(out) == ["de", "Übersicht", "No such string", "constructor", 7, "{x} 0"]
 
 
 def test_every_ui_language_covers_the_same_strings(tmp_path: Path) -> None:
