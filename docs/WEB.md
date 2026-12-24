@@ -91,8 +91,8 @@ webhook -> verify -> policy filter -> job queue -> worker (review / triage)
 
 - **Roles**: `viewer` (read-only; webhook secrets hidden), `approver` (also approve/drop/edit outbox items), `admin` (everything, incl. users, projects, audit log). Pre-existing users become admins. The last admin cannot be demoted or deleted.
 - **Login lockout**: 10 failures in 5 minutes lock the client address *and* the account name (HTTP 429).
-- **TOTP**: enable under Account → Security (RFC 6238, any authenticator app). Secrets are sealed like other secrets; each code works once.
-- **API tokens**: create under Security, send `Authorization: Bearer rrm_…`. Tokens carry the owner's role, skip the CSRF header, and cannot manage 2FA or tokens. Only a hash is stored.
+- **TOTP**: enable under Account → Two-factor authentication (RFC 6238, any authenticator app). Secrets are sealed like other secrets; each code works once.
+- **API tokens**: create under Account → API tokens, send `Authorization: Bearer rrm_…`. Tokens carry the owner's role, skip the CSRF header, and cannot manage 2FA or tokens. Only a hash is stored.
 
 ## Backup and restore
 
@@ -219,7 +219,7 @@ A failed delivery (network error, timeout, 5xx, 429/408) is retried after 5 s, 3
 
 ### Sessions
 
-Account → Security lists your signed-in sessions (start time, address, browser, expiry). You can sign out any one of them or all others; you cannot touch other users' sessions. These endpoints (`/api/me/sessions`) are session-only like the rest of `/api/me`, and ending sessions is audited.
+Account → Signed-in sessions lists your sessions (start time, address, browser, expiry). You can sign out any one of them or all others; you cannot touch other users' sessions. These endpoints (`/api/me/sessions`) are session-only like the rest of `/api/me`, and ending sessions is audited.
 
 ### Recovery codes
 
