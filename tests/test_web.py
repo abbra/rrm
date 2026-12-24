@@ -970,6 +970,10 @@ def test_admin_manages_roles_and_keeps_one_admin(web: Harness) -> None:
     assert web.req("PUT", f"/api/users/{users['bob']['id']}", {"role": "root"})[0] == 400
     assert web.req("PUT", f"/api/users/{users['admin']['id']}", {"role": "viewer"})[0] == 400  # own role
     assert web.req("POST", "/api/users", {"username": "carol", "password": web.password, "role": "nope"})[0] == 400
+    status, body = web.req("POST", "/api/users", {"username": "carol", "password": web.password})
+    assert status == 400 and "role must be one of" in body["error"]
+    assert web.db.one("SELECT 1 FROM users WHERE username='carol'") is None
+    assert web.req("POST", "/api/users", {"username": "carol", "password": web.password, "role": "member"})[0] == 200
     # with a second admin the first may be demoted by them, but the last admin can never go
     web.db.set_role(users["bob"]["id"], "admin")
     web.db.set_role(users["admin"]["id"], "viewer")
