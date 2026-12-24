@@ -11,6 +11,8 @@ import struct
 import subprocess
 import time
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -99,14 +101,14 @@ def tab_is(label: str) -> str:
     return f"document.querySelector('main .page-head .tabs a[aria-current=page]')?.textContent === {json.dumps(label)}"
 
 
-@pytest.fixture
-def chrome(tmp_path: Path):
+@contextmanager
+def launch_chrome(profile: Path) -> Iterator[CDP]:
     port = socket.socket()
     port.bind(("127.0.0.1", 0))
     dbg = port.getsockname()[1]
     port.close()
     proc = subprocess.Popen([CHROME, "--headless=new", "--no-sandbox", "--disable-gpu", f"--remote-debugging-port={dbg}",
-                             f"--user-data-dir={tmp_path / 'chrome'}", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                             f"--user-data-dir={profile}", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         for _ in range(100):
             try:
@@ -119,6 +121,12 @@ def chrome(tmp_path: Path):
         yield CDP(next(t for t in tabs if t["type"] == "page")["webSocketDebuggerUrl"])
     finally:
         proc.kill()
+
+
+@pytest.fixture
+def chrome(tmp_path: Path) -> Iterator[CDP]:
+    with launch_chrome(tmp_path / "chrome") as cdp:
+        yield cdp
 
 
 def test_every_page_renders_without_script_errors(web: Harness, chrome: CDP) -> None:  # noqa: F811
