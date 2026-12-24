@@ -164,6 +164,18 @@ export function t(s, vars) {
   return vars ? text.replace(/\{(\w+)\}/g, (m, k) => (Object.hasOwn(vars, k) ? vars[k] : m)) : text;
 }
 
+// Sentences the server (workflow.py) sends with the values already filled in.
+const SERVER_TEXT = ['{n} of {need} approvals', '{n} different approvers needed', 'closing an issue needs {n} approvers',
+  'escalated to {who} after {n} h', 'assigned to {who}', 'SLA {n} h',
+  'Needs at least {n} reviewed triage results, with both duplicates and non-duplicates.'].map((key) => [key, new RegExp(`^${key.replace(/\{(\w+)\}/g, '(?<$1>.+)')}$`)]);
+export function tServer(s) {
+  if (Object.hasOwn(catalog, s)) return catalog[s];
+  for (const [key, re] of SERVER_TEXT) {
+    const m = re.exec(s);
+    if (m) return t(key, m.groups);
+  }
+  return s;
+}
 export function setLang(lang) {
   localStorage.setItem('rrm-lang', lang);
   location.reload();

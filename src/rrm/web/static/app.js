@@ -1,6 +1,6 @@
 // Admin UI for rrm.web. Vanilla ES2020, no build step. All data is attacker-controlled:
 // DOM is built only via h() (createElement / setAttribute / text nodes); no HTML string parsing.
-import { LANGS, currentLang, setLang, t, translatePage } from './i18n.js';
+import { LANGS, currentLang, setLang, t, tServer, translatePage } from './i18n.js';
 
 const LIMIT = 25;
 const state = { session: { authenticated: false }, refresh: null };
@@ -96,6 +96,7 @@ const closeDialog = () => document.querySelector('dialog[open]')?.close();
 const btn = (text, onclick, cls = '') => h('button', { type: 'button', class: `btn ${cls}`.trim(), onclick: guard(onclick) }, text);
 const badge = (text, cls = '') => h('span', { class: `badge ${cls}`.trim() }, text);
 const chips = (arr) => (arr || []).map((x) => h('span', { class: 'chip' }, document.createTextNode(x)));  // labels are data: not translated
+const skippedText = (n) => (n ? t(', {n} skipped', { n }) : '');
 const muted = (t) => h('span', { class: 'muted' }, t);
 
 const STATUS_CLS = {
@@ -123,14 +124,15 @@ const fold = (title, make) => {
   return el;
 };
 
+const relativeTime = new Intl.RelativeTimeFormat(currentLang(), { style: currentLang() === 'en' ? 'narrow' : 'short' });
 function when(iso) {
   if (!iso) return muted('—');
-  const t = Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso.replace(' ', 'T')}Z`);
-  if (Number.isNaN(t)) return String(iso);
-  const s = Math.round((Date.now() - t) / 1000);
+  const at = Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso.replace(' ', 'T')}Z`);
+  if (Number.isNaN(at)) return String(iso);
+  const s = Math.round((Date.now() - at) / 1000);
   const a = Math.abs(s);
-  const [n, u] = a < 60 ? [a, 's'] : a < 3600 ? [Math.floor(a / 60), 'm'] : a < 86400 ? [Math.floor(a / 3600), 'h'] : [Math.floor(a / 86400), 'd'];
-  return h('time', { datetime: iso, title: iso }, a < 10 ? 'just now' : s < 0 ? `in ${n}${u}` : `${n}${u} ago`);
+  const [n, u] = a < 60 ? [a, 'second'] : a < 3600 ? [Math.floor(a / 60), 'minute'] : a < 86400 ? [Math.floor(a / 3600), 'hour'] : [Math.floor(a / 86400), 'day'];
+  return h('time', { datetime: iso, title: iso }, a < 10 ? 'just now' : relativeTime.format(s < 0 ? n : -n, u));
 }
 
 // On narrow screens each row becomes a card with the column names as labels (CSS, .stack); a header that is not
@@ -142,7 +144,7 @@ function table(head, rows, empty = 'Nothing to show.') {
     h('thead', null, h('tr', null, head.map((x) => h('th', { scope: 'col' }, x)))),
     h('tbody', null, rows.map((r) => {
       const tr = h('tr', null, r.map((c, i) => {
-        const td = h('td', stack ? { 'data-label': head[i] } : null, c);
+        const td = h('td', stack ? { 'data-label': t(head[i]) } : null, c);
         if (stack && !td.textContent.trim() && !td.querySelector('button, a, input, select, img, svg')) td.dataset.empty = '';
         if (stack && (td.textContent.length > 26 || td.querySelector('button, input, select'))) td.dataset.wide = '';  // long text and controls take the full card width
         return td;
@@ -163,7 +165,7 @@ function pager(total, offset, go) {
   const end = Math.min(offset + LIMIT, total);
   return h('div', { class: 'pager' },
     h('button', { type: 'button', class: 'btn small', disabled: offset <= 0, onclick: () => go(Math.max(0, offset - LIMIT)) }, '← Prev'),
-    h('span', null, total ? `${offset + 1}–${end} of ${total}` : '0 results'),
+    h('span', null, total ? t('{from}–{to} of {total}', { from: offset + 1, to: end, total }) : '0 results'),
     h('button', { type: 'button', class: 'btn small', disabled: end >= total, onclick: () => go(offset + LIMIT) }, 'Next →'));
 }
 
@@ -216,7 +218,7 @@ async function api(method, path, body) {
   try {
     res = await fetch(path, opts);
   } catch (e) {
-    toast(`Network error: ${e.message}`, 'error');
+    toast(t('Network error: {error}', { error: e.message }), 'error');
     throw Object.assign(e, { reported: true });
   }
   let data = null;
@@ -310,7 +312,7 @@ async function notifyPending() {
   if (!notifyOn() || !document.hidden) return;
   const n = (await api('GET', '/api/dashboard')).outbox_pending;
   if (lastPending !== null && n > lastPending) {
-    const note = new Notification('rrm', { body: t(`${n - lastPending} new result(s) waiting for approval`), tag: 'rrm-pending' });
+    const note = new Notification('rrm', { body: t('{n} new result(s) waiting for approval', { n: n - lastPending }), tag: 'rrm-pending' });
     note.onclick = () => { window.focus(); location.hash = '#/queue?status=pending'; note.close(); };
   }
   lastPending = n;
@@ -395,7 +397,7 @@ async function route(silent = false) {
     document.title = `${key === 'account' ? document.getElementById('account').textContent : nav.querySelector(`[data-r="${key === 'job' ? 'jobs' : key}"]`).textContent} · RRM`;
     if (!silent) main.focus({ preventScroll: true });  // screen readers announce the new page
   } catch (e) {
-    if (token === renderToken) main.replaceChildren(h('p', { class: 'error' }, `Failed to load: ${e.message}`));
+    if (token === renderToken) main.replaceChildren(h('p', { class: 'error' }, t('Failed to load: {error}', { error: e.message })));
   } finally {
     if (token === renderToken) main.removeAttribute('aria-busy');
   }
@@ -412,16 +414,16 @@ async function viewNeedinfo(q) {
   const manage = admin && q.get('manage') === '1';
   const [d, projects] = await Promise.all([api('GET', `/api/needinfo${qs({ project_id: project, who, stage })}`), api('GET', '/api/projects')]);
   const go2 = (o) => go('needinfo', { project, who, stage, manage: manage ? '1' : '', ...o });
-  const chipsOf = Object.entries(d.counts).map(([k, n]) => `${n} ${k}`);
+  const chipsOf = Object.entries(d.counts).map(([k, n]) => `${n} ${t(k)}`);
   const filters = h('div', { class: 'filters' },
     h('label', null, 'Project', sel([['', 'All'], ...projects.items.map((p) => [p.id, p.name || p.slug])], project, { onchange: (e) => go2({ project: e.target.value }) })),
-    h('label', null, 'State', sel([['', 'All'], ...NEEDINFO_STAGES.map((s) => [s, `${s}${d.counts[s] ? ` (${d.counts[s]})` : ''}`])], stage, { onchange: (e) => go2({ stage: e.target.value }) })),
+    h('label', null, 'State', sel([['', 'All'], ...NEEDINFO_STAGES.map((s) => [s, `${t(s)}${d.counts[s] ? ` (${d.counts[s]})` : ''}`])], stage, { onchange: (e) => go2({ stage: e.target.value }) })),
     searchBox(who, (v) => go2({ who: v }), 'Reporter'),
     manage && h('a', { class: 'btn small', href: `/api/needinfo/export${qs({ project_id: project, who, stage })}`, download: '' }, 'Export CSV'));
   const checks = [];
   const pick = (i) => {
     if (!['waiting', 'reminder queued', 'close proposed', 'reminded'].includes(i.stage)) return '';
-    const c = cbox(false, { 'aria-label': `Select #${i.ref}` });
+    const c = cbox(false, { 'aria-label': t('Select {item}', { item: `#${i.ref}` }) });
     checks.push([c, i]);
     return c;
   };
@@ -432,7 +434,7 @@ async function viewNeedinfo(q) {
     if (!items.length) throw new Error('Select at least one waiting or reminded request');
     if (!await dialog(t('Close {n} bug(s) as incomplete?', { n: items.length }), { body: 'The closing message is posted and the bugs are closed on Bugzilla.', ok: 'Close bugs', danger: true })) return;
     const r = await api('POST', '/api/needinfo/close', { items });
-    toast(`${r.queued} close(s) approved for publishing${r.skipped ? `, ${r.skipped} skipped` : ''}`, 'ok');
+    toast(`${t('{n} close(s) approved for publishing', { n: r.queued })}${skippedText(r.skipped)}`, 'ok');
     await route();
   }, 'small');
   const reassign = btn('Reassign selected…', async () => {
@@ -441,7 +443,7 @@ async function viewNeedinfo(q) {
     const who = await askText(t('Reassign {n} request(s)', { n: items.length }), { label: 'Ask whom instead?', help: 'Bugzilla login (e-mail).', ok: 'Reassign' });
     if (!who) return;
     const r = await api('POST', '/api/needinfo/reassign', { items, who });
-    toast(`${r.reassigned} reassigned${r.skipped ? `, ${r.skipped} skipped` : ''}${r.errors.length ? `, ${r.errors.length} refused: ${r.errors[0]}` : ''}`, r.errors.length ? 'error' : 'ok');
+    toast(`${t('{n} reassigned', { n: r.reassigned })}${skippedText(r.skipped)}${r.errors.length ? t(', {n} refused: {error}', { n: r.errors.length, error: r.errors[0] }) : ''}`, r.errors.length ? 'error' : 'ok');
     await route();
   }, 'small');
   const message = btn('Set reminder message…', async () => {
@@ -451,7 +453,7 @@ async function viewNeedinfo(q) {
       help: '{days} is replaced by the days waited. Leave empty to use the project\'s message again.' });
     if (text === null) return;
     const r = await api('POST', '/api/needinfo/message', { items, message: text });
-    toast(`${r.updated} updated${r.skipped ? `, ${r.skipped} skipped` : ''}`, 'ok');
+    toast(`${t('{n} updated', { n: r.updated })}${skippedText(r.skipped)}`, 'ok');
     await route();
   }, 'small');
   const snooze = btn('Snooze selected…', async () => {
@@ -462,7 +464,7 @@ async function viewNeedinfo(q) {
     if (text === null) return;
     const days = Number(text);
     const r = await api('POST', '/api/needinfo/snooze', { items, days });
-    toast(`${r.updated} ${days ? 'snoozed' : 'woken'}${r.skipped ? `, ${r.skipped} skipped` : ''}`, 'ok');
+    toast(`${t(days ? '{n} snoozed' : '{n} woken', { n: r.updated })}${skippedText(r.skipped)}`, 'ok');
     await route();
   }, 'small');
   const note = btn('Add audit note…', async () => {
@@ -471,14 +473,14 @@ async function viewNeedinfo(q) {
     const text = await askText(t('Add a note to {n} bug(s)', { n: items.length }), { label: 'Note', type: 'textarea', help: 'Saved in the audit log, one entry per bug.', ok: 'Add note' });
     if (!text) return;
     const r = await api('POST', '/api/needinfo/note', { items, note: text });
-    toast(`${r.noted} noted${r.skipped ? `, ${r.skipped} skipped` : ''}`, 'ok');
+    toast(`${t('{n} noted', { n: r.noted })}${skippedText(r.skipped)}`, 'ok');
   }, 'small');
   const notesBox = h('div');
   const showNotes = btn('Show audit notes', async () => {
     const items = picked(() => true);
     if (!items.length) throw new Error('Select at least one request');
     const r = await api('GET', `/api/needinfo/notes${qs({ items: items.map((i) => `${i.project_id}:${i.ref}`).join(',') })}`);
-    notesBox.replaceChildren(h('section', { class: 'panel' }, h('h2', null, `Audit notes (${r.total})`),
+    notesBox.replaceChildren(h('section', { class: 'panel' }, h('h2', null, t('Audit notes ({n})', { n: r.total })),
       table(['When', 'Bug', 'By', 'Note'], r.items.map((n) => [when(n.at), `${n.project} #${n.ref}`, n.actor, n.note]), 'No notes for the selected requests.')));
   }, 'small');
   const exportNotes = btn('Export audit notes', async () => {
@@ -501,14 +503,14 @@ async function viewNeedinfo(q) {
     const items = picked((i) => i.stage !== 'waiting');
     if (!items.length) throw new Error('Select at least one request with a pending reminder or close proposal');
     const r = await api('POST', '/api/needinfo/drop', { items });
-    toast(`${r.dropped} dropped${r.skipped ? `, ${r.skipped} skipped` : ''}`, 'ok');
+    toast(`${t('{n} dropped', { n: r.dropped })}${skippedText(r.skipped)}`, 'ok');
     await route();
   }, 'small');
   const remind = btn('Send reminder to selected', async () => {
     const items = picked((i) => i.stage === 'waiting');
     if (!items.length) throw new Error('Select at least one waiting request');
     const r = await api('POST', '/api/needinfo/remind', { items });
-    toast(`${r.queued} reminder(s) approved for publishing${r.skipped ? `, ${r.skipped} skipped` : ''}`, 'ok');
+    toast(`${t('{n} reminder(s) approved for publishing', { n: r.queued })}${skippedText(r.skipped)}`, 'ok');
     await route();
   }, 'small');
   return h('div', null,
@@ -517,7 +519,7 @@ async function viewNeedinfo(q) {
       desc: 'Bugzilla bugs waiting for an answer from their reporter, oldest first. A request disappears when the reporter answers or the bug is closed.',
       actions: [admin && !manage && h('a', { class: 'btn', href: `#/needinfo${qs({ project, who, stage, manage: '1' })}` }, 'Manage needinfo')] }),
     filters,
-    chipsOf.length > 0 && h('p', null, ...chipsOf.map((t) => h('span', { class: 'chip' }, t))),
+    chipsOf.length > 0 && h('p', null, chips(chipsOf)),
     manage && h('div', null,
       h('p', null, h('label', null, allBox, 'Select all')),
       h('details', { class: 'panel' }, h('summary', null, 'Reminders and closure'), h('div', { class: 'row' }, remind, close, drop)),
@@ -528,12 +530,12 @@ async function viewNeedinfo(q) {
       ...(manage ? [pick(i)] : []),
       h('a', { href: `#/projects/${i.project_id}` }, i.project),
       i.url ? h('a', { href: i.url, target: '_blank', rel: 'noopener noreferrer' }, `#${i.ref} ${i.title}`) : `#${i.ref} ${i.title}`,
-      i.who, `${i.days} d`,
+      i.who, t('{n} d', { n: i.days }),
       badge(i.stage, NEEDINFO_CLS[i.stage] ?? 'warn'),
-      i.pending_followup_id || i.failed_followup_id ? h('a', { href: `#/queue?status=${i.pending_followup_id ? 'pending' : 'failed'}&project=${i.project_id}&item=${i.pending_followup_id || i.failed_followup_id}` }, 'Review') : i.snoozed_until ? `snoozed until ${i.snoozed_until.slice(0, 10)}` : i.reminds_in != null ? `reminder in ${i.reminds_in} d` : '',
+      i.pending_followup_id || i.failed_followup_id ? h('a', { href: `#/queue?status=${i.pending_followup_id ? 'pending' : 'failed'}&project=${i.project_id}&item=${i.pending_followup_id || i.failed_followup_id}` }, 'Review') : i.snoozed_until ? t('snoozed until {date}', { date: i.snoozed_until.slice(0, 10) }) : i.reminds_in != null ? t('reminder in {n} d', { n: i.reminds_in }) : '',
     ]), emptyState('No open needinfo requests', project || who || stage ? 'No request matches these filters.' : 'Requests appear when rrm asks a Bugzilla reporter for missing information.',
       (project || who || stage) && h('a', { href: `#/needinfo${qs({ manage: manage ? '1' : '' })}` }, 'Reset filters'))),
-    d.total > d.items.length && h('p', { class: 'muted' }, `Showing the ${d.items.length} oldest of ${d.total}.`));
+    d.total > d.items.length && h('p', { class: 'muted' }, t('Showing the {n} oldest of {total}.', { n: d.items.length, total: d.total })));
 }
 
 // ---------------------------------------------------------------- workflow
@@ -546,8 +548,8 @@ async function viewWorkflow() {
     return h('div', { class: 'stage-wrap' },
       h('a', { class: `stage s-${st.key}${st.count ? ' active' : ''}`, href: st.href },
         h('span', { class: 'lbl' }, st.label), h('span', { class: 'num' }, st.count),
-        parts.length > 0 && h('span', { class: 'split' }, ...parts.map(([n, l]) => h('span', { class: `chip${l === 'overdue' || l === 'escalated' ? ' hot' : l === 'yours' ? ' mine' : ''}` }, `${n} ${l}`)))),
-      h('ul', { class: 'rules' }, ...st.rules.map((r) => h('li', null, r))),
+        parts.length > 0 && h('span', { class: 'split' }, ...parts.map(([n, l]) => h('span', { class: `chip${l === 'overdue' || l === 'escalated' ? ' hot' : l === 'yours' ? ' mine' : ''}` }, `${n} ${t(l)}`)))),
+      h('ul', { class: 'rules' }, ...st.rules.map((r) => h('li', null, tServer(r)))),
       !last && h('span', { class: 'arrow', 'aria-hidden': 'true' }, '→'));
   };
   return h('div', null, pageHead('Workflow', { desc: 'How work moves through each project, from arrival to publishing.' }),
@@ -555,9 +557,9 @@ async function viewWorkflow() {
       h('h2', null, h('a', { href: `#/projects/${p.id}` }, p.name || p.slug), !p.enabled && badge('disabled', '')),
       h('div', { class: 'pipeline' }, ...p.stages.map((st, i) => stage(st, i === p.stages.length - 1))),
       h('p', { class: 'side' },
-        h('a', { href: `#/queue?status=dropped&project=${p.id}&recent=7d` }, `${p.dropped} dropped (7 days)`),
-        p.failed.jobs > 0 && h('a', { class: 'bad', href: `#/jobs?status=failed&project=${p.id}` }, `${p.failed.jobs} failed jobs`),
-        p.failed.outbox > 0 && h('a', { class: 'bad', href: `#/queue?status=failed&project=${p.id}` }, `${p.failed.outbox} failed to publish`)))),
+        h('a', { href: `#/queue?status=dropped&project=${p.id}&recent=7d` }, t('{n} dropped (7 days)', { n: p.dropped })),
+        p.failed.jobs > 0 && h('a', { class: 'bad', href: `#/jobs?status=failed&project=${p.id}` }, t('{n} failed jobs', { n: p.failed.jobs })),
+        p.failed.outbox > 0 && h('a', { class: 'bad', href: `#/queue?status=failed&project=${p.id}` }, t('{n} failed to publish', { n: p.failed.outbox }))))),
     d.projects.length === 0 && emptyState('No projects yet.', 'Each project shows its stages here.', h('a', { href: '#/projects' }, 'Projects')));
 }
 
@@ -569,7 +571,7 @@ function needsPanel(d) {
       class: 'need', href: `#/queue?status=${n.why.includes('publishing failed') ? 'failed' : 'pending'}&project=${n.project_id}&item=${n.id}`,
     }, h('span', { class: 'what' }, n.title),
     h('span', { class: 'who' }, `${n.project} · ${kindName(n.kind)}`),
-    h('span', { class: 'why' }, n.why.filter((w) => w !== 'unassigned').map((w) => badge(w, WHY_CLS[w] || 'warn')), when(n.created_at)))))
+    h('span', { class: 'why' }, n.why.filter((w) => w !== 'unassigned').map((w) => badge(tServer(w), WHY_CLS[w] || 'warn')), when(n.created_at)))))
       : emptyState('Nothing needs you right now.', 'New results appear here when they wait for a decision.'),
     d.needs_total > d.needs.length && h('a', { href: '#/queue' }, 'Show all in the review queue'));
 }
@@ -606,7 +608,7 @@ async function viewDashboard() {
     const d = dashboard;
     const [fb, tr, pr] = await Promise.all([api('GET', '/api/stats/feedback'), api('GET', '/api/stats/trends?days=30'), api('GET', '/api/stats/process?days=30')]);
     if (dashboard !== d) return;
-    const hours = (x) => (x == null ? '-' : x < 1 ? `${Math.round(x * 60)} min` : x < 48 ? `${x.toFixed(1)} h` : `${(x / 24).toFixed(1)} d`);
+    const hours = (x) => (x == null ? '-' : x < 1 ? `${Math.round(x * 60)} min` : x < 48 ? `${x.toFixed(1)} h` : t('{n} d', { n: (x / 24).toFixed(1) }));
     const rate = (n, of) => (of ? pct(n / of) : '-');
     body.replaceChildren(
       h('div', { class: 'stats' },
@@ -699,7 +701,7 @@ async function viewQueue(q) {
     if (action === 'approve' && !await dialog(t('Approve {n} item(s)?', { n: ids.length }), { body: 'They are published as soon as they have enough approvals.', ok: 'Approve' })) return;
     if (action === 'drop' && !await dialog(t('Drop {n} item(s)?', { n: ids.length }), { body: 'Nothing is published for them.', ok: 'Drop', danger: true })) return;
     const r = await api('POST', '/api/outbox/bulk', { ids, action, add });
-    toast(`${r.updated} of ${ids.length} updated`, 'ok');
+    toast(t('{n} of {total} updated', { n: r.updated, total: ids.length }), 'ok');
     addLabels.value = '';
     list.querySelectorAll('input').forEach((c) => { c.checked = false; });
     await reload();
@@ -714,7 +716,7 @@ async function viewQueue(q) {
     all.checked = n > 0 && n === total;
     all.indeterminate = n > 0 && n < total;
     actions.hidden = !n;
-    count.textContent = `${n} selected`;
+    count.textContent = t('{n} selected', { n });
   }
   const savedBar = h('div', { class: 'row' },
     saved.length > 0 && h('label', null, 'Saved filters', sel([['', 'Choose…'], ...saved.map((f) => [f.id, f.name])], '', {
@@ -804,8 +806,8 @@ async function viewQueue(q) {
     const next = btn('›', () => move(1), 'small');
     prev.disabled = index === 0;
     next.disabled = index === page.items.length - 1;
-    prev.setAttribute('aria-label', 'Previous review');
-    next.setAttribute('aria-label', 'Next review');
+    prev.setAttribute('aria-label', t('Previous review'));
+    next.setAttribute('aria-label', t('Next review'));
     const controls = [btn('List', back, 'back small'), prev, next];
     reader.replaceChildren(h('p', { class: 'empty' }, 'Loading…'));
     try {
@@ -829,12 +831,12 @@ async function viewQueue(q) {
     }, t(name), ` ${n}`)));
     list.replaceChildren(...d.items.map((item) => h('div', { class: 'queue-item', 'data-id': item.id },
       item.status === 'pending' && canReview(item) && cbox(checked.has(item.id), {
-        value: item.id, onchange: selection, 'aria-label': `Select ${item.project_slug} #${item.target_ref}` }),
+        value: item.id, onchange: selection, 'aria-label': t('Select {item}', { item: `${item.project_slug} #${item.target_ref}` }) }),
       h('button', { type: 'button', onclick: () => open(item.id) },
         h('span', { class: 'queue-meta' }, `${item.project_slug} · ${item.kind === 'pr_review' ? 'PR' : 'Issue'} #${item.target_ref}`, when(item.created_at)),
         h('strong', null, item.target_title || `#${item.target_ref}`),
         h('span', { class: 'queue-meta' }, item.status !== 'pending' && statusBadge(item.status), item.verdict && verdict(item),
-          item.approvals && badge(`${item.approvals[0]}/${item.approvals[1]} approvals`, 'warn'),
+          item.approvals && badge(t('{n}/{need} approvals', { n: item.approvals[0], need: item.approvals[1] }), 'warn'),
           h('span', { class: 'end' }, item.assignee === state.session.username ? t('Mine') : item.assignee,
             item.findings != null && [item.assignee ? ' · ' : '', h('span', { class: 'finding-count' }, `${t('Findings')} ${item.findings}`)]),
           h('span', { class: 'draft-flag', hidden: !drafts.has(item.id) }, 'Unsaved changes'))))));
@@ -934,7 +936,7 @@ function findingsList(findings, actions = null) {
   return findings.map((f) => h('article', { class: 'finding' },
     h('div', { class: 'row' }, badge(f.severity || '?', SEV_CLS[String(f.severity).toLowerCase()] || ''), h('strong', null, f.pattern_key)),
     f.file_path && h('code', { class: 'muted' }, `${f.file_path}${f.line ? `:${f.line}` : ''}`),
-    h('div', { class: 'msg' }, f.message, f.suggestion && h('div', { class: 'sugg' }, `Suggestion: ${f.suggestion}`)),
+    h('div', { class: 'msg' }, f.message, f.suggestion && h('div', { class: 'sugg' }, t('Suggestion: {text}', { text: f.suggestion }))),
     actions && h('div', { class: 'row' }, actions(f))));
 }
 
@@ -948,8 +950,8 @@ function compareView(id) {
     try {
       const c = await api('GET', `/api/outbox/${id}/compare`);
       if (!c.previous) { box.replaceChildren(h('p', { class: 'muted' }, 'This is the first review of this pull request.')); return; }
-      const part = (title, items) => [h('h4', null, `${title} (${items.length})`), items.length ? findingsList(items) : h('p', { class: 'muted' }, 'None.')];
-      box.replaceChildren(h('p', { class: 'muted' }, `Against review #${c.previous.id} (${c.previous.status}, ${c.previous.verdict || 'no verdict'}).`),
+      const part = (title, items) => [h('h4', null, `${t(title)} (${items.length})`), items.length ? findingsList(items) : h('p', { class: 'muted' }, 'None.')];
+      box.replaceChildren(h('p', { class: 'muted' }, t('Against review #{id} ({status}, {verdict}).', { id: c.previous.id, status: t(c.previous.status), verdict: c.previous.verdict || t('no verdict') })),
         ...part('New', c.new), ...part('Resolved', c.resolved), ...part('Still open', c.persisting));
     } catch (e) {
       box.replaceChildren(h('p', { class: 'muted' }, e.message));
@@ -1026,7 +1028,7 @@ async function outboxDetail(item, controls, reload, initialTab) {
     close && checkField('Close issue', close, 'Close the issue when published.'), discard);
   const historyPanel = h('div', null,
     h('p', null, 'Created', ' ', when(full.created_at)),
-    full.decided_by && h('p', null, `Decided by ${full.decided_by} `, when(full.decided_at)),
+    full.decided_by && h('p', null, t('Decided by {user} ', { user: full.decided_by }), when(full.decided_at)),
     full.published_at && h('p', null, 'Published', ' ', when(full.published_at)),
     full.result && [h('h3', null, 'Result'), h('pre', null, JSON.stringify(full.result, null, 2))],
     review && compareView(id));
@@ -1127,8 +1129,8 @@ async function outboxDetail(item, controls, reload, initialTab) {
       h('header', null, back, h('span', { class: 'grow muted' }, `${full.project_slug} / ${kindName(full.kind)} #${full.target_ref}`), prev, next),
       h('h2', null, link(full.target_url, full.target_title || `#${full.target_ref}`)),
       h('div', { class: 'row' }, full.verdict && verdict(full), statusBadge(full.status), full.auto && badge('auto'),
-        full.assignee && muted(`@${full.assignee}`), when(full.created_at), full.confidence != null && muted(`confidence ${pct(full.confidence)}`),
-        full.duplicate_of && badge(`duplicate of #${full.duplicate_of}`, 'warn'), chips(full.labels),
+        full.assignee && muted(`@${full.assignee}`), when(full.created_at), full.confidence != null && muted(t('confidence {n}', { n: pct(full.confidence) })),
+        full.duplicate_of && badge(t('duplicate of #{ref}', { ref: full.duplicate_of }), 'warn'), chips(full.labels),
         h('span', { class: 'item-tools' },
           editable && full.assignee !== state.session.username && btn('Assign to me', write(() => assign(state.session.username)), 'small'),
           editable && btn('Assign to…', write(async () => assign(await askText('Assign review', { label: 'Username', value: full.assignee || '', help: 'Leave empty to unassign.', required: false, ok: 'Assign' }))), 'small'),
@@ -1136,9 +1138,9 @@ async function outboxDetail(item, controls, reload, initialTab) {
             await api('POST', `/api/projects/${full.project_id}/enqueue`, { kind: review ? 'review_pr' : 'triage_issue', ref: full.target_ref });
             toast('Review queued; the result will appear as a new item', 'ok');
           }, 'small'))),
-      item.approvals && h('p', { role: 'note' }, `${(d.approvals || []).length} of ${item.approvals[1]} approvals · ${(d.approvals || []).join(', ')}`),
-      (d.unconfirmed || []).length > 0 && h('p', { class: 'injection', role: 'note' }, `Held for review: the second model did not confirm ${d.unconfirmed.length} finding(s): ${d.unconfirmed.map((f) => f.message).join('; ')}`),
-      (d.injection || []).length > 0 && h('p', { class: 'injection', role: 'note' }, `Held for review: the submitted text looks like it tries to steer the model (${d.injection.join(', ')}). Check the review before publishing.`),
+      item.approvals && h('p', { role: 'note' }, `${t('{n} of {need} approvals', { n: (d.approvals || []).length, need: item.approvals[1] })} · ${(d.approvals || []).join(', ')}`),
+      (d.unconfirmed || []).length > 0 && h('p', { class: 'injection', role: 'note' }, t('Held for review: the second model did not confirm {n} finding(s): {findings}', { n: d.unconfirmed.length, findings: d.unconfirmed.map((f) => f.message).join('; ') })),
+      (d.injection || []).length > 0 && h('p', { class: 'injection', role: 'note' }, t('Held for review: the submitted text looks like it tries to steer the model ({signs}). Check the review before publishing.', { signs: d.injection.join(', ') })),
       full.error && h('pre', { class: 'error' }, full.error),
       tabs, content),
     (editable || draft) && h('footer', null,
@@ -1286,7 +1288,7 @@ function presetBar(presets, c, editor) {
   const note = h('p', { class: 'help' });
   pick.addEventListener('change', () => {
     const p = presets.find((x) => x.name === pick.value);
-    note.textContent = p ? `${p.description ? `${p.description} ` : ''}Fills the fields below; change anything before saving.` : '';
+    note.textContent = p ? `${p.description ? `${p.description} ` : ''}${t('Fills the fields below; change anything before saving.')}` : '';
     if (!p) return;
     c.provider.value = p.llm.provider; c.model.value = p.llm.model; c.baseUrl.value = p.llm.base_url;
     editor.set(p.policy);
@@ -1300,7 +1302,7 @@ function presetBar(presets, c, editor) {
       policy: Object.fromEntries(MODEL_FIELDS.map(([k]) => [k, pol[k]])) });
     const i = presets.findIndex((x) => x.id === saved.id);
     if (i >= 0) presets[i] = saved; else { presets.push(saved); pick.append(h('option', { value: saved.name }, saved.name)); }
-    toast(`Preset ${saved.name} saved (the API key is not part of it)`, 'ok');
+    toast(t('Preset {name} saved (the API key is not part of it)', { name: saved.name }), 'ok');
   }, 'small');
   return h('div', { class: 'preset-bar' }, field('Preset', pick), note,
     h('div', { class: 'row' }, name, save));
@@ -1320,7 +1322,7 @@ function policyEditor(policy) {
   const writers = {}; // path -> (value) => void, to fill a control from a preset
   const num = (el, label, int) => {
     const n = int ? parseInt(el.value, 10) : parseFloat(el.value);
-    if (Number.isNaN(n)) throw new Error(`${label}: enter a number`);
+    if (Number.isNaN(n)) throw new Error(t('{field}: enter a number', { field: t(label) }));
     return n;
   };
   const make = ([path, type, label, help]) => {
@@ -1466,7 +1468,7 @@ function presetsPage() {
     const pe = policyEditor({ ...DEFAULT_POLICY, ...p.policy });
     const c = { name: inp('text', p.name, { maxlength: 60 }), desc: inp('text', p.description, { maxlength: 200 }), provider: sel(PROVIDERS, p.llm.provider),
       model: inp('text', p.llm.model), baseUrl: inp('text', p.llm.base_url, { placeholder: 'provider default' }) };
-    return h('div', { class: 'panel' }, h('h3', null, p.id ? `Edit preset ${p.name}` : 'New preset'),
+    return h('div', { class: 'panel' }, h('h3', null, p.id ? t('Edit preset {name}', { name: p.name }) : 'New preset'),
       h('div', { class: 'fields' }, field('Name', c.name, p.id ? 'Renaming does not change projects that used the preset.' : ''), field('Description', c.desc),
         field('Provider', c.provider), field('Model', c.model), field('Base URL', c.baseUrl)),
       pe.model,
@@ -1496,7 +1498,7 @@ function presetsPage() {
         ok: 'Replace existing', alt: { label: 'Keep existing', value: false } });
       if (overwrite === null) return;
       const r = await api('POST', '/api/presets/import', { presets, overwrite });
-      toast(`${r.created} added, ${r.updated} replaced, ${r.skipped} skipped`, 'ok');
+      toast(t('{created} added, {updated} replaced, {skipped} skipped', { created: r.created, updated: r.updated, skipped: r.skipped }), 'ok');
       await paint();
     }),
     btn('New preset', () => out.replaceChildren(editForm(blank)), 'primary')] : [];
@@ -1624,19 +1626,19 @@ function forgeFields({ forge, host, token, repo, useApp }, project, tracker = fa
   token.addEventListener('input', reset);
   const load = btn('Test connection & load products', async () => {
     if (!safeUrl(host.value.trim())) {
-      status.textContent = 'Enter the full server URL, starting with https://.';
+      status.textContent = t('Enter the full server URL, starting with https://.');
       host.focus();
       return;
     }
     const request = ++revision;
-    status.textContent = 'Connecting…';
+    status.textContent = t('Connecting…');
     try {
       const { products } = await api('POST', '/api/bugzilla/products', {
         host: host.value.trim(), token: token.value.trim(), project_id: project?.id, tracker,
       });
       if (request !== revision) return;
       if (!products.length) {
-        status.textContent = 'Connected, but no products are visible. Check the account permissions.';
+        status.textContent = t('Connected, but no products are visible. Check the account permissions.');
         return;
       }
       const current = repo.value.trim();
@@ -1644,9 +1646,9 @@ function forgeFields({ forge, host, token, repo, useApp }, project, tracker = fa
       const sync = () => { repo.value = choice.value; };
       choice.addEventListener('input', sync);
       choice.addEventListener('change', sync);
-      status.textContent = `Connected · ${products.length} products`;
+      status.textContent = t('Connected · {n} products', { n: products.length });
       product.replaceChildren(field('Bugzilla product', choice, current && !choice.value
-        ? `“${current}” was not found. Choose a product before saving.` : 'Only bugs in this product are included.'));
+        ? t('“{name}” was not found. Choose a product before saving.', { name: current }) : 'Only bugs in this product are included.'));
       choice.dispatchEvent(new Event('input', { bubbles: true }));
       choice.focus();
     } catch (err) {
@@ -1657,7 +1659,7 @@ function forgeFields({ forge, host, token, repo, useApp }, project, tracker = fa
     reset();
     if (bugzilla()) {
       host.placeholder = 'https://bugzilla.example.org';
-      token.placeholder = saved?.has_token && saved.forge === 'bugzilla' ? 'Saved for the original server' : 'Paste a Bugzilla API key';
+      token.placeholder = t(saved?.has_token && saved.forge === 'bugzilla' ? 'Saved for the original server' : 'Paste a Bugzilla API key');
       repo.placeholder = 'Samba 4.1 and newer';
       node.replaceChildren(
         field('Bugzilla server URL', host, 'Include https:// and any installation directory. Leave off /rest, /rest.cgi and bug links.'),
@@ -1831,15 +1833,15 @@ function projectWizard(teams, presets) {
   const needinfoOn = () => c.forge.value === 'bugzilla' && c.triage.checked && c.askInfo.checked;
   const row = (k, v) => [h('dt', null, k), h('dd', null, v)];
   const paintSummary = () => {
-    const decides = c.mode.value === 'auto' ? `automatic from ${c.minConf.value} confidence` : 'a person approves';
-    const handles = [c.reviewPrs.checked && 'pull requests', c.triage.checked && 'issues'].filter(Boolean).join(' and ');
+    const decides = c.mode.value === 'auto' ? t('automatic from {n} confidence', { n: c.minConf.value }) : t('a person approves');
+    const handles = [c.reviewPrs.checked && 'pull requests', c.triage.checked && 'issues'].filter(Boolean).map((x) => t(x)).join(t(' and '));
     summary.replaceChildren(
       ...row(source.bugzilla() ? 'Bugzilla product' : 'Project (issues)', `${c.forge.value}: ${c.host.value.trim() ? `${c.host.value.trim()} ` : ''}${c.repo.value.trim()}`),
       ...row('Pull requests', prs.other() ? `${prs.c.forge.value}: ${prs.c.host.value.trim() ? `${prs.c.host.value.trim()} ` : ''}${prs.c.repo.value.trim()}`
         : prs.possible() ? 'same place as the project' : 'none (Bugzilla)'),
-      ...(source.bugzilla() ? row('Polling', +poll.value ? `Every ${poll.value} minutes` : 'Off · manual jobs only') : []),
-      ...row('Handles', `${handles || 'nothing'}; ${decides}`),
-      ...(needinfoOn() ? row('Needinfo', c.needinfo.checked ? `flag, remind after ${+c.remindDays.value || 0} d, close ${+c.closeDays.value || 0} d after the reminder` : 'comment only') : []),
+      ...(source.bugzilla() ? row('Polling', +poll.value ? t('Every {n} minutes', { n: poll.value }) : 'Off · manual jobs only') : []),
+      ...row('Handles', `${handles || t('nothing')}; ${decides}`),
+      ...(needinfoOn() ? row('Needinfo', c.needinfo.checked ? t('flag, remind after {remind} d, close {close} d after the reminder', { remind: +c.remindDays.value || 0, close: +c.closeDays.value || 0 }) : 'comment only') : []),
       ...row('Model', c.provider.value + (c.model.value.trim() ? ` (${c.model.value.trim()})` : '')),
       ...row('Credentials', source.bugzilla() ? (c.token.value ? 'Bugzilla API key entered' : 'Public access only')
         : prs.app() ? 'GitHub App' : c.token.value || prs.c.token.value ? 'token entered' : 'no token yet (add it on the project page)'));
@@ -2179,7 +2181,7 @@ function teamWizard(roles, users) {
   const limited = cbox(false);
   const maxP = inp('number', '0', { min: '0' });
   const tok = inp('number', '0', { min: '0' });
-  const rows = users.items.map((u) => ({ u, on: cbox(false), role: sel(roles, 'approver', { 'aria-label': `Role of ${u.username}` }) }));
+  const rows = users.items.map((u) => ({ u, on: cbox(false), role: sel(roles, 'approver', { 'aria-label': t('Role of {user}', { user: u.username }) }) }));
   const steps = [
     { title: 'Team', ok: () => name.value.trim(), body: [
       field('Team name', name),
@@ -2204,7 +2206,7 @@ function teamWizard(roles, users) {
 // Edit who is in an existing team: tick users, pick roles; saving applies only the differences.
 function teamMembersForm(team, roles, users, close) {
   const have = new Map(team.members.map((m) => [m.username, m.role]));
-  const rows = users.map((u) => ({ u, was: have.get(u.username), on: cbox(have.has(u.username)), role: sel(roles, have.get(u.username) || 'approver', { 'aria-label': `Role of ${u.username}` }) }));
+  const rows = users.map((u) => ({ u, was: have.get(u.username), on: cbox(have.has(u.username)), role: sel(roles, have.get(u.username) || 'approver', { 'aria-label': t('Role of {user}', { user: u.username }) }) }));
   const paint = () => rows.forEach((r) => { r.role.hidden = !r.on.checked; });
   const form = h('form', { class: 'panel nested', onsubmit: guard(async () => {
     let changed = 0;
@@ -2216,7 +2218,7 @@ function teamMembersForm(team, roles, users, close) {
     }
     toast(changed ? 'Members updated' : 'No changes', 'ok');
     await route();
-  }) }, h('h3', null, `Members of ${team.name}`),
+  }) }, h('h3', null, t('Members of {team}', { team: team.name })),
   ...rows.map((r) => h('div', { class: 'row member-pick' }, checkField(r.u.username, r.on), r.role)),
   h('div', { class: 'row' }, h('button', { type: 'submit', class: 'btn primary' }, 'Save members'), btn('Cancel', close)));
   form.addEventListener('change', paint);
@@ -2275,7 +2277,8 @@ function usagePanel(id) {
     const u = await api('GET', `/api/projects/${id}/usage`);
     const lim = (v) => (v == null ? '∞' : v);
     out.replaceChildren(
-      h('p', null, `Today: ${u.today.calls} / ${lim(u.limits.daily_llm_calls)} calls, ${u.today.tokens_in + u.today.tokens_out} / ${lim(u.limits.daily_llm_tokens)} tokens` + (u.priced ? `, cost ${u.today.cost} / ${lim(u.limits.daily_llm_cost)}.` : '.')),
+      h('p', null, t('Today: {calls} / {maxCalls} calls, {tokens} / {maxTokens} tokens', { calls: u.today.calls, maxCalls: lim(u.limits.daily_llm_calls), tokens: u.today.tokens_in + u.today.tokens_out, maxTokens: lim(u.limits.daily_llm_tokens) }) +
+        (u.priced ? t(', cost {cost} / {maxCost}.', { cost: u.today.cost, maxCost: lim(u.limits.daily_llm_cost) }) : '.')),
       table(['Day (UTC)', 'Calls', 'Tokens in', 'Tokens out'].concat(u.priced ? ['Cost'] : []), u.history.map((x) => [x.day, x.calls, x.tokens_in, x.tokens_out].concat(u.priced ? [x.cost] : [])), 'No LLM calls yet.'));
   };
   paint().catch(() => out.replaceChildren(h('p', { class: 'error' }, 'Could not load usage.')));
@@ -2286,18 +2289,18 @@ function usagePanel(id) {
 function thresholdPanel(id) {
   const out = h('div');
   const paint = async () => {
-    const t = await api('GET', `/api/projects/${id}/threshold`);
+    const r = await api('GET', `/api/projects/${id}/threshold`);
     out.replaceChildren(
-      h('p', { class: 'muted' }, `${t.samples} reviewed triage results (${t.duplicates} duplicates). Current threshold: ${t.current}.`),
-      t.note && h('p', null, t.note),
-      t.suggested != null && h('div', { class: 'row' },
-        h('span', { class: 'grow' }, `Suggested threshold: ${t.suggested}`),
-        t.suggested !== t.current && btn('Apply', async () => {
-          await api('PUT', `/api/projects/${id}`, { policy: { duplicate_threshold: t.suggested } });
-          toast('Threshold updated; reload the policy form to see it', 'ok');
+      h('p', { class: 'muted' }, t('{n} reviewed triage results ({duplicates} duplicates). Current threshold: {current}.', { n: r.samples, duplicates: r.duplicates, current: r.current })),
+      r.note && h('p', null, tServer(r.note)),
+      r.suggested != null && h('div', { class: 'row' },
+        h('span', { class: 'grow' }, t('Suggested threshold: {n}', { n: r.suggested })),
+        r.suggested !== r.current && btn('Apply', async () => {
+          await api('PUT', `/api/projects/${id}`, { policy: { duplicate_threshold: r.suggested } });
+          toast('Threshold updated', 'ok');
           await paint();
         }, 'primary small')),
-      table(['Threshold', 'Precision', 'Recall', 'F1'], t.samples ? t.sweep.map((x) => [x.threshold, x.precision, x.recall, x.f1]) : [], 'No data yet.'));
+      table(['Threshold', 'Precision', 'Recall', 'F1'], r.samples ? r.sweep.map((x) => [x.threshold, x.precision, x.recall, x.f1]) : [], 'No data yet.'));
   };
   paint().catch(() => out.replaceChildren(h('p', { class: 'error' }, 'Could not load tuning data.')));
   return h('section', { class: 'panel' },
@@ -2310,7 +2313,7 @@ function releaseNotes(id) {
   const run = guard(async () => {
     const r = await api('GET', `/api/projects/${id}/release-notes?days=${encodeURIComponent(days.value || '14')}`);
     out.value = r.count ? r.markdown : '';
-    toast(r.count ? `${r.count} pull request(s)` : 'No published pull-request reviews in that period', r.count ? 'ok' : 'info');
+    toast(r.count ? t('{n} pull request(s)', { n: r.count }) : 'No published pull-request reviews in that period', r.count ? 'ok' : 'info');
   });
   return h('div', null,
     h('p', { class: 'muted' }, 'Pull requests whose reviews were published in the period, grouped by their first label. "Reviewed" stands in for "merged"; edit before use.'),
@@ -2325,8 +2328,7 @@ function backtestPanel(id) {
     try { policy = JSON.parse(patch.value || '{}'); } catch { toast('The policy change must be valid JSON', 'error'); return; }
     const r = await api('POST', `/api/projects/${id}/backtest`, { policy });
     out.replaceChildren(
-      h('p', null, `${r.items} results replayed. Auto-published: ${r.auto_before} before, ${r.auto_after} after (${r.newly_auto} new, ${r.no_longer_auto} fewer); ` +
-        `${r.newly_auto_but_dropped} of the new ones were dropped by admins; verdicts changed: ${r.verdict_changed}; findings removed: ${r.findings_removed}.`),
+      h('p', null, t('{items} results replayed. Auto-published: {auto_before} before, {auto_after} after ({newly_auto} new, {no_longer_auto} fewer); {newly_auto_but_dropped} of the new ones were dropped by admins; verdicts changed: {verdict_changed}; findings removed: {findings_removed}.', r)),
       table(['#', 'Target', 'Was', 'Would change'], r.examples.map((x) => [x.id, x.title || x.ref, x.status, x.change]), 'Nothing would change.'));
   };
   return h('section', { class: 'panel' }, h('h2', null, 'Policy backtest'),
@@ -2365,7 +2367,7 @@ async function viewJob(q, [id]) {
       desc: [statusBadge(j.status), t(' Job #{id} · {project} · attempts {n} · created ', { id: j.id, project: j.project_slug, n: j.attempts }), when(j.created_at),
         j.finished_at ? [' · finished ', when(j.finished_at)] : ''] }),
     j.error && h('p', { class: 'error' }, j.error),
-    j.outbox.length > 0 && h('p', null, 'Results: ', j.outbox.map((o) => h('a', { href: `#/queue?status=all&item=${o.id}` }, `#${o.id} ${kindName(o.kind)} (${o.status}) `))),
+    j.outbox.length > 0 && h('p', null, 'Results: ', j.outbox.map((o) => h('a', { href: `#/queue?status=all&item=${o.id}` }, `#${o.id} ${kindName(o.kind)} (${t(o.status)}) `))),
     h('h2', null, 'Log'),
     j.logs.length ? h('pre', { class: 'joblog' }, j.logs.map((l) => `${l.ts} ${l.level.padEnd(7)} ${l.msg}`).join('\n'))
       : h('p', { class: 'muted' }, 'No log lines were recorded for this job.'),
@@ -2409,7 +2411,7 @@ async function viewJobs(q) {
       ignored += r.ignored;
       skipped += r.skipped + r.failed;
     }
-    toast(`${queued} queued, ${ignored} still ignored${skipped ? `, ${skipped} skipped` : ''}`, 'ok');
+    toast(t('{queued} queued, {ignored} still ignored', { queued, ignored }) + skippedText(skipped), 'ok');
     await route();
   }, 'small');
 
@@ -2420,7 +2422,7 @@ async function viewJobs(q) {
       ...(manage ? [canManageProject(j.project_id) && h('span', null,
         (j.status === 'failed' || j.status === 'cancelled') && btn('Retry', async () => {
           await api('POST', `/api/jobs/${j.id}/retry`);
-          toast(`Job #${j.id} requeued`, 'ok');
+          toast(t('Job #{id} requeued', { id: j.id }), 'ok');
           await route();
         }, 'small'),
         j.status === 'queued' && btn(j.priority > 0 ? 'Normal' : 'Run next', async () => {
@@ -2429,25 +2431,25 @@ async function viewJobs(q) {
         }, 'small'),
         j.status === 'queued' && btn('Run now', async () => {
           await api('POST', `/api/jobs/${j.id}/run`);
-          toast(`Job #${j.id} started`, 'ok');
+          toast(t('Job #{id} started', { id: j.id }), 'ok');
           await route();
         }, 'small'),
         j.status === 'queued' && btn('Cancel', async () => {
           await api('POST', `/api/jobs/${j.id}/cancel`);
-          toast(`Job #${j.id} cancelled`, 'ok');
+          toast(t('Job #{id} cancelled', { id: j.id }), 'ok');
           await route();
         }, 'small'))] : []),
     ]), emptyState('No jobs.', status || project || search ? 'No job matches these filters.' : 'A job is created for each webhook, poll and manual run.',
       (status || project || search) && h('a', { href: `#/jobs${qs({ manage: manage ? '1' : '' })}` }, 'Reset filters')))
     : tab === 'events' ? eventRows(d.items, true)
     : table([...(canSelect ? ['Select'] : []), 'Received', 'Project', 'Event', 'Outcome', 'HTTP', 'Reason', 'Delivery', 'From', 'Bytes', ...(manage && state.session.role === 'admin' ? [''] : [])], d.items.map((x) => [
-      ...(canSelect ? [x.has_payload && canManageProject(x.project_id) ? cbox(false, { class: 'sel', 'aria-label': `Select delivery ${x.id}`, 'data-id': x.id, 'data-project': x.project_id }) : ''] : []),
+      ...(canSelect ? [x.has_payload && canManageProject(x.project_id) ? cbox(false, { class: 'sel', 'aria-label': t('Select delivery {id}', { id: x.id }), 'data-id': x.id, 'data-project': x.project_id }) : ''] : []),
       when(x.received_at), x.project_slug, x.event, statusBadge(x.outcome), x.http_status, x.reason,
       h('code', null, x.delivery_id), x.ip, x.size,
       ...(manage && state.session.role === 'admin' ? [x.has_payload ? btn('Redeliver', async () => {
         if (!await dialog('Redeliver this webhook?', { body: t('It runs again through the current policy of {project}.', { project: x.project_slug }), ok: 'Redeliver' })) return;
         const r = await api('POST', `/api/deliveries/${x.id}/redeliver`);
-        toast(`Redelivered: ${r.status}${r.reason ? ` (${r.reason})` : ''}`, 'ok');
+        toast(t('Redelivered: {result}', { result: `${t(r.status)}${r.reason ? ` (${r.reason})` : ''}` }), 'ok');
         await route();
       }, 'small') : ''] : []),
     ]), 'No webhook deliveries yet. Add the webhook on the forge, then use its "redeliver" or ping button.');
@@ -2504,8 +2506,8 @@ function userWizard(roles, teams) {
   return wizard(steps, rv, {
     createLabel: 'Add user',
     onRefresh: () => {
-      hint.textContent = pass.value && pass.value.length < 8 ? `${8 - pass.value.length} more characters` : '';
-      roleInfo.textContent = ROLE_INFO[role.value] || '';
+      hint.textContent = pass.value && pass.value.length < 8 ? t('{n} more characters', { n: 8 - pass.value.length }) : '';
+      roleInfo.textContent = t(ROLE_INFO[role.value] || '');
     },
     submit: async () => {
       const name = user.value.trim();
@@ -2545,7 +2547,7 @@ async function viewUsers(q, [page]) {
   return h('div', null, usersHead('users', add), adding,
     table(['Username', 'Role', 'Created', ''], d.items.map((u) => [
       [u.username, u.username === d.me && [' ', badge('you', 'info')]],
-      u.username === d.me ? u.role : sel(d.roles, u.role, { 'aria-label': `Role of ${u.username}`, onchange: guard(async (e) => {
+      u.username === d.me ? u.role : sel(d.roles, u.role, { 'aria-label': t('Role of {user}', { user: u.username }), onchange: guard(async (e) => {
         await api('PUT', `/api/users/${u.id}`, { role: e.target.value });
         toast('Role updated', 'ok');
         await route();
@@ -2680,7 +2682,7 @@ async function viewChannels(q, [page]) {
       actions: [manage ? add : h('a', { class: 'btn', href: '#/channels/manage' }, 'Manage notification channels')] }),
     adding,
     table(['Name', 'Kind', 'Target', 'Events', 'Last result', ...(manage ? [''] : [])], d.items.map((c) => [
-      c.name + (c.enabled ? '' : ' (off)'), c.kind, c.target_hint, chips(c.events),
+      c.name + (c.enabled ? '' : t(' (off)')), c.kind, c.target_hint, chips(c.events),
       c.last_at ? [when(c.last_at), ' ', c.last_error ? badge(c.last_error, 'bad') : badge('ok', 'ok')] : 'never',
       ...(manage ? [h('span', null,
         btn('Test', async () => {
@@ -2747,13 +2749,13 @@ function channelWizard(d, projects) {
     createLabel: 'Add channel',
     onRefresh: () => {
       const i = info();
-      about.textContent = i.about || '';
-      targetLabel.textContent = i.target || 'Target';
-      target.placeholder = i.place || '';
-      targetHelp.textContent = i.help || '';
-      secretLabel.textContent = i.secret || '';
-      secretHelp.textContent = i.secretHelp || '';
-      if (!nameTouched) name.value = `${kind.value} · ${proj.value ? projects.find((p) => String(p.id) === proj.value)?.slug : 'all projects'}`;
+      about.textContent = t(i.about || '');
+      targetLabel.textContent = t(i.target || 'Target');
+      target.placeholder = t(i.place || '');
+      targetHelp.textContent = t(i.help || '');
+      secretLabel.textContent = t(i.secret || '');
+      secretHelp.textContent = t(i.secretHelp || '');
+      if (!nameTouched) name.value = `${kind.value} · ${proj.value ? projects.find((p) => String(p.id) === proj.value)?.slug : t('all projects')}`;
     },
     submit: async () => {
       await api('POST', '/api/channels', {
@@ -2779,7 +2781,7 @@ async function viewAudit(q, [page]) {
         if (!await dialog('Run cleanup now?', { body: 'Finished data older than the retention settings is deleted. This cannot be undone.', ok: 'Delete old data', danger: true })) return;
         const { removed } = await api('POST', '/api/maintenance/cleanup');
         const parts = Object.entries(removed).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`);
-        toast(parts.length ? `Removed ${parts.join(', ')}` : 'Nothing to remove', 'ok');
+        toast(parts.length ? t('Removed {what}', { what: parts.join(', ') }) : 'Nothing to remove', 'ok');
         await route();
       }, 'danger'));
   }
@@ -2859,7 +2861,7 @@ setInterval(() => { if (!state.queueKey || live?.readyState !== 1) refreshPage()
   try {
     state.session = await api('GET', '/api/session');
   } catch (e) {
-    main.replaceChildren(h('p', { class: 'error' }, `Cannot reach the server: ${e.message}`));
+    main.replaceChildren(h('p', { class: 'error' }, t('Cannot reach the server: {error}', { error: e.message })));
     return;
   }
   if (state.session.authenticated && !state.session.setup_required) showApp();
