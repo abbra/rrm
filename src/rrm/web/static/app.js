@@ -2238,7 +2238,7 @@ async function viewJob(q, [id]) {
     h('p', null, statusBadge(j.status), ` project ${j.project_slug} · attempts ${j.attempts} · created `, when(j.created_at),
       j.finished_at ? [' · finished ', when(j.finished_at)] : ''),
     j.error && h('p', { class: 'error' }, j.error),
-    j.outbox.length > 0 && h('p', null, 'Results: ', j.outbox.map((o) => h('a', { href: '#/queue' }, `#${o.id} ${o.kind} (${o.status}) `))),
+    j.outbox.length > 0 && h('p', null, 'Results: ', j.outbox.map((o) => h('a', { href: `#/queue?status=all&item=${o.id}` }, `#${o.id} ${o.kind} (${o.status}) `))),
     h('h2', null, 'Log'),
     j.logs.length ? h('pre', { class: 'joblog' }, j.logs.map((l) => `${l.ts} ${l.level.padEnd(7)} ${l.msg}`).join('\n'))
       : h('p', { class: 'muted' }, 'No log lines were recorded for this job.'),
