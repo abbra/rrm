@@ -5,16 +5,56 @@ Usage: python deploy/demo_seed.py DATA_DIR [--history-only | --more]   (then: rr
 --more adds jobs, events, deliveries, audit entries and more queue items (for looking at long lists).
 """
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
+from rrm.models import ReviewFinding, ReviewRecord, Submission
+from rrm.storage.sync import StoreBundle
 from rrm.web.db import WebDB
 from rrm.web.secretbox import load_box
+from rrm.web.worker import project_config
 
 root = Path(sys.argv[1])
 root.mkdir(parents=True, exist_ok=True)
 db = WebDB(root / "web.db", load_box(root))
 history_only = "--history-only" in sys.argv
 more_only = "--more" in sys.argv
+
+PAGER_DIFF = """\
+diff --git a/widgets/pager.py b/widgets/pager.py
+--- a/widgets/pager.py
++++ b/widgets/pager.py
+@@ -12,9 +12,11 @@ class Pager:
+         self.total = total
+         self.size = size
+ 
+     def last_page(self):
+-        return self.total // self.size
++        return (self.total - 1) // self.size
+ 
+     def page(self, number):
++        if number > self.last_page():
++            raise IndexError(number)
+         start = number * self.size
+         return self.items[start:start + self.size]
+"""
+
+
+def pager_review(pid: int) -> dict:
+    """Store a review with two findings and its diff in the project's memory; returns the queue item's detail."""
+    sub = Submission("demo-pr-7", "github_pr", "Fix off-by-one in pager", "sam", "sam@example.org", "2026-01-01T00:00:00+00:00",
+                     PAGER_DIFF, files_changed=["widgets/pager.py"])
+    findings = [ReviewFinding(f"demo-finding-{line}", sub.submission_id, "demo-review-7", severity, category, category, "widgets/pager.py", line, message, suggestion)
+                for severity, category, line, message, suggestion in [
+                    ("high", "correctness", 16, "When total is 0, last_page() returns -1, so page(0) raises IndexError instead of returning an empty page.",
+                     "Return max(0, (self.total - 1) // self.size)."),
+                    ("medium", "testing", 19, "No test covers a total of 0, or a total that is an exact multiple of the page size.",
+                     "Add tests for totals of 0, size and size + 1.")]]
+    review = ReviewRecord("demo-review-7", sub.submission_id, sub.created_at, "demo", "context",
+                          "The boundary fix is right, but an empty list now fails. One case to handle and one test to add.", "request_changes", findings)
+    with StoreBundle(project_config(root, db.get_project(pid))) as bundle:
+        bundle.reviews.save_review(sub, review)
+    return {"summary": review.summary, "review_id": review.review_id, "findings": [asdict(f) for f in findings]}
 
 
 def history(pid: int) -> None:
@@ -100,8 +140,8 @@ db.add_outbox(pid, None, "issue_triage", "43", title="Add dark mode", url="https
               detail={"summary": "New issue: Add dark mode", "reasoning": "No similar issues.", "candidates": []})
 db.add_outbox(pid, None, "pr_review", "7", title="Fix off-by-one in pager", url="https://github.com/acme/widgets/pull/7",
               verdict="request_changes", confidence=0.7,
-              body="**Review summary**\n\nThe fix is right, but `last_page()` still overflows when `total == 0`. Please add a test.",
-              detail={"summary": "Pager fix with one remaining edge case"})
+              body="**Review summary**\n\nThe fix is right, but `page(0)` now fails when `total == 0`. Please add a test.",
+              detail=pager_review(pid))
 for n, (ev, out) in enumerate([("pull_request", "queued"), ("issues", "queued"), ("ping", "ignored"), ("push", "ignored")], 1):
     db.log_delivery(pid, f"demo-{n}", ev, out, 200, "", "127.0.0.1", 100)
 history(pid)
