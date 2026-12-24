@@ -702,6 +702,7 @@ def test_add_user_and_channel_wizards(web: Harness, chrome: CDP) -> None:  # noq
     set_(".panel.add input[type=password]", secrets.token_urlsafe(24))
     chrome.eval(f"{submit}.click()")
     chrome.wait_for(f"{step}.querySelector('h2').textContent === 'Access'")
+    assert chrome.eval("document.querySelector('.panel.add select').value") == "member"
     set_(".panel.add select", "approver", "change")
     assert chrome.eval(f"{step}.innerText.includes('approve, drop')")
     chrome.eval(f"{submit}.click()")

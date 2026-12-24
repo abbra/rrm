@@ -384,7 +384,7 @@ These pages are for global administrators.
 
 ### Users and teams
 
-**Users & teams → Add user…** creates an account with a password and a role. Choose **member** for someone who should see only certain projects, then give them a role there. Project administrators can also [invite people](#look-after-a-project). With single sign-on or a directory, accounts appear at the first sign-in. The last administrator cannot be demoted or deleted.
+**Users & teams → Add user…** creates an account with a password and a role. The role starts as **member**, which sees only projects where you give it a role; choose **viewer** or higher for someone who should see all projects. Project administrators can also [invite people](#look-after-a-project). With single sign-on or a directory, accounts appear at the first sign-in. The last administrator cannot be demoted or deleted.
 
 A **team** gives its members a role on all of the team's projects. Choose the team in each project's settings. A team can limit the number of projects and the daily model tokens. Deleting a team keeps its projects.
 
