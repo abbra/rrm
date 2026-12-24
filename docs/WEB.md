@@ -227,7 +227,7 @@ Enabling two-factor shows ten single-use recovery codes once (`xxxxxx-xxxxxx`). 
 
 ### Diff in the queue
 
-A PR review item has a collapsible "Diff" section showing the diff the review was written against (from the project's review memory, first 300,000 characters), coloured by added/removed lines. It is loaded on demand from `GET /api/outbox/<id>/diff`.
+A PR review item has a **Diff** tab showing the diff the review was written against (from the project's review memory, first 300,000 characters), coloured by added/removed lines. It is loaded on demand from `GET /api/outbox/<id>/diff`.
 
 ### Queue shortcuts and bulk labels
 
@@ -473,7 +473,7 @@ Under Security, "Desktop notification…" asks the browser for permission and, o
 
 ## Findings inline on the diff
 
-In a PR review's detail the "Diff" section shows each finding as a note directly under the line it points at (new-file side; the same lines that inline forge comments can target). Findings without a file or line, or outside the diff, appear only in the findings table. Rendering is client-side from the stored findings and diff.
+In a PR review's detail the **Diff** tab shows each finding as a note directly under the line it points at (new-file side; the same lines that inline forge comments can target). Findings without a file or line, or outside the diff, appear only in the **Findings** tab. Rendering is client-side from the stored findings and diff.
 
 ## Accessibility
 
@@ -611,7 +611,7 @@ Administrators can open **Manage needinfo** to select requests and access remind
 
 ## New project wizard
 
-`#/projects/new` is a four-step wizard (repository, what it does, model, connect). Each step shows only what the earlier answers make relevant: the host only for self-hosted forges, name and slug (filled from the repository) once a repository is named, the GitHub App fields after choosing an app, a confidence threshold for automatic publishing, or assignment, approvals and SLA when people decide, model, URL and key only for a real provider. The last step summarises the choices and shows the webhook URL, secret and the forge's setup instructions. All other options are in project settings, where existing projects are edited.
+`#/projects/new` is a five-step wizard (project, pull requests, what it does, model, connect), with a needinfo step before the model for Bugzilla. Each step shows only what the earlier answers make relevant: the host only for self-hosted forges, name and slug (filled from the repository) once a repository is named, the GitHub App fields after choosing an app, a confidence threshold for automatic publishing, or assignment, approvals and SLA when people decide, model, URL and key only for a real provider. The last step summarises the choices and shows the webhook URL, secret and the forge's setup instructions. All other options are in project settings, where existing projects are edited.
 
 ## Adding users and channels
 
