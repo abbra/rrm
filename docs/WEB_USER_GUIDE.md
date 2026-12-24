@@ -290,9 +290,9 @@ Open the project and choose **Settings**.
 | Always have a person look at some files | **Publishing → Always require approval for paths** |
 | Skip bots, labels or drafts | **What to process → Ignore authors**, **Ignore labels**, **Skip draft PRs** |
 | Not review documentation changes | **What to process → Skip PRs touching only these paths** |
-| Get fewer, more important findings | **Review → Minimum severity** |
-| Stop one kind of finding | **Review → Ignored finding patterns**, or **Suppress dismissed patterns after** |
-| Teach the reviewer our house rules | **Review → Review guidelines** and **Per-path rules** |
+| Get fewer, more important findings | **Findings and verdicts → Minimum severity** |
+| Stop one kind of finding | **Findings and verdicts → Ignored finding patterns**, or **Suppress dismissed patterns after** |
+| Teach the reviewer our house rules | **Findings and verdicts → Review guidelines** and **Per-path rules** |
 | Limit model spending | **Publishing → Daily LLM calls**, **tokens** or **spend limit** |
 | Need two people to approve | **Publishing → Approvals required** |
 | Share work between reviewers | **Publishing → Assign new results to** |
@@ -312,11 +312,11 @@ Automatic publishing is off by default. With it on, some results still wait for 
 
 ### Verdicts
 
-By default rrm may comment or request changes, but not approve. Change **Review → Allowed verdicts** to allow more. A verdict that is not allowed is posted as a comment.
+By default rrm may comment or request changes, but not approve. Change **Findings and verdicts → Allowed verdicts** to allow more. A verdict that is not allowed is posted as a comment.
 
 ### Reviews
 
-These are in the **Review** group.
+These are in the groups **Review context** (what the model reads), **Findings and verdicts**, **Review comments** and **Reviewers and labels**.
 
 | Setting | Effect |
 |---|---|
