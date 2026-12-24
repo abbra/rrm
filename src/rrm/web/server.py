@@ -112,6 +112,9 @@ class Stream:
                     h.wfile.flush()
                     idle = 0
                 seen = now
+        except sqlite3.ProgrammingError:  # shutdown closed the database while this stream was waiting for a change
+            if not self.closing.is_set():
+                raise
         finally:
             self.release()
 
