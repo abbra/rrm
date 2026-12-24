@@ -263,9 +263,9 @@ def test_new_project_wizard_places_issues_and_pull_requests_on_different_forges(
     set_("select", "other", "change")  # the first select of this step: where pull requests are
     chrome.wait_for(f"{step}.querySelector(\"input[placeholder='owner/name or group/project']\") !== null && !{step}.querySelector(\"input[placeholder='owner/name or group/project']\").closest('[hidden]')")
     set_("input[placeholder='owner/name or group/project']", "freeipa/freeipa")
-    for _ in range(4):
+    for title in ("What it does", "Model", "Connect"):
         chrome.eval(nxt)
-    chrome.wait_for(f"{step}.querySelector('h2').textContent === 'Connect'")
+        chrome.wait_for(f"{step}.querySelector('h2').textContent === '{title}'")
     assert chrome.eval(f"{step}.innerText.includes('Issue forge URL')")
     chrome.eval(nxt)
     chrome.wait_for("location.hash.startsWith('#/projects/') && location.hash !== '#/projects/new'")
@@ -722,7 +722,7 @@ def test_add_user_and_channel_wizards(web: Harness, chrome: CDP) -> None:  # noq
     chrome.eval(f"{submit}.click()")
     chrome.wait_for(f"{step}.querySelector('h2').textContent === 'When'")
     chrome.eval(f"{submit}.click()")
-    chrome.wait_for("document.body.innerText.includes('webhook')")
+    chrome.wait_for("document.querySelector('form.wizard') === null && document.querySelector('main').innerText.includes('webhook')")
     ch = web.req("GET", "/api/channels")[1]["items"]
     assert [(c["kind"], c["events"]) for c in ch] == [("webhook", ["outbox_pending"])]
 
