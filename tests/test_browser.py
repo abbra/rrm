@@ -572,13 +572,16 @@ def test_project_settings_protect_unsaved_changes(web: Harness, chrome: CDP) -> 
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/projects/{p['id']}/settings")
     chrome.eval("location.reload()")
-    chrome.wait_for("document.querySelector('form.wizard') !== null")
-    field = "document.querySelector('form.wizard input[type=text]')"
+    chrome.wait_for("document.querySelector('form.settings') !== null")
+    field = "document.querySelector('form.settings input[type=text]')"
+    status = "document.querySelector('.savebar [role=status]').textContent"
+    assert chrome.eval(status) == "No unsaved changes"
     original = chrome.eval(f"{field}.value")
     set_name = lambda value: chrome.eval(f"(() => {{ const e = {field}; e.value = {json.dumps(value)}; e.dispatchEvent(new Event('input', {{bubbles: true}})); }})()")  # noqa: E731
     beforeunload = "() => { const e = new Event('beforeunload', {cancelable: true}); dispatchEvent(e); return e.defaultPrevented; }"
     assert not chrome.eval(f"({beforeunload})()")
     set_name("Unsaved")
+    assert chrome.eval(status) == "Unsaved changes"
     assert chrome.eval(f"({beforeunload})()")
     chrome.eval("window.prompts = []; window.confirm = m => { window.prompts.push(m); return false; }; window.historyLength = history.length")
     chrome.eval(f"document.querySelector('a[href=\"#/projects/{p['id']}/administration\"]').click()")
@@ -595,9 +598,9 @@ def test_project_settings_protect_unsaved_changes(web: Harness, chrome: CDP) -> 
     assert chrome.eval("window.prompts.length") == 1
 
     chrome.eval(f"location.hash = '#/projects/{p['id']}/settings'")
-    chrome.wait_for("document.querySelector('form.wizard') !== null")
+    chrome.wait_for("document.querySelector('form.settings') !== null")
     set_name("Saved")
-    chrome.eval("document.querySelector('form.wizard button[type=submit]').click()")
+    chrome.eval("document.querySelector('form.settings button[type=submit]').click()")
     chrome.wait_for("document.querySelector('main h1')?.textContent === 'Saved'")
     assert web.req("GET", f"/api/projects/{p['id']}")[1]["name"] == "Saved"
     assert not chrome.eval(f"({beforeunload})()")
@@ -619,18 +622,18 @@ def test_cancelled_settings_navigation_preserves_forward_history(web: Harness, c
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/projects/{p['id']}/settings")
     chrome.eval("location.reload()")
-    chrome.wait_for("document.querySelector('form.wizard') !== null")
+    chrome.wait_for("document.querySelector('form.settings') !== null")
     if not chrome.eval("Number.isInteger(window.navigation?.currentEntry?.index)"):
         pytest.skip("browser does not expose navigation entry indices")
     chrome.eval(f"document.querySelector('a[href=\"#/projects/{p['id']}/administration\"]').click()")
     chrome.wait_for(tab_is("Administration"))
     chrome.eval("history.back()")
-    chrome.wait_for("document.querySelector('form.wizard') !== null")
-    chrome.eval("(() => { const e = document.querySelector('form.wizard input[type=text]'); e.value = 'Unsaved'; e.dispatchEvent(new Event('input', {bubbles: true})); })()")
+    chrome.wait_for("document.querySelector('form.settings') !== null")
+    chrome.eval("(() => { const e = document.querySelector('form.settings input[type=text]'); e.value = 'Unsaved'; e.dispatchEvent(new Event('input', {bubbles: true})); })()")
     chrome.eval("window.prompts = 0; window.confirm = () => { window.prompts++; return false; }")
     chrome.eval("history.forward()")
     chrome.wait_for(f"window.prompts === 1 && location.hash === '#/projects/{p['id']}/settings'")
-    assert chrome.eval("document.querySelector('form.wizard input[type=text]').value") == "Unsaved"
+    assert chrome.eval("document.querySelector('form.settings input[type=text]').value") == "Unsaved"
     chrome.eval("window.confirm = () => true")
     chrome.eval("history.forward()")
     chrome.wait_for(tab_is("Administration"))
@@ -803,13 +806,13 @@ def test_project_controls_follow_project_roles(web: Harness, chrome: CDP) -> Non
     assert not chrome.eval("document.querySelector('main a[href$=\"/settings\"]')")
     assert not chrome.eval("document.querySelector('main').innerText.includes('Look for new work')")
     visit(f"projects/{other['id']}/settings", "document.querySelector('main').innerText.includes('You do not have permission')")
-    assert not chrome.eval("document.querySelector('form.wizard')")
+    assert not chrome.eval("document.querySelector('form.settings')")
     assert not chrome.eval("document.querySelector('main .page-head .tabs')")
 
     visit(f"projects/{p['id']}", "document.querySelector('main a[href$=\"/settings\"]') !== null")
     assert chrome.eval("document.querySelector('main').innerText.includes('Look for new work')")
     chrome.eval("document.querySelector('main a[href$=\"/settings\"]').click()")
-    chrome.wait_for("document.querySelector('form.wizard') !== null")
+    chrome.wait_for("document.querySelector('form.settings') !== null")
     chrome.eval("document.querySelector('main a[href$=\"/administration\"]').click()")
     chrome.wait_for("document.querySelector('main').innerText.includes('Redeliver ALL webhooks')")
     assert not chrome.eval("document.querySelector('main').innerText.includes('Delete project')")
@@ -829,13 +832,13 @@ def test_project_use_and_settings_are_separate(web: Harness, chrome: CDP) -> Non
     assert chrome.eval("document.querySelector('main').innerText.includes('Look for new work')")
     assert not chrome.eval("document.querySelector('main').innerText.includes('Delete project')")
     chrome.eval("document.querySelector('main a[href$=\"/settings\"]').click()")
-    chrome.wait_for("document.querySelector('form.wizard') !== null")
+    chrome.wait_for("document.querySelector('form.settings') !== null")
     assert not chrome.eval("document.querySelector('main').innerText.includes('Delete project')")
     assert not chrome.eval("document.querySelector('main').innerText.includes('Look for new work')")
     chrome.eval("document.querySelector('main a[href$=\"/administration\"]').click()")
     chrome.wait_for("document.querySelector('main').innerText.includes('Redeliver ALL webhooks')")
     assert chrome.eval("document.querySelector('main').innerText.includes('Delete project')")
-    assert not chrome.eval("document.querySelector('form.wizard')")
+    assert not chrome.eval("document.querySelector('form.settings')")
     assert not chrome.eval("document.querySelector('main').innerText.includes('Look for new work')")
     chrome.eval(f"document.querySelector('main a[href=\"#/projects/{p['id']}\"]').click()")
     chrome.wait_for("document.querySelector('main').innerText.includes('Look for new work')")
@@ -913,13 +916,12 @@ def test_team_and_project_edit_wizards(web: Harness, chrome: CDP) -> None:  # no
     chrome.wait_for("!document.body.innerText.includes('admin (approver)')")
     assert web.req("GET", "/api/teams")[1]["items"][0]["members"] == []
 
-    # project edit: every step is open at once, nothing else changes when one field is saved
+    # project edit: every section is reachable at once, nothing else changes when one field is saved
     before = web.req("GET", f"/api/projects/{p['id']}")[1]
-    go(f"projects/{p['id']}/settings", "document.querySelector('form.wizard') !== null")
-    assert chrome.eval("[...document.querySelectorAll('.stepper li')].map((l) => l.innerText).join()") == "Project,Pull requests,Behaviour,Model,Webhook"
-    assert chrome.eval("document.querySelectorAll('.stepper a').length") == 4  # all but the current step are links
-    set_("form.wizard input[type=text]", "Renamed")
-    chrome.eval(f"{submit}.click()")
+    go(f"projects/{p['id']}/settings", "document.querySelector('form.settings') !== null")
+    assert chrome.eval("[...document.querySelectorAll('.sections li:not([hidden])')].map((l) => l.innerText).join()") == "Project,Pull requests,Behaviour,Model,Webhook"
+    set_("form.settings input[type=text]", "Renamed")
+    chrome.eval("document.querySelector('form.settings button[type=submit]').click()")
     chrome.wait_for("document.querySelector('main h1').textContent === 'Renamed'")
     after = web.req("GET", f"/api/projects/{p['id']}")[1]
     assert after["name"] == "Renamed" and {**after, "name": ""} == {**before, "name": ""}
@@ -1243,12 +1245,12 @@ def test_bugzilla_product_picker_replaces_an_invalid_product(web: Harness, chrom
         p = web.req("POST", "/api/projects", {"slug": "bz", "forge": "bugzilla", "repo": "samba-bugzilla", "host": server.url})[1]
         chrome.call("Page.navigate", url=f"{web.base}/#/projects/{p['id']}/settings")
         chrome.eval("location.reload()")
-        chrome.wait_for("document.querySelector('form.wizard') !== null")
-        chrome.eval("[...document.querySelectorAll('.wizard button')].find(b => b.textContent.includes('load products')).click()")
+        chrome.wait_for("document.querySelector('form.settings') !== null")
+        chrome.eval("[...document.querySelectorAll('.settings button')].find(b => b.textContent.includes('load products')).click()")
         chrome.wait_for("document.querySelector('main').innerText.includes('was not found')")
-        save = "document.querySelector('form.wizard button[type=submit]')"
+        save = "document.querySelector('form.settings button[type=submit]')"
         assert chrome.eval(f"{save}.disabled")
-        chrome.eval("(() => { const s = document.querySelector('.wizard option[value=\"Samba 4.1 and newer\"]').parentElement;"
+        chrome.eval("(() => { const s = document.querySelector('.settings option[value=\"Samba 4.1 and newer\"]').parentElement;"
                     "s.selectedIndex = 1; s.dispatchEvent(new Event('input', {bubbles:true})); })()")
         chrome.eval(f"{save}.click()")
         chrome.wait_for("document.querySelector('#toasts').innerText.includes('Project saved')")
@@ -1257,28 +1259,28 @@ def test_bugzilla_product_picker_replaces_an_invalid_product(web: Harness, chrom
         server.srv.shutdown()
 
 
-def test_edit_wizard_shows_the_needinfo_step_for_bugzilla_projects(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_settings_show_the_needinfo_section_for_bugzilla_projects(web: Harness, chrome: CDP) -> None:  # noqa: F811
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     bz = web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": "https://bugzilla.example.org"})[1]
     gh = web.req("POST", "/api/projects", {"slug": "gh", "name": "GH", "forge": "github", "repo": "o/r"})[1]
-    steps = "[...document.querySelectorAll('.stepper li')].map((l) => l.innerText).join()"
+    steps = "[...document.querySelectorAll('.sections li:not([hidden])')].map((l) => l.innerText).join()"
     chrome.call("Page.navigate", url=f"{web.base}/#/projects/{gh['id']}/settings")
     chrome.eval("location.reload()")
-    chrome.wait_for("document.querySelector('form.wizard') !== null")
+    chrome.wait_for("document.querySelector('form.settings') !== null")
     assert "Needinfo" not in chrome.eval(steps)
     chrome.call("Page.navigate", url=f"{web.base}/#/projects/{bz['id']}/settings")
     chrome.eval("location.reload()")
-    chrome.wait_for("document.querySelector('form.wizard') !== null")
+    chrome.wait_for("document.querySelector('form.settings') !== null")
     assert chrome.eval(steps) == "Project,Pull requests,Behaviour,Needinfo,Model,Webhook"
     assert chrome.eval("document.querySelector('main').innerText.includes('Bugzilla API key')")
     assert not chrome.eval("document.querySelector('main').innerText.includes('Triage one bug')")
-    chrome.eval("[...document.querySelectorAll('.stepper a')].find((a) => a.textContent === 'Needinfo').click()")
+    chrome.eval("[...document.querySelectorAll('.sections button')].find((a) => a.textContent === 'Needinfo').click()")
     chrome.wait_for("document.querySelector('.wizard-step:not([hidden]) h2').textContent === 'Needinfo'")
     chrome.eval("(() => { const b = [...document.querySelectorAll('.wizard-step:not([hidden]) input[type=checkbox]')][0]; b.click(); })()")
-    chrome.eval("document.querySelector('form.wizard button[type=submit]').click()")
+    chrome.eval("document.querySelector('form.settings button[type=submit]').click()")
     for _ in range(40):
         if web.req("GET", f"/api/projects/{bz['id']}")[1]["policy"]["needinfo_flag"]:
             break
