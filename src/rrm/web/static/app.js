@@ -47,6 +47,7 @@ function toast(msg, kind = 'info') {
 const guard = (fn) => async (e) => {
   e.preventDefault();
   const btn = e.submitter || (e.currentTarget instanceof HTMLButtonElement ? e.currentTarget : null);
+  const focused = btn && document.activeElement === btn;
   if (btn) btn.disabled = true;
   try {
     await fn(e);
@@ -54,6 +55,8 @@ const guard = (fn) => async (e) => {
     if (!err.reported) toast(err.message, 'error');
   } finally {
     if (btn) btn.disabled = false;
+    // a disabled button loses the focus, also while a dialog it opened is showing
+    if (focused && btn.isConnected && document.activeElement === document.body) btn.focus();
   }
 };
 
