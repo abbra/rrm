@@ -296,6 +296,7 @@ class App:
         r("DELETE", r"/api/projects/(\d+)/invites/(\d+)", self.invite_revoke)
         r("POST", "/api/invite", self.invite_info, auth=False)
         r("POST", "/api/invite/accept", self.invite_accept, auth=False)
+        r("POST", "/api/invite/join", self.invite_join)
         r("GET", "/api/presets", lambda c: {"items": self.db.list_presets() if c.user["role"] != "member" or "admin" in self.db.member_roles(c.user["id"]).values() else []})
         r("GET", "/api/presets/export", self.preset_export)
         r("POST", "/api/presets/import", self.preset_import)
@@ -1609,6 +1610,19 @@ class App:
         self.db.audit(name, "invite_accept", f"{self._project(str(invite['project_id']))['slug']} {invite['role']} #{invite['id']} from {invite['creator']} ({c.ip})")
         return self._login_response(c, {"id": uid, "username": name})
 
+    def invite_join(self, c: "Request") -> dict[str, Any]:
+        """{"token"}: give the signed-in account the invitation's project role."""
+        self._session_only(c)
+        invite = self._invite(c)
+        try:
+            self.db.join_invite(invite, c.user)
+        except LookupError:
+            raise ApiError(404, "this invitation is invalid, expired or already used") from None
+        except ValueError as exc:
+            raise ApiError(409, str(exc)) from None
+        self.db.audit(c.user["username"], "invite_join", f"{self._project(str(invite['project_id']))['slug']} {invite['role']} #{invite['id']} from {invite['creator']} ({c.ip})")
+        return {"ok": True}
+
     def scoped_ok(self, c: "Request", need: str) -> bool:
         """A project role can lift the global one, except for deleting a project and creating one."""
         if c.method == "DELETE" and re.fullmatch(r"/api/projects/\d+", c.path):
@@ -2200,7 +2214,7 @@ def _is_admin(c: "Request") -> bool:
 
 def required_role(method: str, path: str) -> str:
     """Least role allowed to call this endpoint: viewers read, approvers also decide on the outbox, admins do the rest."""
-    if path in ("/api/session", "/api/password", "/api/logout") or path.startswith("/api/me/"):
+    if path in ("/api/session", "/api/password", "/api/logout", "/api/invite/join") or path.startswith("/api/me/"):
         return "member"  # everyone manages their own account
     if path.startswith(("/api/audit", "/api/channels", "/api/needinfo/export", "/api/needinfo/remind", "/api/needinfo/drop", "/api/needinfo/close", "/api/needinfo/reassign", "/api/needinfo/message", "/api/needinfo/snooze", "/api/needinfo/note")):
         return "admin"

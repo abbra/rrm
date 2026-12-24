@@ -1038,6 +1038,27 @@ class WebDB:
     def revoke_invite(self, project_id: int, invite_id: int) -> bool:
         return bool(self.x("DELETE FROM invites WHERE id = ? AND project_id = ?", (invite_id, project_id)).rowcount)
 
+    def _use_invite(self, invite: dict[str, Any]) -> None:
+        """Count one use inside the caller's transaction."""
+        if not self.conn.execute("UPDATE invites SET uses = uses + 1 WHERE id = ? AND uses < max_uses AND expires_at > ?",
+                                 (invite["id"], now_iso())).rowcount:
+            raise LookupError("invitation used up")
+
+    def join_invite(self, invite: dict[str, Any], user: dict[str, Any]) -> None:
+        """Give an existing account the invitation's project role. An invitation that would add nothing is not used up."""
+        with self._lock:
+            have = max((user["role"], self.member_roles(user["id"]).get(invite["project_id"], "member")), key=ACCOUNT_ROLES.index)
+            if ACCOUNT_ROLES.index(have) >= ACCOUNT_ROLES.index(invite["role"]):
+                raise ValueError("you already have this access to the project")
+            try:
+                self._use_invite(invite)
+                self.conn.execute("INSERT INTO project_members(project_id, user_id, role) VALUES (?,?,?) "
+                                  "ON CONFLICT(project_id, user_id) DO UPDATE SET role=excluded.role", (invite["project_id"], user["id"], invite["role"]))
+                self.conn.commit()
+            except BaseException:
+                self.conn.rollback()
+                raise
+
     def accept_invite(self, invite: dict[str, Any], username: str, password: str) -> int:
         """Create a member account with the invitation's project role. Use count, account and role are saved together or not at all."""
         username = username.strip()
@@ -1049,9 +1070,7 @@ class WebDB:
         pw_hash = hash_password(password)
         with self._lock:
             try:
-                if not self.conn.execute("UPDATE invites SET uses = uses + 1 WHERE id = ? AND uses < max_uses AND expires_at > ?",
-                                         (invite["id"], now_iso())).rowcount:
-                    raise LookupError("invitation used up")
+                self._use_invite(invite)
                 if self.conn.execute("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (username,)).fetchone():
                     raise ValueError(f"user {username!r} already exists")
                 uid = self.conn.execute("INSERT INTO users(username, pw_hash, created_at, role) VALUES (?,?,?,'member')",

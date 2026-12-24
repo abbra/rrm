@@ -43,7 +43,7 @@ Words used in the app:
 
 Use your username and password. Your server may also offer **Sign in with a passkey** or **Sign in with single sign-on**. Company directory (LDAP) users sign in on the normal form. If you use two-factor authentication, enter the code from your app, or one of your recovery codes, in the **Authentication code** field.
 
-If someone sent you an invitation link, open it and choose a username and password. You are signed in at once, with the project and role from the invitation.
+If someone sent you an invitation link, open it and choose a username and password. You are signed in at once, with the project and role from the invitation. If you already have an account, or your server offers single sign-on, choose to sign in instead, then select **Join project**.
 
 Ten failed sign-ins within five minutes lock the account name and your address for a while.
 
@@ -368,7 +368,7 @@ Project administrators find these on the **Administration** tab.
 - **Test connection** checks the saved server, repository and credentials.
 - **Redeliver webhooks** runs stored webhook requests again, for example after you enabled reviews. You see how many before anything runs. Prefer *failed*, *ignored* or a date range; **Redeliver ALL webhooks** also repeats work that is already done.
 - **Project roles** gives someone a role on this project only.
-- **Invitations** creates a sign-up link for this project. Choose the role, how many people can use it and how long it is valid. The link is shown once. New accounts see only the projects they have a role on. **Revoke** stops a link; accounts already created stay. A link also stops working when its creator is no longer an administrator of the project. A link for several people lets one person create several accounts, so avoid it for approvers if results need more than one approval.
+- **Invitations** creates a link for joining this project. Choose the role, how many people can use it and how long it is valid. The link is shown once. People with an account sign in and join; others create an account that sees only the projects it has a role on. Accounts that single sign-on or a directory creates get the server's default role instead, which may see all projects. **Revoke** stops a link; people who already used it keep their access. A link also stops working when its creator is no longer an administrator of the project. A link for several people lets one person create several accounts, so avoid it for approvers if results need more than one approval.
 - **LLM usage** shows calls, tokens and cost.
 - **Duplicate threshold tuning** suggests a threshold from your past decisions. It needs at least ten.
 - **Policy backtest** shows what a changed setting would have done to past results. Nothing is saved.

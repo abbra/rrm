@@ -370,6 +370,7 @@ Pull requests and issues can live on different forges: `forge`, `repo`, `host` a
 | `POST /api/needinfo/<action>` | `{items: [{project_id, ref}]}`, at most 200, plus: `reassign` `{who}`, `message` `{message}`, `snooze` `{days}`, `note` `{note}`. Also `remind`, `close`, `drop`, `notes/delete` |
 | `GET /api/needinfo/notes?items=<project_id>:<ref>,…` | Audit notes; `/notes/export` and `/api/needinfo/export` return CSV |
 | `POST /api/invite`, `/api/invite/accept` | No sign-in needed. `{token}` shows the project and role; `{token, username, password}` creates the account |
+| `POST /api/invite/join` | `{token}` gives the signed-in account the project role. 409 if it already has that access; the invitation is then not used up. Not available to API tokens |
 | `GET /api/stats/feedback`, `/trends?days=`, `/process?days=` | Analytics |
 | `GET /api/audit/export?format=csv\|json` | `q`, `since`, `until`; at most 100,000 rows |
 | `GET /api/audit/feed?after=<id>&limit=<n>` | Oldest first. Continue with `after=<next>` to read each entry once; `action` filters |

@@ -256,9 +256,13 @@ const go = (route, params) => {
 
 // ---------------------------------------------------------------- shell: auth + router
 const inviteToken = () => location.hash.match(/^#\/invite\/([\w-]+)$/)?.[1];
+const INVITE_KEY = 'rrm-invite';  // the invitation to return to after signing in; survives the trip to a single sign-on page
+const badInvite = () => [h('h1', null, 'This invitation does not work'),
+  h('p', null, 'It is invalid, expired or already used. Ask the person who sent it for a new one.')];
 function showInvite(token) {
+  sessionStorage.removeItem(INVITE_KEY);
   const box = h('div', { class: 'panel login' }, h('p', { class: 'muted' }, 'Loading…'));
-  const signIn = h('p', null, h('a', { href: '#/' }, 'Sign in with an existing account'));
+  const remember = () => sessionStorage.setItem(INVITE_KEY, token);
   const paint = (invite) => {
     const user = inp('text', '', { required: true, autocomplete: 'username', maxlength: '64' });
     const pass = inp('password', '', { required: true, autocomplete: 'new-password', minlength: '8' });
@@ -270,12 +274,33 @@ function showInvite(token) {
         history.replaceState(null, '', '#/projects');  // the used invitation does not stay in the address bar
         showApp();
       }) }, field('Username', user), field('Password', pass, 'At least 8 characters.'),
-      h('button', { type: 'submit', class: 'btn primary' }, 'Create account')), signIn);
+      h('button', { type: 'submit', class: 'btn primary' }, 'Create account')),
+      h('p', null, h('a', { href: '#/', onclick: remember }, 'Sign in with an existing account')),
+      state.session.oidc ? h('p', null, h('a', { class: 'btn', href: '/api/oidc/login', onclick: remember }, 'Sign in with single sign-on')) : '');
     user.focus();
   };
   main.replaceChildren(box);
-  api('POST', '/api/invite', { token }).then(paint).catch(() => box.replaceChildren(h('h1', null, 'This invitation does not work'),
-    h('p', null, 'It is invalid, expired or already used. Ask the person who sent it for a new one.'), signIn));
+  api('POST', '/api/invite', { token }).then(paint).catch(() => box.replaceChildren(...badInvite(),
+    h('p', null, h('a', { href: '#/' }, 'Sign in with an existing account'))));
+}
+
+// The same link opened by someone who is signed in: they confirm, so a link alone never changes an account.
+async function viewInvite(q, [token]) {
+  let invite;
+  try {
+    invite = await api('POST', '/api/invite', { token });
+  } catch {
+    return h('div', { class: 'panel login' }, badInvite());
+  }
+  return h('div', { class: 'panel login' }, h('h1', null, 'Join a project'),
+    h('p', null, t('You are invited to the project {project} as {role}.', { project: invite.project, role: invite.role })),
+    h('p', { class: 'muted' }, t('Signed in as {user} ({role}).', { user: state.session.username, role: state.session.role })),
+    btn('Join project', async () => {
+      await api('POST', '/api/invite/join', { token });
+      state.session = await api('GET', '/api/session');
+      history.replaceState(null, '', '#/projects');
+      route();
+    }, 'primary'));
 }
 
 function showAuth() {
@@ -391,20 +416,19 @@ function showApp() {
   nav.querySelector('[data-r="audit"]').hidden = !admin;
   nav.querySelector('[data-r="channels"]').hidden = !admin;
   nav.querySelector('[data-r="users"]').hidden = !admin;
-  if (location.hash.length > 2) route();
+  const invite = sessionStorage.getItem(INVITE_KEY);
+  sessionStorage.removeItem(INVITE_KEY);
+  if (invite) location.hash = `#/invite/${invite}`;
+  else if (location.hash.length > 2) route();
   else location.hash = '#/dashboard';
 }
 
-const ROUTES = { dashboard: viewDashboard, workflow: viewWorkflow, needinfo: viewNeedinfo, queue: viewQueue, projects: viewProjects, jobs: viewJobs, job: viewJob, users: viewUsers, account: viewAccount, audit: viewAudit, channels: viewChannels };
+const ROUTES = { dashboard: viewDashboard, workflow: viewWorkflow, needinfo: viewNeedinfo, queue: viewQueue, projects: viewProjects, jobs: viewJobs, job: viewJob, users: viewUsers, account: viewAccount, audit: viewAudit, channels: viewChannels, invite: viewInvite };
 
 async function route(silent = false) {
   if (!state.session.authenticated) {
     if (!silent && (inviteToken() || !main.querySelector('form.login'))) showAuth();  // an invitation link was opened or left
     return;
-  }
-  if (inviteToken()) {
-    toast('You are already signed in. Sign out first to create an account with this invitation, or ask for a role under your username.', 'error');
-    history.replaceState(null, '', '#/dashboard');
   }
   closeDialog();
   if (!silent) document.getElementById('usermenu').hidePopover();
@@ -425,7 +449,8 @@ async function route(silent = false) {
     const node = await ROUTES[key](new URLSearchParams(query), args);
     if (token !== renderToken) return;
     main.replaceChildren(node);
-    document.title = `${key === 'account' ? document.getElementById('account').textContent : nav.querySelector(`[data-r="${key === 'job' ? 'jobs' : key}"]`).textContent} · RRM`;
+    const named = key === 'account' ? document.getElementById('account') : key === 'invite' ? node.querySelector('h1') : nav.querySelector(`[data-r="${key === 'job' ? 'jobs' : key}"]`);
+    document.title = `${named.textContent} · RRM`;
     if (!silent) main.focus({ preventScroll: true });  // screen readers announce the new page
   } catch (e) {
     if (token === renderToken) main.replaceChildren(h('p', { class: 'error' }, t('Failed to load: {error}', { error: e.message })));
@@ -2312,7 +2337,7 @@ function invitesPanel(id) {
     out.replaceChildren(
       table(['Role', 'Used', 'Created by', 'Expires', ''], m.items.map((x) => [x.role, `${x.uses} / ${x.max_uses}`, h('span', null, document.createTextNode(x.creator)), when(x.expires_at),
         btn('Revoke', async () => {
-          if (!await dialog('Revoke this invitation?', { body: 'Its link stops working. Accounts already created with it stay.', ok: 'Revoke invitation', danger: true })) return;
+          if (!await dialog('Revoke this invitation?', { body: 'Its link stops working. People who already used it keep their access.', ok: 'Revoke invitation', danger: true })) return;
           paint(await api('DELETE', `/api/projects/${id}/invites/${x.id}`));
           link.replaceChildren();
         }, 'danger small')]), 'No open invitations.'),
@@ -2327,7 +2352,7 @@ function invitesPanel(id) {
   };
   api('GET', `/api/projects/${id}/invites`).then(paint).catch(() => out.replaceChildren(h('p', { class: 'error' }, 'Could not load invitations.')));
   return h('section', { class: 'panel' }, h('h2', null, 'Invitations'),
-    h('p', { class: 'muted' }, 'Anyone with the link can create an account with this role. The account sees only the projects it has a role on.'), out, link);
+    h('p', { class: 'muted' }, 'Anyone with the link can join this project with this role. An account created from the link sees only the projects it has a role on.'), out, link);
 }
 
 function usagePanel(id) {
