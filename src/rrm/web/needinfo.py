@@ -21,11 +21,15 @@ def open_requests(db: WebDB, project: dict[str, Any], ref: str = "") -> list[dic
     return out
 
 
-def build(db: WebDB, project_id: int | None = None, who: str = "", state: str = "", limit: int = 500) -> dict[str, Any]:
-    """Open requests, optionally of one project or reporter (substring); `counts` ignore the stage filter so it can be changed."""
+def build(db: WebDB, project_id: int | None = None, who: str = "", state: str = "", limit: int = 500,
+          visible: list[int] | None = None) -> dict[str, Any]:
+    """Open requests, optionally of one project or reporter (substring); `counts` ignore the stage filter so it can be changed.
+    `visible` limits the projects to those the user may see."""
     now = datetime.now(timezone.utc)
     items: list[dict[str, Any]] = []
     for p in db.q("SELECT id FROM projects" + (" WHERE id=?" if project_id else "") + " ORDER BY name", (project_id,) if project_id else ()):
+        if visible is not None and p["id"] not in visible:
+            continue
         project = db.get_project(p["id"])
         reqs = open_requests(db, project)
         if not reqs:

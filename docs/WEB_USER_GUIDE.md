@@ -65,7 +65,8 @@ Pages update by themselves while they are open.
 
 | Role | You can |
 |---|---|
-| **viewer** | Look at projects, results and jobs |
+| **member** | See only the projects you have a role on |
+| **viewer** | Look at all projects, results and jobs |
 | **approver** | Also approve, drop, edit and assign results |
 | **admin** | Do everything, including projects, users and notifications |
 
@@ -380,7 +381,7 @@ These pages are for global administrators.
 
 ### Users and teams
 
-**Users & teams → Add user…** creates an account with a password and a role. With single sign-on or a directory, accounts appear at the first sign-in. The last administrator cannot be demoted or deleted.
+**Users & teams → Add user…** creates an account with a password and a role. Choose **member** for someone who should see only certain projects, then give them a role there. With single sign-on or a directory, accounts appear at the first sign-in. The last administrator cannot be demoted or deleted.
 
 A **team** gives its members a role on all of the team's projects. Choose the team in each project's settings. A team can limit the number of projects and the daily model tokens. Deleting a team keeps its projects.
 

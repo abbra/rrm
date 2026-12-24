@@ -27,6 +27,7 @@ OUTBOX_STATUSES = ("pending", "approved", "publishing", "published", "dropped", 
 DELIVERY_KEEP = 500
 MAX_ATTEMPTS = 3
 ROLES = ('viewer', 'approver', 'admin')  # ascending privilege
+ACCOUNT_ROLES = ('member', *ROLES)  # an account's own role; a member sees only the projects it has a role on
 
 
 def same_forge(slot: dict[str, Any], forge: str, host: str) -> bool:
@@ -327,8 +328,8 @@ class WebDB:
 
     def create_user(self, username: str, password: str, role: str = "admin") -> int:
         username = username.strip()
-        if role not in ROLES:
-            raise ValueError(f"role must be one of {', '.join(ROLES)}")
+        if role not in ACCOUNT_ROLES:
+            raise ValueError(f"role must be one of {', '.join(ACCOUNT_ROLES)}")
         if not username or len(username) > 64:
             raise ValueError("username must be 1-64 characters")
         if len(password) < 8:
@@ -410,8 +411,8 @@ class WebDB:
         self.x("DELETE FROM users WHERE id = ?", (user_id,))
 
     def set_role(self, user_id: int, role: str) -> None:
-        if role not in ROLES:
-            raise ValueError(f"role must be one of {', '.join(ROLES)}")
+        if role not in ACCOUNT_ROLES:
+            raise ValueError(f"role must be one of {', '.join(ACCOUNT_ROLES)}")
         if role != "admin" and self._last_admin(user_id):
             raise ValueError("cannot demote the last admin")
         self.x("UPDATE users SET role = ? WHERE id = ?", (role, user_id))

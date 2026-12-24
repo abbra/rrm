@@ -264,7 +264,7 @@ A forge token, webhook secret or LLM key can be a reference: `env:NAME` or `file
 
 ## Sign-in and provisioning
 
-Roles are `viewer`, `approver` and `admin`; see [what they allow](WEB_USER_GUIDE.md#what-your-role-allows). An external sign-in never takes over an existing local account with the same name.
+Roles are `member`, `viewer`, `approver` and `admin` (the OpenID Connect and LDAP options take the last three); see [what they allow](WEB_USER_GUIDE.md#what-your-role-allows). An external sign-in never takes over an existing local account with the same name.
 
 ### OpenID Connect
 
@@ -323,7 +323,8 @@ curl -H "Authorization: Bearer $RRM_TOKEN" https://rrm.example.org/api/outbox?st
 - A token has its owner's rights, including project roles. It cannot manage the account itself (`/api/me/*`).
 - With a session cookie instead, every write needs the header `X-Requested-With: rrm`.
 - `GET` needs viewer, `/api/outbox*` writes need approver, everything else needs admin. The audit log, channels and needinfo actions are for global admins, also for reading; the plain needinfo list is open to viewers.
-- A project role lifts the global one for that project, except for creating and deleting projects. Reading is not restricted by project.
+- A project role lifts the global one for that project, except for creating and deleting projects.
+- Everyone from viewer up can read all projects. A `member` reads only projects it has a role on: lists are filtered, and everything else is refused. A new endpoint that spans projects is closed to members until it filters with `_scope()` or `_visible()` and is listed in `App.MEMBER_LISTS`.
 
 ### Review queue
 

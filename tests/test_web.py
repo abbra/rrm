@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import http.server
 import json
+import re
 import threading
 import time
 import logging
@@ -4617,3 +4618,58 @@ def test_project_admin_cannot_send_server_credentials_elsewhere(web: Harness) ->
     assert web.req("PUT", own, {"llm": {"provider": "openai", "api_key": "own"}})[0] == 200
     assert web.req("PUT", own, {"host": evil, "token": "own", "github_app": {}})[0] == 200
     assert web.req("PUT", own, {"host": evil, "name": "Demo"})[0] == 200  # unchanged address
+
+
+def test_member_sees_only_their_projects(web: Harness) -> None:
+    mine = make_project(web)
+    hidden = web.req("POST", "/api/projects", {"slug": "hidden", "name": "Hidden", "forge": "github", "repo": "acme/hidden"})[1]
+    for proj, d in ((mine, "d1"), (hidden, "d2")):
+        web.hook(proj, "pull_request", pr_payload(), d)
+        web.hook(proj, "ping", {}, d + "p")
+    web.drain()
+    for name, proj in (("Ours", mine), ("Secret team", hidden)):
+        tid = web.db.x("INSERT INTO teams(name) VALUES (?)", (name,)).lastrowid
+        web.db.x("UPDATE projects SET team_id=? WHERE id=?", (tid, proj["id"]))
+    rows = {t: web.db.one(f"SELECT id FROM {t} WHERE project_id=?", (hidden["id"],))["id"] for t in ("outbox", "jobs", "deliveries")}
+    before = web.req("GET", "/api/dashboard")[1]
+    _login_as(web, "ann", "member")
+    web.db.set_member(mine["id"], "ann", "admin")
+    # every readable endpoint: refused, or without a trace of the other project
+    seen = set()
+    for method, pattern, _fn, auth in web.app.routes:
+        path = pattern.pattern[1:-1]
+        if method != "GET" or not auth or "(" in path or path == "/api/stream":
+            continue
+        req = urllib.request.Request(web.base + path, headers={"Cookie": web.cookie})
+        try:
+            text = urllib.request.urlopen(req).read().decode()
+        except urllib.error.HTTPError as e:
+            assert e.code == 403, path
+            continue
+        seen.add(path)
+        assert "hidden" not in text.lower() and "Secret team" not in text, path
+    assert web.app.MEMBER_LISTS - {"/api/stream"} <= seen and "/api/audit" not in seen and "/api/channels" not in seen
+    after = web.req("GET", "/api/dashboard")[1]
+    assert before["projects"] == 2 and after["projects"] == 1 and after["outbox_pending"] == before["outbox_pending"] - 1
+    for path in ("/api/outbox?status=all&counts=1", "/api/jobs", "/api/events", "/api/deliveries"):
+        both = web.req("GET", path)[1]
+        assert both["total"] > 0 and {i["project_id"] for i in both["items"]} == {mine["id"]}, path
+        assert web.req("GET", f"{path}{'&' if '?' in path else '?'}project_id={hidden['id']}")[1]["total"] == 0, path
+    assert web.req("GET", "/api/outbox?status=all&counts=1")[1]["counts"]["total"] == 1
+    trends = json.dumps(web.req("GET", f"/api/stats/trends?project_id={hidden['id']}")[1]["series"])
+    assert not re.search("[1-9]", trends)
+    for path in (f"/api/projects/{hidden['id']}", f"/api/projects/{hidden['id']}/members", f"/api/projects/{hidden['id']}/memory",
+                 f"/api/outbox/{rows['outbox']}", f"/api/outbox/{rows['outbox']}/diff", f"/api/jobs/{rows['jobs']}"):
+        assert web.req("GET", path)[0] == 403, path
+    for path, body in ((f"/api/outbox/{rows['outbox']}/approve", {}), (f"/api/deliveries/{rows['deliveries']}/redeliver", {}),
+                       ("/api/projects", {"slug": "n", "name": "N", "forge": "github", "repo": "a/n"})):
+        assert web.req("POST", path, body)[0] == 403, path
+    assert web.req("POST", "/api/outbox/bulk", {"ids": [rows["outbox"]], "action": "drop"})[1] == {"updated": 0}
+    # settings of the own project must not reach into others
+    own = f"/api/projects/{mine['id']}"
+    secret_team = web.db.one("SELECT id FROM teams WHERE name='Secret team'")["id"]
+    for body in ({"policy": {"cross_project_duplicates": ["hidden"]}}, {"team_id": secret_team}):
+        assert web.req("PUT", own, body)[0] == 403, body
+    assert web.req("PUT", own, {"policy": {"dry_run": True}})[0] == 200
+    web.db.remove_member(mine["id"], "ann")
+    assert web.req("GET", "/api/projects")[1]["items"] == [] and web.req("GET", "/api/dashboard")[1]["projects"] == 0

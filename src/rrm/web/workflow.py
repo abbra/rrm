@@ -5,7 +5,7 @@ import json
 import time
 from typing import Any
 
-from .db import ROLES, WebDB
+from .db import ACCOUNT_ROLES, WebDB
 
 
 def _iso_ago(hours: float) -> str:
@@ -41,6 +41,8 @@ def build(db: WebDB, user: dict[str, Any]) -> dict[str, Any]:
     projects: list[dict[str, Any]] = []
     needs: list[dict[str, Any]] = []
     for p in db.q("SELECT id FROM projects ORDER BY name"):
+        if user["role"] == "member" and p["id"] not in memberships:
+            continue
         proj = db.get_project(p["id"])
         policy = proj["policy"]
         pid = proj["id"]
@@ -50,7 +52,7 @@ def build(db: WebDB, user: dict[str, Any]) -> dict[str, Any]:
             "SELECT status, COUNT(*) n FROM outbox WHERE project_id=? AND status IN ('published','dropped') AND COALESCE(NULLIF(published_at,''), decided_at) >= ? GROUP BY status",
             (pid, since))}
         # the role this user has here decides whether unassigned work is theirs to pick up
-        can_decide = max(ROLES.index(user["role"]), ROLES.index(memberships.get(pid, "viewer"))) >= ROLES.index("approver")
+        can_decide = max(ACCOUNT_ROLES.index(user["role"]), ACCOUNT_ROLES.index(memberships.get(pid, "member"))) >= ACCOUNT_ROLES.index("approver")
         late = _iso_ago(policy["sla_hours"]) if policy["sla_hours"] else ""
         pend = {"mine": 0, "unassigned": 0, "others": 0, "overdue": 0, "escalated": 0}
         for o in db.q("SELECT id, kind, target_ref, target_title, status, assignee, created_at, detail_json, close FROM outbox "

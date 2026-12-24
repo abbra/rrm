@@ -11,7 +11,7 @@ import re
 import secrets
 from typing import Any
 
-from .db import ROLES, WebDB
+from .db import ACCOUNT_ROLES, WebDB
 
 USER = "urn:ietf:params:scim:schemas:core:2.0:User"
 LIST = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
@@ -44,8 +44,8 @@ def render(u: dict[str, Any], base: str) -> dict[str, Any]:
 def _role(body: dict[str, Any], default: str) -> str:
     roles = body.get("roles") or []
     value = (roles[0].get("value") if roles and isinstance(roles[0], dict) else None) or default
-    if value not in ROLES:
-        raise ScimError(400, f"role must be one of {', '.join(ROLES)}", "invalidValue")
+    if value not in ACCOUNT_ROLES:
+        raise ScimError(400, f"role must be one of {', '.join(ACCOUNT_ROLES)}", "invalidValue")
     return value
 
 
