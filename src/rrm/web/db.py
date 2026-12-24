@@ -131,6 +131,11 @@ CREATE TABLE IF NOT EXISTS project_members (
     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, role TEXT NOT NULL,
     PRIMARY KEY (project_id, user_id));
+CREATE TABLE IF NOT EXISTS invites (
+    id INTEGER PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    created_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, role TEXT NOT NULL,
+    max_uses INTEGER NOT NULL, uses INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, expires_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS teams (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, max_projects INTEGER NOT NULL DEFAULT 0,
     daily_llm_tokens INTEGER NOT NULL DEFAULT 0);
@@ -1001,6 +1006,62 @@ class WebDB:
     def remove_member(self, project_id: int, username: str) -> bool:
         return bool(self.x("DELETE FROM project_members WHERE project_id=? AND user_id=(SELECT id FROM users WHERE username=?)",
                            (project_id, username)).rowcount)
+
+    # ---- invites -----------------------------------------------------------------------
+    def create_invite(self, project_id: int, created_by: int, role: str, max_uses: int, days: int) -> str:
+        """The token of a new sign-up invitation; only its hash is stored."""
+        if role not in ROLES:
+            raise ValueError(f"role must be one of {', '.join(ROLES)}")
+        for name, v, top in (("max_uses", max_uses, 1000), ("days", days, 90)):
+            if not isinstance(v, int) or isinstance(v, bool) or not 1 <= v <= top:
+                raise ValueError(f"{name} must be a whole number from 1 to {top}")
+        token = secrets.token_urlsafe(32)
+        self.x("DELETE FROM invites WHERE uses >= max_uses OR expires_at <= ?", (now_iso(),))
+        expires = (datetime.now(timezone.utc) + timedelta(days=days)).replace(microsecond=0).isoformat()
+        self.x("INSERT INTO invites(token_hash, project_id, created_by, role, max_uses, created_at, expires_at) VALUES (?,?,?,?,?,?,?)",
+               (_token_hash(token), project_id, created_by, role, max_uses, now_iso(), expires))
+        return token
+
+    def _invites(self, where: str, value: Any) -> list[dict[str, Any]]:
+        """Invitations that still work: unexpired, uses left, and their creator still administers the project."""
+        rows = self.q("SELECT i.id, i.project_id, i.role, i.max_uses, i.uses, i.created_at, i.expires_at, i.created_by, u.username AS creator, "
+                      "u.role AS creator_role, p.name AS project FROM invites i JOIN users u ON u.id = i.created_by JOIN projects p ON p.id = i.project_id "
+                      f"WHERE {where} = ? AND i.uses < i.max_uses AND i.expires_at > ? AND u.active = 1 ORDER BY i.id", (value, now_iso()))
+        return [r for r in rows if "admin" in (r["creator_role"], self.member_roles(r["created_by"]).get(r["project_id"]))]
+
+    def invites(self, project_id: int) -> list[dict[str, Any]]:
+        return [{k: r[k] for k in ("id", "role", "max_uses", "uses", "created_at", "expires_at", "creator")} for r in self._invites("i.project_id", project_id)]
+
+    def invite(self, token: str) -> dict[str, Any] | None:
+        return next(iter(self._invites("i.token_hash", _token_hash(token))), None)
+
+    def revoke_invite(self, project_id: int, invite_id: int) -> bool:
+        return bool(self.x("DELETE FROM invites WHERE id = ? AND project_id = ?", (invite_id, project_id)).rowcount)
+
+    def accept_invite(self, invite: dict[str, Any], username: str, password: str) -> int:
+        """Create a member account with the invitation's project role. Use count, account and role are saved together or not at all."""
+        username = username.strip()
+        # Chosen by an outsider and shown next to approvals and in the audit log: no look-alikes and no names rrm itself uses there.
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}", username) or username.lower() in ("system", "worker", "webhook", "scim"):
+            raise ValueError("username must be 1-64 letters, digits or . _ @ + -, start with a letter or digit, and not be a reserved name")
+        if len(password) < 8:
+            raise ValueError("password must be at least 8 characters")
+        pw_hash = hash_password(password)
+        with self._lock:
+            try:
+                if not self.conn.execute("UPDATE invites SET uses = uses + 1 WHERE id = ? AND uses < max_uses AND expires_at > ?",
+                                         (invite["id"], now_iso())).rowcount:
+                    raise LookupError("invitation used up")
+                if self.conn.execute("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (username,)).fetchone():
+                    raise ValueError(f"user {username!r} already exists")
+                uid = self.conn.execute("INSERT INTO users(username, pw_hash, created_at, role) VALUES (?,?,?,'member')",
+                                        (username, pw_hash, now_iso())).lastrowid
+                self.conn.execute("INSERT INTO project_members(project_id, user_id, role) VALUES (?,?,?)", (invite["project_id"], uid, invite["role"]))
+                self.conn.commit()
+            except BaseException:
+                self.conn.rollback()
+                raise
+        return uid  # type: ignore[return-value]
 
     # ---- LLM usage ---------------------------------------------------------------------
     def usage_add(self, project_id: int, tokens_in: int, tokens_out: int, model: str = "") -> None:

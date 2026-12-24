@@ -4673,3 +4673,71 @@ def test_member_sees_only_their_projects(web: Harness) -> None:
     assert web.req("PUT", own, {"policy": {"dry_run": True}})[0] == 200
     web.db.remove_member(mine["id"], "ann")
     assert web.req("GET", "/api/projects")[1]["items"] == [] and web.req("GET", "/api/dashboard")[1]["projects"] == 0
+
+
+def _invite(web: Harness, pid: int, **body: Any) -> str:
+    s, r = web.req("POST", f"/api/projects/{pid}/invites", {"role": "viewer", **body})
+    assert s == 200, r
+    return r["token"]
+
+
+def _accept(web: Harness, token: str, name: str) -> tuple[int, dict[str, Any]]:
+    web.cookie = ""
+    return web.req("POST", "/api/invite/accept", {"token": token, "username": name, "password": web.password})
+
+
+def test_invite_signs_up_into_the_project_with_its_role(web: Harness) -> None:
+    p = make_project(web)
+    admin = web.cookie
+    once, many = _invite(web, p["id"], role="approver"), _invite(web, p["id"], max_uses=2)
+    assert once not in str(web.db.q("SELECT * FROM invites"))
+    web.cookie = ""
+    assert web.req("POST", "/api/invite", {"token": once}) == (200, {"project": "Demo", "role": "approver"})
+    # a refused sign-up does not use up the invitation
+    for name, password in (("ADMIN", web.password), ("worker", web.password), ("\u0430dmin", web.password), ("", web.password), ("ann", "short")):
+        assert web.req("POST", "/api/invite/accept", {"token": once, "username": name, "password": password})[0] == 400, name
+    assert _accept(web, once, "ann")[0] == 200
+    sess = web.req("GET", "/api/session")[1]
+    assert (sess["username"], sess["role"], sess["memberships"]) == ("ann", "member", {str(p["id"]): "approver"})
+    assert web.req("GET", f"/api/projects/{p['id']}/invites")[0] == 403  # approver
+    assert _accept(web, once, "bob")[0] == 404  # single use
+    assert [_accept(web, many, n)[0] for n in ("bob", "cid", "dan")] == [200, 200, 404]
+    assert web.db.one("SELECT 1 FROM users WHERE username='dan'") is None
+    web.cookie = admin
+    assert web.req("GET", f"/api/projects/{p['id']}/invites")[1]["items"] == []
+    for bad in ({"role": "member"}, {"role": None}, {"role": ["admin"]}, {"max_uses": 0}, {"max_uses": True}, {"days": 91}):
+        assert web.req("POST", f"/api/projects/{p['id']}/invites", {"role": "viewer", **bad})[0] == 400, bad
+
+
+def test_single_use_invite_admits_one_of_many_at_once(web: Harness) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    p = make_project(web)
+    invite = web.db.invite(_invite(web, p["id"]))
+
+    def sign_up(n: int) -> bool:
+        try:
+            return bool(web.db.accept_invite(invite, f"u{n}", web.password))
+        except LookupError:
+            return False
+    with ThreadPoolExecutor(8) as pool:
+        assert sum(pool.map(sign_up, range(8))) == 1
+    assert len(web.db.members(p["id"])) == 1
+
+
+def test_invite_ends_with_expiry_revocation_or_its_creators_role(web: Harness) -> None:
+    p = make_project(web)
+    other = web.req("POST", "/api/projects", {"slug": "other", "name": "Other", "forge": "github", "repo": "acme/other"})[1]
+    admin = web.cookie
+    old, revoked, lead = _invite(web, p["id"]), _invite(web, p["id"]), _invite(web, p["id"], role="admin")
+    ids = [i["id"] for i in web.req("GET", f"/api/projects/{p['id']}/invites")[1]["items"]]
+    web.db.x("UPDATE invites SET expires_at='2020-01-01T00:00:00+00:00' WHERE id=?", (ids[0],))
+    assert web.req("DELETE", f"/api/projects/{other['id']}/invites/{ids[1]}")[0] == 404  # not this project's
+    assert web.req("DELETE", f"/api/projects/{p['id']}/invites/{ids[1]}")[0] == 200
+    assert [_accept(web, x, "eve")[0] for x in (old, revoked)] == [404, 404]
+    assert _accept(web, lead, "lead")[0] == 200
+    assert web.req("POST", f"/api/projects/{other['id']}/invites", {"role": "viewer"})[0] == 403
+    theirs = _invite(web, p["id"], role="admin")
+    web.cookie = admin
+    assert web.req("DELETE", f"/api/projects/{p['id']}/members/lead")[0] == 200
+    assert _accept(web, theirs, "lead2")[0] == 404  # a removed administrator cannot come back through an old link

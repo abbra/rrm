@@ -291,6 +291,11 @@ class App:
         r("GET", r"/api/projects/(\d+)/usage", self.project_usage)
         r("GET", r"/api/projects/(\d+)/members", lambda c, pid: {"items": self.db.members(self._project(pid)["id"]), "roles": list(ROLES)})
         r("PUT", r"/api/projects/(\d+)/members", self.member_set)
+        r("GET", r"/api/projects/(\d+)/invites", self.invite_list)
+        r("POST", r"/api/projects/(\d+)/invites", self.invite_create)
+        r("DELETE", r"/api/projects/(\d+)/invites/(\d+)", self.invite_revoke)
+        r("POST", "/api/invite", self.invite_info, auth=False)
+        r("POST", "/api/invite/accept", self.invite_accept, auth=False)
         r("GET", "/api/presets", lambda c: {"items": self.db.list_presets() if c.user["role"] != "member" or "admin" in self.db.member_roles(c.user["id"]).values() else []})
         r("GET", "/api/presets/export", self.preset_export)
         r("POST", "/api/presets/import", self.preset_import)
@@ -1559,6 +1564,51 @@ class App:
         self.db.audit(c.user["username"], "member_remove", f"{p['slug']} {username}")
         return {"items": self.db.members(p["id"])}
 
+    def invite_list(self, c: "Request", pid: str) -> dict[str, Any]:
+        return {"items": self.db.invites(self._project(pid)["id"]), "roles": list(ROLES)}
+
+    def invite_create(self, c: "Request", pid: str) -> dict[str, Any]:
+        """{"role", "max_uses"?: 1, "days"?: 7}: a sign-up invitation for this project. The token is shown once."""
+        p, b = self._project(pid), c.json()
+        role, uses, days = b.get("role"), b.get("max_uses", 1), b.get("days", 7)
+        try:
+            token = self.db.create_invite(p["id"], c.user["id"], role, uses, days)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        self.db.audit(c.user["username"], "invite_create", f"{p['slug']} {role} uses={uses} days={days}")
+        return {"token": token, **self.invite_list(c, pid)}
+
+    def invite_revoke(self, c: "Request", pid: str, iid: str) -> dict[str, Any]:
+        p = self._project(pid)
+        if not self.db.revoke_invite(p["id"], int(iid)):
+            raise ApiError(404, "no such invitation")
+        self.db.audit(c.user["username"], "invite_revoke", f"{p['slug']} #{iid}")
+        return self.invite_list(c, pid)
+
+    def _invite(self, c: "Request") -> dict[str, Any]:
+        invite = self.db.invite(str(c.json().get("token", "")))
+        if not invite:
+            raise ApiError(404, "this invitation is invalid, expired or already used")
+        return invite
+
+    def invite_info(self, c: "Request") -> dict[str, Any]:
+        """{"token"}: the project and role an invitation gives. The token travels in the body, so it stays out of access logs."""
+        invite = self._invite(c)
+        return {"project": invite["project"], "role": invite["role"]}
+
+    def invite_accept(self, c: "Request") -> dict[str, Any]:
+        """{"token", "username", "password"}: create the account, give it the project role and sign it in."""
+        invite, b = self._invite(c), c.json()
+        name = str(b.get("username", "")).strip()
+        try:
+            uid = self.db.accept_invite(invite, name, str(b.get("password", "")))
+        except LookupError:
+            raise ApiError(404, "this invitation is invalid, expired or already used") from None
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        self.db.audit(name, "invite_accept", f"{self._project(str(invite['project_id']))['slug']} {invite['role']} #{invite['id']} from {invite['creator']} ({c.ip})")
+        return self._login_response(c, {"id": uid, "username": name})
+
     def scoped_ok(self, c: "Request", need: str) -> bool:
         """A project role can lift the global one, except for deleting a project and creating one."""
         if c.method == "DELETE" and re.fullmatch(r"/api/projects/\d+", c.path):
@@ -2153,6 +2203,8 @@ def required_role(method: str, path: str) -> str:
     if path in ("/api/session", "/api/password", "/api/logout") or path.startswith("/api/me/"):
         return "member"  # everyone manages their own account
     if path.startswith(("/api/audit", "/api/channels", "/api/needinfo/export", "/api/needinfo/remind", "/api/needinfo/drop", "/api/needinfo/close", "/api/needinfo/reassign", "/api/needinfo/message", "/api/needinfo/snooze", "/api/needinfo/note")):
+        return "admin"
+    if re.fullmatch(r"/api/projects/\d+/invites", path):
         return "admin"
     if method in ("GET", "HEAD"):
         return "viewer"

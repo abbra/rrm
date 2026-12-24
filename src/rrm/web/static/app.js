@@ -255,6 +255,29 @@ const go = (route, params) => {
 };
 
 // ---------------------------------------------------------------- shell: auth + router
+const inviteToken = () => location.hash.match(/^#\/invite\/([\w-]+)$/)?.[1];
+function showInvite(token) {
+  const box = h('div', { class: 'panel login' }, h('p', { class: 'muted' }, 'Loading…'));
+  const signIn = h('p', null, h('a', { href: '#/' }, 'Sign in with an existing account'));
+  const paint = (invite) => {
+    const user = inp('text', '', { required: true, autocomplete: 'username', maxlength: '64' });
+    const pass = inp('password', '', { required: true, autocomplete: 'new-password', minlength: '8' });
+    box.replaceChildren(h('h1', null, 'Create your account'),
+      h('p', null, t('You are invited to the project {project} as {role}.', { project: invite.project, role: invite.role })),
+      h('form', { onsubmit: guard(async () => {
+        await api('POST', '/api/invite/accept', { token, username: user.value.trim(), password: pass.value });
+        state.session = await api('GET', '/api/session');
+        history.replaceState(null, '', '#/projects');  // the used invitation does not stay in the address bar
+        showApp();
+      }) }, field('Username', user), field('Password', pass, 'At least 8 characters.'),
+      h('button', { type: 'submit', class: 'btn primary' }, 'Create account')), signIn);
+    user.focus();
+  };
+  main.replaceChildren(box);
+  api('POST', '/api/invite', { token }).then(paint).catch(() => box.replaceChildren(h('h1', null, 'This invitation does not work'),
+    h('p', null, 'It is invalid, expired or already used. Ask the person who sent it for a new one.'), signIn));
+}
+
 function showAuth() {
   ++renderToken;
   closeDialog();
@@ -270,6 +293,7 @@ function showAuth() {
   document.getElementById('usermenu').hidePopover();
   document.getElementById('menu').hidden = true;
   const setup = state.session.setup_required;
+  if (!setup && inviteToken()) return showInvite(inviteToken());
   const user = inp('text', '', { required: true, autocomplete: 'username' });
   const pass = inp('password', '', { required: true, autocomplete: setup ? 'new-password' : 'current-password' });
   const token = inp('text', '', { required: true, autocomplete: 'off', spellcheck: 'false' });
@@ -374,7 +398,14 @@ function showApp() {
 const ROUTES = { dashboard: viewDashboard, workflow: viewWorkflow, needinfo: viewNeedinfo, queue: viewQueue, projects: viewProjects, jobs: viewJobs, job: viewJob, users: viewUsers, account: viewAccount, audit: viewAudit, channels: viewChannels };
 
 async function route(silent = false) {
-  if (!state.session.authenticated) return;
+  if (!state.session.authenticated) {
+    if (!silent && (inviteToken() || !main.querySelector('form.login'))) showAuth();  // an invitation link was opened or left
+    return;
+  }
+  if (inviteToken()) {
+    toast('You are already signed in. Sign out first to create an account with this invitation, or ask for a role under your username.', 'error');
+    history.replaceState(null, '', '#/dashboard');
+  }
   closeDialog();
   if (!silent) document.getElementById('usermenu').hidePopover();
   const [path, query = ''] = location.hash.replace(/^#\/?/, '').split('?');
@@ -1930,7 +1961,7 @@ async function viewProject(id, page) {
       toast('Project deleted', 'ok');
       location.hash = '#/projects';
     }, 'danger');
-    return h('div', null, head, membersPanel(p.id), usagePanel(p.id), projectMaintenance(p), thresholdPanel(p.id), backtestPanel(p.id),
+    return h('div', null, head, membersPanel(p.id), invitesPanel(p.id), usagePanel(p.id), projectMaintenance(p), thresholdPanel(p.id), backtestPanel(p.id),
       h('section', { class: 'panel danger-zone' }, h('h2', null, 'Danger zone'),
         h('p', { class: 'muted' }, 'These actions cannot be undone.'),
         h('div', { class: 'row' }, erasePerson(p), state.session.role === 'admin' && del)));
@@ -2269,6 +2300,34 @@ function membersPanel(id) {
   };
   paint().catch(() => out.replaceChildren(h('p', { class: 'error' }, 'Could not load members.')));
   return h('section', { class: 'panel' }, h('h2', null, 'Project roles'), out);
+}
+
+function invitesPanel(id) {
+  const out = h('div');
+  const link = h('div');
+  const paint = (m) => {
+    const role = sel(m.roles, 'viewer');
+    const uses = inp('number', 1, { min: '1', max: '1000', required: true });
+    const days = sel([[1, '1 day'], [7, '7 days'], [30, '30 days'], [90, '90 days']], 7);
+    out.replaceChildren(
+      table(['Role', 'Used', 'Created by', 'Expires', ''], m.items.map((x) => [x.role, `${x.uses} / ${x.max_uses}`, h('span', null, document.createTextNode(x.creator)), when(x.expires_at),
+        btn('Revoke', async () => {
+          if (!await dialog('Revoke this invitation?', { body: 'Its link stops working. Accounts already created with it stay.', ok: 'Revoke invitation', danger: true })) return;
+          paint(await api('DELETE', `/api/projects/${id}/invites/${x.id}`));
+          link.replaceChildren();
+        }, 'danger small')]), 'No open invitations.'),
+      h('form', { class: 'form-row', onsubmit: guard(async () => {
+        const r = await api('POST', `/api/projects/${id}/invites`, { role: role.value, max_uses: Number(uses.value), days: Number(days.value) });
+        const url = `${(state.session.public_url || location.origin).replace(/\/+$/, '')}/#/invite/${r.token}`;
+        paint(r);
+        link.replaceChildren(h('p', null, 'Send this link to the people you invite; it is not shown again:'),
+          h('p', null, h('code', null, url), ' ', btn('Copy', () => copy(url), 'small')));
+      }) }, field('Project role', role), field('Number of people', uses), field('Valid for', days),
+      h('div', { class: 'field submit' }, h('button', { type: 'submit', class: 'btn' }, 'Create invitation'))));
+  };
+  api('GET', `/api/projects/${id}/invites`).then(paint).catch(() => out.replaceChildren(h('p', { class: 'error' }, 'Could not load invitations.')));
+  return h('section', { class: 'panel' }, h('h2', null, 'Invitations'),
+    h('p', { class: 'muted' }, 'Anyone with the link can create an account with this role. The account sees only the projects it has a role on.'), out, link);
 }
 
 function usagePanel(id) {
