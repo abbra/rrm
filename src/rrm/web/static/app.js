@@ -2538,7 +2538,7 @@ async function viewChannels(q, [page]) {
       ...(manage ? [h('span', null,
         btn('Test', async () => {
           const r = await api('POST', `/api/channels/${c.id}/test`);
-          toast(r.ok ? 'Sent' : r.error, r.ok ? 'ok' : 'err');
+          toast(r.ok ? 'Sent' : r.error, r.ok ? 'ok' : 'error');
           await route();
         }), ' ',
         btn('Delete', async () => {
