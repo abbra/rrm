@@ -619,7 +619,7 @@ Both open from an "Add user…" / "Add channel…" button (the latter under **No
 
 ## Teams and editing projects
 
-Project settings warn before discarding unsaved changes when navigating away, signing out, or leaving the page.
+Project settings list their sections at the side; **Save** stays visible, tells you when there are unsaved changes, and names the section that needs attention when something is missing. They warn before discarding unsaved changes when navigating away, signing out, or leaving the page.
 
 "Add team…" is a two-step form: name (quota and token budget appear only after ticking "Set limits"), then optional members with a role each. An existing project opens on **Project** with every applicable step reachable at once and Save always available. Fields appear only when they apply (host for self-hosted forges, GitHub App fields on request, model fields for a real provider).
 
