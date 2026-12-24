@@ -363,7 +363,7 @@ The dashboard shows daily bars for the last 30 days: webhook events, reviews, tr
 
 ## Localisation
 
-The UI picks its language from the browser (`en`, `de`, `fr`, `es`) and the "Language" selector in the header, which stores the choice in the browser. Translations live in `src/rrm/web/static/i18n.js`, keyed by the English text: an untranslated string stays English, so a catalogue can grow gradually. To add a language, add a catalogue and a `LANGS` entry. Fixed labels, headings, buttons and table headers are translated; sentences assembled from data, server error messages and the CLI stay English. The French and Spanish catalogues cover the same strings as German (checked by a test) but have not been reviewed by native speakers.
+The UI picks its language from the browser (`en`, `de`, `fr`, `es`) and the "Language" selector in the user menu, which stores the choice in the browser. Translations live in `src/rrm/web/static/i18n.js`, keyed by the English text: an untranslated string stays English, so a catalogue can grow gradually. To add a language, add a catalogue and a `LANGS` entry. A sentence with values in it is one entry with `{name}` placeholders, for example `{n} selected`. The whole interface is translated, including help texts, dialogs and the rules on the Workflow page. Server error messages, default comment texts posted to the forge, the CLI, and names used in the configuration (roles, verdicts, severities, modes such as `manual` and `auto`) stay English. All catalogues cover the same strings (checked by a test) but have not been reviewed by native speakers.
 
 ## Polling mode
 

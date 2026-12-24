@@ -2427,9 +2427,10 @@ def test_ui_translation_catalogue_falls_back_to_english(tmp_path: Path) -> None:
         "const store = {'rrm-lang': 'de'}; globalThis.localStorage = {getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = v; }};\n"
         "Object.defineProperty(globalThis, 'navigator', {value: {language: 'en-US'}, configurable: true});\n"
         f"const {{ t, currentLang }} = await import({json.dumps((static / 'i18n.js').as_uri())});\n"
-        "console.log(JSON.stringify([currentLang(), t('Dashboard'), t('No such string'), t('constructor'), t(7), t('{x} {n}', {n: 0})]));\n")
+        "console.log(JSON.stringify([currentLang(), t('Dashboard'), t('No such string'), t('constructor'), t(7),\n"
+        "  t('{n} of {total} updated', {n: 2, total: '{n} $&'}), t('{x} {n}', {n: 0})]));\n")
     out = subprocess.run(["node", str(script)], capture_output=True, text=True, check=True).stdout
-    assert json.loads(out) == ["de", "Übersicht", "No such string", "constructor", 7, "{x} 0"]
+    assert json.loads(out) == ["de", "Übersicht", "No such string", "constructor", 7, "2 von {n} $& aktualisiert", "{x} 0"]
 
 
 def test_every_ui_language_covers_the_same_strings(tmp_path: Path) -> None:
@@ -2454,6 +2455,44 @@ def test_every_ui_language_covers_the_same_strings(tmp_path: Path) -> None:
         body = src.split(f"\n  {lang}: {{")[1].split("\n  },")[0]
         keys[lang] = set(re.findall(r"'((?:[^'\\]|\\.)*)':", body))
     assert keys["de"] and keys["de"] == keys["fr"] == keys["es"]
+
+
+@pytest.mark.parametrize("lang", ["de", "fr", "es"])
+def test_translations_keep_placeholders_and_cover_the_strings_used(tmp_path: Path, lang: str) -> None:
+    import re
+    import shutil
+    import subprocess
+
+    from rrm.web.tuning import MIN_SAMPLES
+    from rrm.web.workflow import rules
+
+    if not shutil.which("node"):
+        pytest.skip("node not installed")
+    static = Path(__file__).parents[1] / "src" / "rrm" / "web" / "static"
+    base = normalize_policy({})
+    sentences = set()
+    for mode in ("manual", "auto", "auto_or_manual"):
+        for on in (True, False):
+            policy = {**base, "publish": {"pr_review": mode, "issue_triage": mode}, "review_prs": on, "triage_issues": on, "skip_draft_prs": on,
+                      "dry_run": on, "approvals_required": 2, "close_approvals_required": 3, "assign_to": ["ann"], "escalate_to": ["bob"],
+                      "escalate_after_hours": 4, "sla_hours": 5}
+            sentences.update(s for part in rules(policy).values() for s in part)
+    sentences.add(f"Needs at least {MIN_SAMPLES} reviewed triage results, with both duplicates and non-duplicates.")
+    sentences -= {"SLA 5 h"}  # the same in every language
+    literal = r"'((?:[^'\\]|\\.)*)'"
+    used = {re.sub(r"\\(.)", r"\1", k) for m in re.finditer(rf"\bt\((?:[^()']*\? )?{literal}(?: : {literal})?", (static / "app.js").read_text())
+            for k in m.groups() if k}
+    script = tmp_path / "t.mjs"
+    script.write_text(
+        f"globalThis.localStorage = {{getItem: () => '{lang}'}};\n"
+        "Object.defineProperty(globalThis, 'navigator', {value: {language: 'en-US'}, configurable: true});\n"
+        f"const {{ CATALOGS, tServer }} = await import({json.dumps((static / 'i18n.js').as_uri())});\n"
+        "const holes = (s) => (s.match(/\\{\\w+\\}/g) || []).sort().join();\n"
+        f"const c = CATALOGS['{lang}'];\n"
+        "console.log(JSON.stringify([Object.entries(c).filter(([k, v]) => holes(k) !== holes(v)).map(([k]) => k),\n"
+        f"  {json.dumps(sorted(used))}.filter((k) => !Object.hasOwn(c, k)), {json.dumps(sorted(sentences))}.filter((s) => tServer(s) === s)]));\n")
+    out = subprocess.run(["node", str(script)], capture_output=True, text=True, check=True).stdout
+    assert json.loads(out) == [[], [], []]
 
 
 def test_i18n_module_is_served(web: Harness) -> None:
