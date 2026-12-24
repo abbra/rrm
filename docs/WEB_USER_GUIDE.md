@@ -286,7 +286,7 @@ Open the project and choose **Settings**.
 | Publish some results without approval | **Publishing → PR reviews** or **Issue triage** to `auto` |
 | Always have a person look at some files | **Publishing → Always require approval for paths** |
 | Skip bots, labels or drafts | **What to process → Ignore authors**, **Ignore labels**, **Skip draft PRs** |
-| Not review documentation changes | **Publishing → Skip PRs touching only these paths** |
+| Not review documentation changes | **What to process → Skip PRs touching only these paths** |
 | Get fewer, more important findings | **Review → Minimum severity** |
 | Stop one kind of finding | **Review → Ignored finding patterns**, or **Suppress dismissed patterns after** |
 | Teach the reviewer our house rules | **Review → Review guidelines** and **Per-path rules** |
@@ -313,7 +313,7 @@ By default rrm may comment or request changes, but not approve. Change **Review 
 
 ### Reviews
 
-These are in the **Review** group, except **Suggested changes**, **Repository context**, **PR label rules** and **Learn from author replies**, which are under **Publishing**.
+These are in the **Review** group.
 
 | Setting | Effect |
 |---|---|

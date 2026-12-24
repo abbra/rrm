@@ -1177,6 +1177,7 @@ const POLICY_SECTIONS = [
     ['skip_draft_prs', 'bool', 'Skip draft PRs', 'Ignore draft / work-in-progress pull requests.'],
     ['ignore_authors', 'list', 'Ignore authors', 'Comma-separated logins whose PRs/issues are never processed (e.g. dependabot).'],
     ['ignore_labels', 'list', 'Ignore labels', 'Comma-separated labels; items carrying any of them are skipped.'],
+    ['skip_paths', 'list', 'Skip PRs touching only these paths', 'Comma-separated globs, e.g. docs/*, *.md. The PR is not reviewed when every changed file matches.'],
   ]],
   ['Review', [
     ['review_mode', 'enum:context,tools,hybrid', 'Review mode', 'context: memory is put in the prompt; tools: the model queries memory itself; hybrid: both.'],
@@ -1190,8 +1191,12 @@ const POLICY_SECTIONS = [
     ['ignore_patterns', 'list', 'Ignored finding patterns', 'Comma-separated pattern keys (e.g. missing-tests) that are never reported.'],
     ['suppress_after_dismissals', 'int', 'Suppress dismissed patterns after', 'Leave a finding pattern out of new reviews once admins dismissed it in this many earlier reviews (0 = never). Restoring a finding lowers the count.'],
     ['inline_comments', 'bool', 'Inline comments', 'Attach findings to the changed lines (GitHub, GitLab, Forgejo, Bitbucket). Findings outside the diff stay in the review text.'],
+    ['suggested_changes', 'bool', 'Suggested changes', 'Ask for one-click ```suggestion fixes on line comments (applied by GitHub and GitLab; Forgejo shows them as code).'],
     ['incremental_review', 'bool', 'Incremental re-review', 'After a push, review only the files whose diff changed since the last review and carry over earlier findings on the others. A `/rrm review` comment always reviews everything.'],
     ['review_commands', 'bool', '/rrm review command', 'A comment starting with /rrm review on a PR queues a fresh review (GitHub: members and collaborators only).'],
+    ['track_replies', 'bool', 'Learn from author replies', 'A comment by the pull request author that says fixed or won\'t fix updates the review memory (GitHub and Forgejo).'],
+    ['repo_context', 'bool', 'Repository context', 'Also show the model the changed files as they are at the PR head, and likely test files (REST forges only; costs extra API requests and tokens).'],
+    ['repo_context_bytes', 'int', 'Repository context size (characters)', 'Upper bound for the file text added to each review.'],
     ['ci_context', 'bool', 'CI context', 'Read the PR\'s CI results (REST forges): failing checks are given to the model and listed in the review, pending ones are noted.'],
     ['check_linked_issues', 'bool', 'Check linked issues', 'Flag "fixes #N" issues that are already closed or look unrelated to the PR (judged from the synced issues).'],
     ['require_linked_issue', 'bool', 'Require a linked issue', 'With the check on: flag PRs that link no issue.'],
@@ -1200,6 +1205,7 @@ const POLICY_SECTIONS = [
     ['pr_memory', 'bool', 'PR memory notes', 'Mention issues the PR closes ("fixes #N") and similar earlier PRs in the review.'],
     ['suggest_reviewers', 'int', 'Suggest reviewers (max, 0 = off)', 'Name up to this many past contributors who worked on the same topics in the review.'],
     ['assign_reviewers', 'bool', 'Request suggested reviewers', 'When a review is published, ask the suggested reviewers (see above) to review the PR. GitHub, GitLab and Forgejo only; a refusal is recorded but does not fail the publish.'],
+    ['pr_label_rules', 'list', 'PR label rules', 'Comma-separated rules label:glob|glob, e.g. area/docs:docs/*, area/auth:src/auth/*. A PR touching a matching file gets the label when its review is published (GitHub, GitLab, Forgejo).'],
     ['mail_reply_cc', 'list', 'Mail reply Cc', 'Addresses (e.g. the mailing list) that also receive the published review of a patch received by e-mail.'],
   ]],
   ['Publishing', [
@@ -1207,7 +1213,6 @@ const POLICY_SECTIONS = [
     ['publish.issue_triage', 'enum:manual,auto', 'Issue triage', 'manual: wait in the review queue for approval; auto: publish without approval.'],
     ['auto_publish_verdicts', 'verdicts', 'Auto-publish verdicts', 'With PR reviews on auto, only these verdicts publish automatically; the rest wait for approval.'],
     ['auto_publish_min_confidence', 'float', 'Auto-publish min confidence (0–1)', 'Below this model confidence an item always waits for approval.'],
-    ['skip_paths', 'list', 'Skip PRs touching only these paths', 'Comma-separated globs, e.g. docs/*, *.md. The PR is not reviewed when every changed file matches.'],
     ['manual_paths', 'list', 'Always require approval for paths', 'Comma-separated globs, e.g. security/*. A PR touching any of them is never auto-published.'],
     ['auto_close_min_confidence', 'float', 'Auto-close min confidence (0–1)', 'Duplicates that would also be closed need at least this confidence to publish automatically.'],
     ['digest', 'enum:off,daily,weekly', 'Digest', 'A summary of the queue, decisions, SLA breaches and LLM use, sent to channels subscribed to the digest event.'],
@@ -1216,12 +1221,7 @@ const POLICY_SECTIONS = [
     ['assign_to', 'list', 'Assign new results to', 'Usernames, one per line. Each new pending result goes to the one with the fewest pending items.'],
     ['escalate_to', 'list', 'Escalate to', 'Usernames, one per line. A result still pending after the time below goes to one of them (an escalated notification is raised).'],
     ['escalate_after_hours', 'int', 'Escalate after (hours)', '0: never.'],
-    ['track_replies', 'bool', 'Learn from author replies', 'A comment by the pull request author that says fixed or won\'t fix updates the review memory (GitHub and Forgejo).'],
     ['link_prs_to_issues', 'bool', 'Link related PRs on issues', 'A triaged issue gets a note naming reviewed pull requests that say they fix it or whose wording is close to it.'],
-    ['pr_label_rules', 'list', 'PR label rules', 'Comma-separated rules label:glob|glob, e.g. area/docs:docs/*, area/auth:src/auth/*. A PR touching a matching file gets the label when its review is published (GitHub, GitLab, Forgejo).'],
-    ['suggested_changes', 'bool', 'Suggested changes', 'Ask for one-click ```suggestion fixes on line comments (applied by GitHub and GitLab; Forgejo shows them as code).'],
-    ['repo_context', 'bool', 'Repository context', 'Also show the model the changed files as they are at the PR head, and likely test files (REST forges only; costs extra API requests and tokens).'],
-    ['repo_context_bytes', 'int', 'Repository context size (characters)', 'Upper bound for the file text added to each review.'],
     ['sla_hours', 'int', 'Decision SLA (hours)', 'A result still pending after this long raises an sla_breach notification, once. 0: off.'],
     ['daily_llm_calls', 'optint', 'Daily LLM calls', 'Calls per UTC day; then reviews and triage wait until midnight. Blank: unlimited.'],
     ['daily_llm_cost', 'optmoney', 'Daily LLM spend limit', 'Checked before each call, from the prices above. Blank: unlimited.'],
@@ -1388,7 +1388,7 @@ function policyEditor(policy) {
     const controls = fields.map((spec) => {
       const field = make(spec);
       if (['review_prs', 'review_on_update', 'skip_draft_prs', 'publish.pr_review', 'auto_publish_verdicts',
-        'skip_paths', 'manual_paths', 'track_replies', 'link_prs_to_issues'].includes(spec[0])) prOnly.push(field);
+        'skip_paths', 'manual_paths', 'link_prs_to_issues'].includes(spec[0])) prOnly.push(field);
       return field;
     });
     const group = h('details', { class: 'policy-section' }, h('summary', null, title), h('div', { class: 'fields' }, controls));
