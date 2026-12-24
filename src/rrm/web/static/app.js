@@ -117,6 +117,12 @@ const pageHead = (title, { desc, back, actions = [], tabs = [] } = {}) => h('hea
   tabs.length > 0 && h('div', { class: 'tabs' }, tabs.map(([href, label, current]) => h('a', { href, 'aria-current': current ? 'page' : null }, label))));
 // Why a list is empty, and what to do about it.
 const emptyState = (title, help, action) => h('div', { class: 'empty' }, h('strong', null, title), help && h('p', { class: 'muted' }, help), action);
+// A folded panel whose content is only built (and loaded) when it is first opened.
+const fold = (title, make) => {
+  const el = h('details', { class: 'panel fold', ontoggle: () => { if (el.open && el.children.length === 1) el.append(make()); } }, h('summary', null, title));
+  return el;
+};
+
 function when(iso) {
   if (!iso) return muted('—');
   const t = Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso.replace(' ', 'T')}Z`);
@@ -1873,8 +1879,8 @@ async function viewProject(id, page) {
         stat('Active jobs', p.counts.jobs_queued, `#/jobs?status=active&project=${p.id}`)),
       !p.worker_running && h('p', { class: 'injection' }, 'No local background worker is running. Jobs wait unless another worker processes them or an admin starts them with Run now in Manage jobs & deliveries.'),
       admin && projectActions(p, false));
-    if (p.forge !== 'bugzilla') root.append(releaseNotesPanel(p.id));
-    root.append(memoryPanel(p.id));
+    if (p.forge !== 'bugzilla') root.append(fold('Release notes draft', () => releaseNotes(p.id)));
+    root.append(fold('Review memory', () => memory(p.id)));
     return root;
   }
   if (!admin) return h('div', null, head, h('p', null, 'You do not have permission to manage this project.'));
@@ -2252,7 +2258,7 @@ function thresholdPanel(id) {
     h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Duplicate threshold tuning'), btn('Refresh', paint, 'small')), out);
 }
 
-function releaseNotesPanel(id) {
+function releaseNotes(id) {
   const days = inp('number', '14', { min: '1', max: '365', 'aria-label': 'Days' });
   const out = h('textarea', { rows: '10', readonly: '', 'aria-label': 'Release notes draft' });
   const run = guard(async () => {
@@ -2260,9 +2266,9 @@ function releaseNotesPanel(id) {
     out.value = r.count ? r.markdown : '';
     toast(r.count ? `${r.count} pull request(s)` : 'No published pull-request reviews in that period', r.count ? 'ok' : 'info');
   });
-  return h('section', { class: 'panel' }, h('h2', null, 'Release notes draft'),
+  return h('div', null,
     h('p', { class: 'muted' }, 'Pull requests whose reviews were published in the period, grouped by their first label. "Reviewed" stands in for "merged"; edit before use.'),
-    h('div', { class: 'row' }, h('label', null, 'Days ', days), btn('Draft', run, 'small'), btn('Copy', () => copy(out.value), 'small')), out);
+    h('div', { class: 'row' }, h('label', null, 'Days ', days), btn('Create draft', run), btn('Copy', () => copy(out.value))), out);
 }
 
 function backtestPanel(id) {
@@ -2282,7 +2288,7 @@ function backtestPanel(id) {
     patch, h('div', { class: 'row' }, btn('Replay', run, 'small')), out);
 }
 
-function memoryPanel(id) {
+function memory(id) {
   const out = h('div');
   const q = h('input', { type: 'search', placeholder: 'Search synced issues', 'aria-label': 'Search synced issues' });
   q.addEventListener('keydown', (e) => { if (e.key === 'Enter') paint().catch(() => {}); });
@@ -2302,8 +2308,7 @@ function memoryPanel(id) {
         x.name, x.email, x.total_submissions, x.total_findings, chips(x.expertise)]), 'No contributors recorded.'));
   };
   paint().catch(() => out.replaceChildren(h('p', { class: 'error' }, 'Could not load memory.')));
-  return h('section', { class: 'panel' },
-    h('div', { class: 'row' }, h('h2', { class: 'grow' }, 'Memory'), btn('Refresh', paint, 'small')), out);
+  return out;
 }
 
 // ---------------------------------------------------------------- jobs & events
