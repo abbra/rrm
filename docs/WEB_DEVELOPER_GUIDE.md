@@ -602,6 +602,7 @@ Stored per project as `policy`. Defaults and validation are in `src/rrm/web/poli
 - Session cookies are HttpOnly and SameSite=Strict. Writes need the CSRF header or an API token.
 - Ten failed sign-ins in five minutes lock the address and the account name.
 - API tokens and recovery codes are stored only as hashes.
+- Project administrators who are not global administrators cannot use `env:` or `file:` references, and must enter credentials when they change a forge or model address. Otherwise the server's own would be sent there.
 - Administrative actions are in the audit log.
 
 **Secrets**

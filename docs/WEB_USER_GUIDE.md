@@ -356,6 +356,8 @@ Under **Settings → Model**, choose the provider, model and key. A preset fills
 - **Second-opinion model**: keeps only findings that two models agree on. Doubles the cost.
 - **Prices**: enter the price per million tokens to see what the project spends and to limit it.
 
+If you administer only this project, changing the forge server or the model address also needs a token or key for the new one.
+
 ## Look after a project
 
 Project administrators find these on the **Administration** tab.

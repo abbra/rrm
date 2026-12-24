@@ -4596,3 +4596,24 @@ def test_presets_export_and_import_between_servers(web: Harness) -> None:
 def test_ldap_role_map_option_takes_group_dns():
     from rrm.web.ldapauth import parse_role_map
     assert parse_role_map("cn=admins,ou=g,dc=x=admin;cn=devs,ou=g,dc=x=approver;") == {"cn=admins,ou=g,dc=x": "admin", "cn=devs,ou=g,dc=x": "approver"}
+
+
+def test_project_admin_cannot_send_server_credentials_elsewhere(web: Harness) -> None:
+    p = make_project(web)
+    own, evil = f"/api/projects/{p['id']}", "https://evil.example"
+    app = {"app_id": "1", "installation_id": "2", "private_key": "-----BEGIN RSA PRIVATE KEY-----"}
+    assert web.req("PUT", own, {"github_app": app})[0] == 200
+    _login_as(web, "lead", "viewer")
+    web.db.set_member(p["id"], "lead", "admin")
+    for body in ({"token": "env:HOME"}, {"llm": {"api_key": "file:/etc/passwd"}}, {"webhook_secret": "env:HOME"},
+                 {"host": evil}, {"host": evil, "token": " "}, {"forge": "gitlab"}, {"tracker": {"forge": "forgejo", "repo": "a/b", "host": evil}},
+                 {"llm": {"provider": "openai", "base_url": evil}}, {"host": evil, "token": "own"}):  # the last keeps the GitHub App
+        assert web.req("PUT", own, body)[0] == 403, body
+    # nor in two steps, over an address that was accepted for another use
+    assert web.req("PUT", own, {"tracker": {"forge": "github", "repo": "a/b", "host": evil, "token": "own"}})[0] == 200
+    assert web.req("PUT", own, {"host": evil})[0] == 403
+    assert web.req("PUT", own, {"llm": {"provider": "ollama", "base_url": evil}})[0] == 200
+    assert web.req("PUT", own, {"llm": {"provider": "openai"}})[0] == 403
+    assert web.req("PUT", own, {"llm": {"provider": "openai", "api_key": "own"}})[0] == 200
+    assert web.req("PUT", own, {"host": evil, "token": "own", "github_app": {}})[0] == 200
+    assert web.req("PUT", own, {"host": evil, "name": "Demo"})[0] == 200  # unchanged address
