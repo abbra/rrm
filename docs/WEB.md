@@ -241,6 +241,8 @@ The **Review queue** shows the inbox beside the selected review. On phones, tap 
 
 `tests/test_browser.py` starts headless Chrome (skipped if `google-chrome`/`chromium` is missing), signs in with a harness session, opens every page plus a review's details and diff, uses the queue shortcuts, and fails on any uncaught script error or console error (including CSP violations). It speaks the DevTools protocol over a small stdlib WebSocket client, so it needs no extra packages.
 
+`python deploy/docs_screenshots.py` retakes the pictures in `docs/images` with the same browser client, from a temporary `deploy/demo_seed.py` database. Run it after changing a page shown there.
+
 ### Compose and CI
 
 `deploy/k8s/rrm.yaml` is a Kubernetes starting point: namespace, Secret, two PVCs (data and backups), a single-replica Deployment (`Recreate`, non-root, read-only root filesystem, `/healthz` probes), Service and Ingress. Edit the image, host name, `--public-url`, `--trusted-proxy` and the Secret before applying. It stays at one replica because the databases are SQLite files that need a block volume; the manifest was validated as YAML and the container flags were exercised with podman (`--read-only`, all capabilities dropped), but it was not applied to a cluster. The backup directory must be a separate volume from `/data` (the server refuses one inside it).
