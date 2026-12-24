@@ -56,7 +56,7 @@ def _active(value: Any) -> bool:
 
 
 class Users:
-    def __init__(self, db: WebDB, default_role: str = "viewer") -> None:
+    def __init__(self, db: WebDB, default_role: str = "member") -> None:
         self.db, self.default_role = db, default_role
 
     def _get(self, uid: str) -> dict[str, Any]:
