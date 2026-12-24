@@ -1225,6 +1225,7 @@ const DEFAULT_POLICY = {
   retention_days: null,
 };
 // [path, type, label, help]; type: bool | int | float | list | text | verdicts | enum:a,b,c
+// A third element marks a group that only matters with pull request reviews.
 const POLICY_SECTIONS = [
   ['What to process', [
     ['review_prs', 'bool', 'Review pull requests', 'Run an LLM review when a pull/merge request is opened.'],
@@ -1235,35 +1236,41 @@ const POLICY_SECTIONS = [
     ['ignore_labels', 'list', 'Ignore labels', 'Comma-separated labels; items carrying any of them are skipped.'],
     ['skip_paths', 'list', 'Skip PRs touching only these paths', 'Comma-separated globs, e.g. docs/*, *.md. The PR is not reviewed when every changed file matches.'],
   ]],
-  ['Review', [
+  ['Review context', [
     ['review_mode', 'enum:context,tools,hybrid', 'Review mode', 'context: memory is put in the prompt; tools: the model queries memory itself; hybrid: both.'],
     ['window_days', 'int', 'History window (days)', 'How far back to look in project memory for context.'],
     ['max_diff_bytes', 'int', 'Max diff size (bytes)', 'Larger diffs are truncated before being sent to the LLM.'],
     ['chunk_large_diffs', 'bool', 'Chunk large diffs', 'Review diffs bigger than one prompt file by file instead of truncating them.'],
-    ['allowed_verdicts', 'verdicts', 'Allowed verdicts', 'Verdicts the bot may post; any other verdict is downgraded to "comment".'],
+    ['incremental_review', 'bool', 'Incremental re-review', 'After a push, review only the files whose diff changed since the last review and carry over earlier findings on the others. A `/rrm review` comment always reviews everything.'],
+    ['repo_context', 'bool', 'Repository context', 'Also show the model the changed files as they are at the PR head, and likely test files (REST forges only; costs extra API requests and tokens).'],
+    ['repo_context_bytes', 'int', 'Repository context size (characters)', 'Upper bound for the file text added to each review.'],
+    ['ci_context', 'bool', 'CI context', 'Read the PR\'s CI results (REST forges): failing checks are given to the model and listed in the review, pending ones are noted.'],
+  ], true],
+  ['Findings and verdicts', [
     ['review_guidelines', 'text', 'Review guidelines', 'Project rules added to the reviewer prompt (house style, what to focus on). Up to 4000 characters.'],
     ['path_rules', 'text', 'Per-path rules', 'One rule per line, glob: guideline, e.g. docs/*: only check spelling. Added to the prompt when a changed file matches.'],
     ['min_severity', 'enum:info,low,medium,high,critical', 'Minimum severity', 'Findings below this are dropped.'],
     ['ignore_patterns', 'list', 'Ignored finding patterns', 'Comma-separated pattern keys (e.g. missing-tests) that are never reported.'],
     ['suppress_after_dismissals', 'int', 'Suppress dismissed patterns after', 'Leave a finding pattern out of new reviews once admins dismissed it in this many earlier reviews (0 = never). Restoring a finding lowers the count.'],
-    ['inline_comments', 'bool', 'Inline comments', 'Attach findings to the changed lines (GitHub, GitLab, Forgejo, Bitbucket). Findings outside the diff stay in the review text.'],
-    ['suggested_changes', 'bool', 'Suggested changes', 'Ask for one-click ```suggestion fixes on line comments (applied by GitHub and GitLab; Forgejo shows them as code).'],
-    ['incremental_review', 'bool', 'Incremental re-review', 'After a push, review only the files whose diff changed since the last review and carry over earlier findings on the others. A `/rrm review` comment always reviews everything.'],
-    ['review_commands', 'bool', '/rrm review command', 'A comment starting with /rrm review on a PR queues a fresh review (GitHub: members and collaborators only).'],
-    ['track_replies', 'bool', 'Learn from author replies', 'A comment by the pull request author that says fixed or won\'t fix updates the review memory (GitHub and Forgejo).'],
-    ['repo_context', 'bool', 'Repository context', 'Also show the model the changed files as they are at the PR head, and likely test files (REST forges only; costs extra API requests and tokens).'],
-    ['repo_context_bytes', 'int', 'Repository context size (characters)', 'Upper bound for the file text added to each review.'],
-    ['ci_context', 'bool', 'CI context', 'Read the PR\'s CI results (REST forges): failing checks are given to the model and listed in the review, pending ones are noted.'],
+    ['allowed_verdicts', 'verdicts', 'Allowed verdicts', 'Verdicts the bot may post; any other verdict is downgraded to "comment".'],
     ['check_linked_issues', 'bool', 'Check linked issues', 'Flag "fixes #N" issues that are already closed or look unrelated to the PR (judged from the synced issues).'],
     ['require_linked_issue', 'bool', 'Require a linked issue', 'With the check on: flag PRs that link no issue.'],
     ['patch_hygiene', 'bool', 'Patch hygiene checks', 'Add a note about over-long, empty or fixup commit subjects, trailing whitespace and conflict markers (REST forges only for commits).'],
     ['require_signoff', 'bool', 'Require Signed-off-by', 'With patch hygiene: flag commits without a Signed-off-by trailer.'],
+  ], true],
+  ['Review comments', [
+    ['inline_comments', 'bool', 'Inline comments', 'Attach findings to the changed lines (GitHub, GitLab, Forgejo, Bitbucket). Findings outside the diff stay in the review text.'],
+    ['suggested_changes', 'bool', 'Suggested changes', 'Ask for one-click ```suggestion fixes on line comments (applied by GitHub and GitLab; Forgejo shows them as code).'],
     ['pr_memory', 'bool', 'PR memory notes', 'Mention issues the PR closes ("fixes #N") and similar earlier PRs in the review.'],
+    ['review_commands', 'bool', '/rrm review command', 'A comment starting with /rrm review on a PR queues a fresh review (GitHub: members and collaborators only).'],
+    ['track_replies', 'bool', 'Learn from author replies', 'A comment by the pull request author that says fixed or won\'t fix updates the review memory (GitHub and Forgejo).'],
+    ['mail_reply_cc', 'list', 'Mail reply Cc', 'Addresses (e.g. the mailing list) that also receive the published review of a patch received by e-mail.'],
+  ], true],
+  ['Reviewers and labels', [
     ['suggest_reviewers', 'int', 'Suggest reviewers (max, 0 = off)', 'Name up to this many past contributors who worked on the same topics in the review.'],
     ['assign_reviewers', 'bool', 'Request suggested reviewers', 'When a review is published, ask the suggested reviewers (see above) to review the PR. GitHub, GitLab and Forgejo only; a refusal is recorded but does not fail the publish.'],
     ['pr_label_rules', 'list', 'PR label rules', 'Comma-separated rules label:glob|glob, e.g. area/docs:docs/*, area/auth:src/auth/*. A PR touching a matching file gets the label when its review is published (GitHub, GitLab, Forgejo).'],
-    ['mail_reply_cc', 'list', 'Mail reply Cc', 'Addresses (e.g. the mailing list) that also receive the published review of a patch received by e-mail.'],
-  ]],
+  ], true],
   ['Publishing', [
     ['publish.pr_review', 'enum:manual,auto', 'PR reviews', 'manual: wait in the review queue for approval; auto: publish without approval.'],
     ['publish.issue_triage', 'enum:manual,auto', 'Issue triage', 'manual: wait in the review queue for approval; auto: publish without approval.'],
@@ -1440,7 +1447,7 @@ function policyEditor(policy) {
   const prOnly = [];
   const bzOnly = [];
   let schedule;
-  for (const [title, fields] of POLICY_SECTIONS) {
+  for (const [title, fields, prs] of POLICY_SECTIONS) {
     const controls = fields.map((spec) => {
       const field = make(spec);
       if (['review_prs', 'review_on_update', 'skip_draft_prs', 'publish.pr_review', 'auto_publish_verdicts',
@@ -1449,7 +1456,7 @@ function policyEditor(policy) {
     });
     const group = h('details', { class: 'policy-section' }, h('summary', null, title), h('div', { class: 'fields' }, controls));
     if (title === 'Polling and sync') bzOnly.push(controls[1], controls[2]);
-    if (title === 'Review') prOnly.push(group);
+    if (prs) prOnly.push(group);
     if (title === 'Polling and sync') schedule = group;
     else node.append(group);
   }
