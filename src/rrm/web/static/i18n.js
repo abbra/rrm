@@ -13,7 +13,7 @@ export const CATALOGS = {
     'Findings': 'Befunde', 'Technical assessment': 'Technische Einschätzung', 'Draft': 'Entwurf', 'History': 'Verlauf', 'View in diff': 'Im Diff zeigen', 'List': 'Liste',
     'Save draft': 'Entwurf speichern', 'Unsaved changes': 'Ungespeicherte Änderungen', 'Search reviews…': 'Prüfungen suchen…',
     'Assigned to you': 'Ihnen zugewiesen', 'Awaiting approval': 'Wartet auf Freigabe', 'Publishing failures': 'Fehler beim Veröffentlichen',
-    'Dashboard': 'Übersicht', 'Review queue': 'Prüfwarteschlange', 'Projects': 'Projekte', 'Jobs & events': 'Aufträge & Ereignisse',
+    'Dashboard': 'Übersicht', 'Review queue': 'Prüf\u00adwarteschlange', 'Projects': 'Projekte', 'Jobs & events': 'Aufträge & Ereignisse',
     'Notifications': 'Benachrichtigungen', 'Manage notification channels': 'Benachrichtigungskanäle verwalten', 'Users': 'Benutzer', 'Teams': 'Teams', 'Audit log': 'Protokoll', 'Retention cleanup': 'Aufbewahrung bereinigen',
     'Only administrators can run cleanup.': 'Nur Administratoren können die Bereinigung ausführen.', 'Queued and running': 'In Warteschlange und laufend', 'Approved and publishing': 'Genehmigt und in Veröffentlichung',
     'Decided or published': 'Entschieden oder veröffentlicht', 'Any time': 'Jederzeit', 'Last 7 days': 'Letzte 7 Tage',
