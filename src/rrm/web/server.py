@@ -30,7 +30,7 @@ from ..models import ReviewFinding, ReviewRecord
 from ..topics import TopicClassifier
 from . import totp, webauthn
 from .budget import cost as budget_cost, priced as budget_priced
-from .db import OUTBOX_STATUSES, ROLES, WebDB, now_iso, same_forge, validate_bugzilla_host
+from .db import ACCOUNT_ROLES, OUTBOX_STATUSES, ROLES, WebDB, now_iso, same_forge, validate_bugzilla_host
 from . import scim
 from .ldapauth import LDAP, LDAPDenied, LDAPError
 from .oidc import OIDC, OIDCError, STATE_TTL
@@ -265,7 +265,7 @@ class App:
         r("GET", "/api/needinfo/notes", self.needinfo_notes)
         r("GET", "/api/needinfo/notes/export", self.needinfo_notes_export)
         r("POST", "/api/needinfo/notes/delete", self.needinfo_notes_delete)
-        r("GET", "/api/projects", lambda c: {"items": [self.project_public(p, reveal=self._can(c, p["id"], "admin")) for p in self.db.list_projects()]})
+        r("GET", "/api/projects", lambda c: {"items": [self.project_public(p, reveal=self._can(c, p["id"], "admin")) for p in self.db.list_projects() if self._can(c, p["id"], "viewer")]})
         r("POST", "/api/projects", self.project_create)
         r("POST", "/api/bugzilla/products", self.bugzilla_products)
         r("POST", "/api/projects/import", self.project_import)
@@ -291,13 +291,13 @@ class App:
         r("GET", r"/api/projects/(\d+)/usage", self.project_usage)
         r("GET", r"/api/projects/(\d+)/members", lambda c, pid: {"items": self.db.members(self._project(pid)["id"]), "roles": list(ROLES)})
         r("PUT", r"/api/projects/(\d+)/members", self.member_set)
-        r("GET", "/api/presets", lambda c: {"items": self.db.list_presets()})
+        r("GET", "/api/presets", lambda c: {"items": self.db.list_presets() if c.user["role"] != "member" or "admin" in self.db.member_roles(c.user["id"]).values() else []})
         r("GET", "/api/presets/export", self.preset_export)
         r("POST", "/api/presets/import", self.preset_import)
         r("POST", "/api/presets", lambda c: self.preset_save(c, None))
         r("PUT", r"/api/presets/(\d+)", lambda c, pid: self.preset_save(c, int(pid)))
         r("DELETE", r"/api/presets/(\d+)", self.preset_delete)
-        r("GET", "/api/teams", lambda c: {"items": self.db.list_teams(), "roles": list(ROLES)})
+        r("GET", "/api/teams", lambda c: {"items": self._teams(c), "roles": list(ROLES)})
         r("POST", "/api/teams", lambda c: self._team_write(c, None))
         r("PUT", r"/api/teams/(\d+)", lambda c, tid: self._team_write(c, int(tid)))
         r("DELETE", r"/api/teams/(\d+)", self.team_delete)
@@ -334,7 +334,7 @@ class App:
         r("POST", r"/api/channels/(\d+)/test", self.channel_test)
         r("GET", "/api/users", lambda c: {
             "items": self.db.q("SELECT id, username, role, created_at FROM users ORDER BY id") if _is_admin(c) else [],
-            "me": c.user["username"], "role": c.user["role"], "roles": list(ROLES)})
+            "me": c.user["username"], "role": c.user["role"], "roles": list(ACCOUNT_ROLES)})
         r("PUT", r"/api/users/(\d+)", self.user_update)
         r("GET", "/api/me/filters", self.filter_list)
         r("POST", "/api/me/filters", self.filter_save)
@@ -832,7 +832,7 @@ class App:
             "triage": ("outbox", "created_at", "kind='issue_triage'"), "published": ("outbox", "published_at", "status='published'"),
             "dropped": ("outbox", "decided_at", "status='dropped'"), "jobs_failed": ("jobs", "finished_at", "status='failed'")}
         for key, (table, col, cond) in queries.items():
-            where = [f"substr({col},1,10) >= ?"] + ([cond] if cond else []) + (["project_id = ?"] if pid else [])
+            where = [f"substr({col},1,10) >= ?", self._scope(c)] + ([cond] if cond else []) + (["project_id = ?"] if pid else [])
             for r in self.db.q(f"SELECT substr({col},1,10) AS day, COUNT(*) AS n FROM {table} WHERE {' AND '.join(where)} GROUP BY day",
                                [span[0], *([pid] if pid else [])]):
                 if r["day"] in series[key]:
@@ -851,6 +851,8 @@ class App:
 
         out = []
         for p in self.db.list_projects():
+            if not self._can(c, p["id"], "viewer"):
+                continue
             rows = self.db.q("SELECT created_at, decided_at, published_at, status, auto, json_extract(detail_json, '$.sla_alerted') AS alerted "
                              "FROM outbox WHERE project_id = ? AND created_at >= ?", (p["id"], since))
             made = [hrs(r["created_at"], r["decided_at"]) for r in rows if r["decided_at"] and not r["auto"]]
@@ -869,24 +871,25 @@ class App:
                 "SUM(status IN ('approved','publishing','published','failed') AND auto = 0) AS approved, "
                 "SUM(status = 'dropped') AS dropped, SUM(auto = 1) AS auto, "
                 "SUM(edited = 1 AND status != 'dropped') AS edited, SUM(status = 'pending') AS pending "
-                f"FROM outbox x GROUP BY {by} ORDER BY total DESC")
+                f"FROM outbox x WHERE {self._scope(c)} GROUP BY {by} ORDER BY total DESC")
         return {"projects": [{**r, "project": (self.db.get_project(r["key"]) or {}).get("slug", "")} for r in rows("project_id")],
                 "verdicts": rows("CASE WHEN verdict = '' THEN kind ELSE verdict END")}
 
     def dashboard(self, c: "Request") -> dict[str, Any]:
         n = lambda sql, *a: self.db.q(sql, a)[0]["n"]  # noqa: E731
         since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 7 * 86400))
+        seen = self._scope(c)
         return {
-            "projects": n("SELECT COUNT(*) n FROM projects"),
-            "mine": n("SELECT COUNT(*) n FROM outbox WHERE status='pending' AND assignee=?", c.user["username"]),
-            "outbox_pending": n("SELECT COUNT(*) n FROM outbox WHERE status='pending'"),
-            "outbox_failed": n("SELECT COUNT(*) n FROM outbox WHERE status='failed'"),
-            "jobs_queued": n("SELECT COUNT(*) n FROM jobs WHERE status IN ('queued','running')"),
-            "jobs_failed": n("SELECT COUNT(*) n FROM jobs WHERE status='failed'"),
-            "published_7d": n("SELECT COUNT(*) n FROM outbox WHERE status='published' AND COALESCE(NULLIF(published_at,''), decided_at) >= ?", since),
+            "projects": n(f"SELECT COUNT(*) n FROM projects WHERE {self._scope(c, 'id')}"),
+            "mine": n(f"SELECT COUNT(*) n FROM outbox WHERE status='pending' AND assignee=? AND {seen}", c.user["username"]),
+            "outbox_pending": n(f"SELECT COUNT(*) n FROM outbox WHERE status='pending' AND {seen}"),
+            "outbox_failed": n(f"SELECT COUNT(*) n FROM outbox WHERE status='failed' AND {seen}"),
+            "jobs_queued": n(f"SELECT COUNT(*) n FROM jobs WHERE status IN ('queued','running') AND {seen}"),
+            "jobs_failed": n(f"SELECT COUNT(*) n FROM jobs WHERE status='failed' AND {seen}"),
+            "published_7d": n(f"SELECT COUNT(*) n FROM outbox WHERE status='published' AND COALESCE(NULLIF(published_at,''), decided_at) >= ? AND {seen}", since),
             "recent_events": self.db.q(
                 "SELECT x.*, (SELECT slug FROM projects WHERE id = x.project_id) AS project_slug "
-                "FROM events x ORDER BY x.id DESC LIMIT 10"),
+                f"FROM events x WHERE {seen} ORDER BY x.id DESC LIMIT 10"),
         }
 
     def _page(self, table: str, where: list[str], params: list[Any], c: "Request", select: str, order: str) -> dict[str, Any]:
@@ -898,7 +901,7 @@ class App:
 
     def _filters(self, c: "Request", status_ok: tuple[str, ...] = (), search: tuple[str, ...] = (),
                  status_groups: dict[str, tuple[str, ...]] | None = None) -> tuple[list[str], list[Any]]:
-        where: list[str] = []
+        where: list[str] = [self._scope(c)]
         params: list[Any] = []
         where_q, params_q = _search(c.query.get("q", ""), search)
         where += where_q
@@ -985,7 +988,7 @@ class App:
         pid = c.query.get("project_id", "")
         if pid and not pid.isdigit():
             raise ApiError(400, "project_id must be a number")
-        return needinfo.build(self.db, int(pid) if pid else None, c.query.get("who", "").strip(), c.query.get("stage", ""))
+        return needinfo.build(self.db, int(pid) if pid else None, c.query.get("who", "").strip(), c.query.get("stage", ""), visible=self._visible(c))
 
     def needinfo_remind(self, c: "Request") -> dict[str, Any]:
         """Queue and approve a reminder now for the selected open requests; publishing still goes through the worker (and dry run)."""
@@ -1233,6 +1236,8 @@ class App:
                 if v.startswith(("env:", "file:")) and not (key == "webhook_secret" and v == old["refs"][key]):
                     raise ApiError(403, "only a global admin can set a server-side secret reference")
             self._check_new_address(data, old)
+            if c.user["role"] == "member":
+                self._check_member_reach(c, data, old)
         try:
             new_id = self.db.save_project(data, pid)
         except ValueError as exc:
@@ -1327,6 +1332,20 @@ class App:
         if url and (provider, url) != (old["llm"]["provider"], old["llm"]["base_url"]) and provider in ("openai", "anthropic") and not given(llm, "api_key"):
             raise ApiError(403, "enter an API key for the new model address; only a global admin can change it without one")
 
+    def _check_member_reach(self, c: "Request", data: dict[str, Any], old: dict[str, Any]) -> None:
+        """Settings that name another project or a team must not lead a member out of the projects it sees."""
+        try:
+            slugs = set(normalize_policy(data.get("policy"))["cross_project_duplicates"])
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+        slugs -= set(old["policy"]["cross_project_duplicates"])
+        slugs -= {p["slug"] for p in self.db.q(f"SELECT slug FROM projects WHERE {self._scope(c, 'id')}")}
+        if slugs:
+            raise ApiError(403, f"you have no access to the project(s) {', '.join(sorted(slugs))}")
+        team = data.get("team_id")
+        if team and team != old["team_id"] and team not in [t["id"] for t in self._teams(c)]:
+            raise ApiError(403, "you have no access to this team")
+
     def project_update(self, c: "Request", pid: str) -> dict[str, Any]:
         self._project(pid)
         return self._write_project(c, int(pid))
@@ -1401,8 +1420,31 @@ class App:
 
     def _can(self, c: "Request", project_id: int, role: str) -> bool:
         """The user's global role or their role on this project, whichever is higher, reaches `role`."""
-        have = max(ROLES.index(c.user["role"]), ROLES.index(self.db.member_roles(c.user["id"]).get(project_id, "viewer")))
-        return have >= ROLES.index(role)
+        have = max(ACCOUNT_ROLES.index(c.user["role"]), ACCOUNT_ROLES.index(self.db.member_roles(c.user["id"]).get(project_id, "member")))
+        return have >= ACCOUNT_ROLES.index(role)
+
+    # Lists that span projects and filter by _visible(), _scope() or _can(). A member gets 403 from every other endpoint
+    # outside its own projects, so a new list is closed to members until it filters and is added here.
+    MEMBER_LISTS = frozenset(("/api/dashboard", "/api/workflow", "/api/needinfo", "/api/projects", "/api/outbox", "/api/jobs", "/api/events",
+                              "/api/deliveries", "/api/stats/feedback", "/api/stats/trends", "/api/stats/process", "/api/stream",
+                              "/api/users", "/api/teams", "/api/presets"))
+
+    def _visible(self, c: "Request") -> list[int] | None:
+        """Ids of the projects a member may see; None: no restriction."""
+        return list(self.db.member_roles(c.user["id"])) if c.user["role"] == "member" else None
+
+    def _scope(self, c: "Request", col: str = "project_id") -> str:
+        """SQL condition keeping the rows of projects the user may see."""
+        ids = self._visible(c)
+        return "1" if ids is None else f"{col} IN ({','.join(map(str, ids))})"
+
+    def _teams(self, c: "Request") -> list[dict[str, Any]]:
+        """All teams; for a member only those owning a project it sees, without the names of their other projects."""
+        teams, ids = self.db.list_teams(), self._visible(c)
+        if ids is None:
+            return teams
+        slugs = {p["slug"] for p in self.db.q(f"SELECT slug FROM projects WHERE {self._scope(c, 'id')}")}
+        return [{**t, "projects": seen} for t in teams if (seen := [s for s in t["projects"] if s in slugs])]
 
     def path_project(self, path: str) -> int | None:
         """Project a request path belongs to, for scoped roles."""
@@ -1521,6 +1563,8 @@ class App:
         """A project role can lift the global one, except for deleting a project and creating one."""
         if c.method == "DELETE" and re.fullmatch(r"/api/projects/\d+", c.path):
             return False
+        if need == "viewer" and c.path in self.MEMBER_LISTS:
+            return True
         if c.path == "/api/bugzilla/products":
             pid = c.json().get("project_id")
             return isinstance(pid, int) and not isinstance(pid, bool) and self._can(c, pid, need)
@@ -1608,13 +1652,14 @@ class App:
         if c.query.get("counts") == "1":
             # Quick views share the project, text search and date filter, but replace status and assignee.
             scope, args = _search(c.query.get("q", ""), search)
+            scope.append(self._scope(c))
             if c.query.get("project_id"):
                 scope.append("x.project_id = ?")
                 args.append(_int(c.query["project_id"], 0))
             if since:
                 scope.append("COALESCE(NULLIF(x.published_at,''), x.decided_at) >= ?")
                 args.append(since)
-            clause = " WHERE " + " AND ".join(scope) if scope else ""
+            clause = " WHERE " + " AND ".join(scope)
             page["counts"] = self.db.q(
                 "SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE status='pending') AS pending, "
                 "COUNT(*) FILTER (WHERE status='pending' AND assignee=?) AS mine, "
@@ -2106,7 +2151,7 @@ def _is_admin(c: "Request") -> bool:
 def required_role(method: str, path: str) -> str:
     """Least role allowed to call this endpoint: viewers read, approvers also decide on the outbox, admins do the rest."""
     if path in ("/api/session", "/api/password", "/api/logout") or path.startswith("/api/me/"):
-        return "viewer"  # everyone manages their own account
+        return "member"  # everyone manages their own account
     if path.startswith(("/api/audit", "/api/channels", "/api/needinfo/export", "/api/needinfo/remind", "/api/needinfo/drop", "/api/needinfo/close", "/api/needinfo/reassign", "/api/needinfo/message", "/api/needinfo/snooze", "/api/needinfo/note")):
         return "admin"
     if method in ("GET", "HEAD"):
@@ -2206,7 +2251,7 @@ class Handler(BaseHTTPRequestHandler):
                     req.user = self.app.db.session_user(req.cookie_token) if req.path == "/api/session" else None
                 if req.user:
                     need = required_role(self.command, req.path)
-                    if ROLES.index(req.user["role"]) < ROLES.index(need) and not self.app.scoped_ok(req, need):
+                    if ACCOUNT_ROLES.index(req.user["role"]) < ACCOUNT_ROLES.index(need) and not self.app.scoped_ok(req, need):
                         raise ApiError(403, f"requires the {need} role")
                 if self.command != "GET" and req.path.startswith("/api/") and req.headers.get("X-Requested-With") != "rrm" and not req.via_token:
                     raise ApiError(403, "missing X-Requested-With header")  # CSRF guard; SameSite=Strict is the first layer

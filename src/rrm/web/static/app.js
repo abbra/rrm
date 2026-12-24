@@ -2478,6 +2478,7 @@ async function viewJobs(q) {
 
 // ---------------------------------------------------------------- users
 const ROLE_INFO = {
+  member: 'Sees only the projects they have a role on.',
   viewer: 'Can look at everything but change nothing.',
   approver: 'Can also approve, drop and edit results in the review queue.',
   admin: 'Can do everything, including projects, users and notifications.',
@@ -2489,7 +2490,7 @@ function userWizard(roles, teams) {
   const pass = inp('password', '', { autocomplete: 'new-password' });
   const role = sel(roles, 'viewer');
   const team = sel([['', 'No team'], ...teams.map((t) => [t.id, t.name])], '');
-  const teamRole = sel(roles, 'viewer');
+  const teamRole = sel(roles.filter((r) => r !== 'member'), 'viewer');
   const hint = h('small', { class: 'help' });
   const roleInfo = h('p', { class: 'muted' });
   const steps = [
