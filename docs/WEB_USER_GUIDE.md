@@ -287,9 +287,9 @@ Open the project and choose **Settings**.
 | Always have a person look at some files | **Publishing → Always require approval for paths** |
 | Skip bots, labels or drafts | **What to process → Ignore authors**, **Ignore labels**, **Skip draft PRs** |
 | Not review documentation changes | **Publishing → Skip PRs touching only these paths** |
-| Get fewer, more important findings | **Issue triage → Minimum severity** |
-| Stop one kind of finding | **Issue triage → Ignored finding patterns**, or **Suppress dismissed patterns after** |
-| Teach the reviewer our house rules | **Issue triage → Review guidelines** and **Per-path rules** |
+| Get fewer, more important findings | **Review → Minimum severity** |
+| Stop one kind of finding | **Review → Ignored finding patterns**, or **Suppress dismissed patterns after** |
+| Teach the reviewer our house rules | **Review → Review guidelines** and **Per-path rules** |
 | Limit model spending | **Publishing → Daily LLM calls**, **tokens** or **spend limit** |
 | Need two people to approve | **Publishing → Approvals required** |
 | Share work between reviewers | **Publishing → Assign new results to** |
@@ -313,7 +313,7 @@ By default rrm may comment or request changes, but not approve. Change **Review 
 
 ### Reviews
 
-These are in the **Issue triage** and **Publishing** groups on the page.
+These are in the **Review** group, except **Suggested changes**, **Repository context**, **PR label rules** and **Learn from author replies**, which are under **Publishing**.
 
 | Setting | Effect |
 |---|---|
