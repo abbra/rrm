@@ -17,9 +17,9 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from .. import urlguard
+from .db import ACCOUNT_ROLES
 
 STATE_TTL = 600
-ROLES = ("viewer", "approver", "admin")
 # DER prefix of a SHA-256 DigestInfo (RFC 8017 section 9.2)
 _SHA256_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
 
@@ -108,7 +108,7 @@ class OIDC:
         groups = claims.get(self.role_claim) if self.role_claim else None
         groups = [groups] if isinstance(groups, str) else (groups or [])
         mapped = [self.role_map[g] for g in groups if g in (self.role_map or {})]
-        return max(mapped, key=ROLES.index) if mapped else self.default_role
+        return max(mapped, key=ACCOUNT_ROLES.index) if mapped else self.default_role
 
     def authorize_url(self, redirect_uri: str) -> tuple[str, dict[str, str]]:
         """The IdP URL plus the state record (state, nonce, verifier) to keep until the callback."""

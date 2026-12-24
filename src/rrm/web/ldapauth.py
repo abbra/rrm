@@ -9,7 +9,8 @@ import ssl
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
-ROLES = ("viewer", "approver", "admin")
+from .db import ACCOUNT_ROLES
+
 TIMEOUT = 10
 STARTTLS_OID = "1.3.6.1.4.1.1466.20037"
 
@@ -143,8 +144,8 @@ class LDAP:
             raise ValueError("ldap url must look like ldap://host or ldaps://host")
         if "{user}" not in self.user_dn:
             raise ValueError("ldap user DN template must contain {user}")
-        if self.default_role not in ROLES or any(r not in ROLES for r in self.role_map.values()):
-            raise ValueError("ldap roles must be viewer, approver or admin")
+        if self.default_role not in ACCOUNT_ROLES or any(r not in ACCOUNT_ROLES for r in self.role_map.values()):
+            raise ValueError(f"ldap roles must be one of {', '.join(ACCOUNT_ROLES)}")
         self.role_map = {k.lower(): v for k, v in self.role_map.items()}
 
     def _connect(self) -> socket.socket | ssl.SSLSocket:
@@ -203,4 +204,4 @@ class LDAP:
 
     def role_for(self, groups: list[str]) -> str:
         mapped = [self.role_map[g.lower()] for g in groups if g.lower() in self.role_map]
-        return max(mapped, key=ROLES.index) if mapped else self.default_role
+        return max(mapped, key=ACCOUNT_ROLES.index) if mapped else self.default_role
