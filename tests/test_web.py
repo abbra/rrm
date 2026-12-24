@@ -4709,6 +4709,24 @@ def test_invite_signs_up_into_the_project_with_its_role(web: Harness) -> None:
         assert web.req("POST", f"/api/projects/{p['id']}/invites", {"role": "viewer", **bad})[0] == 400, bad
 
 
+@pytest.mark.parametrize("source", ["oidc", "ldap", "scim"])
+def test_external_accounts_can_default_to_member(web: Harness, source: str) -> None:
+    from rrm.web import scim
+    from rrm.web.ldapauth import LDAP
+    from rrm.web.oidc import OIDC
+    if source == "oidc":
+        o = OIDC("https://idp.example", "rrm", "", "member", role_claim="groups", role_map={"devs": "approver", "guests": "member"})
+        assert [o.role_for({"groups": g}) for g in ([], ["guests"], ["guests", "devs"])] == ["member", "member", "approver"]
+    elif source == "ldap":
+        d = LDAP("ldaps://dir.example", "uid={user}", default_role="member", role_map={"cn=devs": "approver", "cn=guests": "member"})
+        assert [d.role_for(g) for g in ([], ["cn=guests"], ["cn=guests", "cn=devs"])] == ["member", "member", "approver"]
+        with pytest.raises(ValueError):
+            LDAP("ldaps://dir.example", "uid={user}", default_role="owner")
+    else:
+        scim.Users(web.db, "member").create({"userName": "eve"}, "")
+        assert web.db.one("SELECT role FROM users WHERE username='eve'")["role"] == "member"
+
+
 def test_single_use_invite_admits_one_of_many_at_once(web: Harness) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
