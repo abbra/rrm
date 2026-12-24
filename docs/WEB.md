@@ -231,7 +231,11 @@ A PR review item has a **Diff** tab showing the diff the review was written agai
 
 ### Queue shortcuts and bulk labels
 
+![Overview: counts of assigned, waiting and failed results above the "Needs you" list](images/overview.png)
+
 **Overview** shows assigned, pending and failed results. Select a row under **Needs you** to open that review directly. Expand **Activity & analytics** for trends, process metrics, webhook history and feedback. Its active-jobs and seven-day published counts link to the corresponding filtered lists; published results use decision time when publication time is absent.
+
+![Review queue: the inbox on the left, the selected review with its findings on the right](images/review-findings.png)
 
 The **Review queue** shows the inbox beside the selected review. On phones, tap a review to open it and **List** to go back. Choose **View in diff** to jump to a finding, **Draft** to edit the outgoing message, or **History** to compare earlier reviews. Unsaved changes stay in this tab while you move between reviews; **Save draft** writes them to the server. When the queue changes in the background, refresh from the inbox without losing the selection or draft.
 
@@ -477,6 +481,8 @@ Under Security, "Desktop notification…" asks the browser for permission and, o
 
 In a PR review's detail the **Diff** tab shows each finding as a note directly under the line it points at (new-file side; the same lines that inline forge comments can target). Findings without a file or line, or outside the diff, appear only in the **Findings** tab. Rendering is client-side from the stored findings and diff.
 
+![Diff tab: each finding is shown under the line it is about, with Dismiss and Edit](images/review-diff.png)
+
 ## Accessibility
 
 Keyboard: skip link, focus moves to the page heading area on navigation, visible focus rings, queue shortcuts (j/k/x/Enter/a/d); the diff is a focusable scrollable region; findings' Dismiss/Restore buttons and row checkboxes carry descriptive names; errors are announced as alerts, other toasts politely; `prefers-reduced-motion` disables animation; light/dark themes follow the system. This was a manual review of the markup, not an audit with assistive technology or an automated checker.
@@ -609,9 +615,13 @@ Administrators can open **Manage needinfo** to select requests and access remind
 
 `#/workflow` (API: `GET /api/workflow`) shows, per project, the path a result takes: analysing, awaiting a decision, publishing, published. Each stage links to a project-filtered queue or job list and lists the project's own rules in plain sentences (who decides, approvals needed, assignment, escalation, SLA, dry run). The rules are read from the policy; there is no separate workflow definition to keep in sync. The analysing stage includes queued and running jobs (`GET /api/jobs?status=active`); publishing includes approved and publishing results (`GET /api/outbox?status=in_flight`). The published and dropped links use the queue's last-seven-days filter (`GET /api/outbox?recent=7d`), based on publication time or, if absent, decision time.
 
+![Workflow page: a project's results in the stages analysing, awaiting a decision, publishing and published, with its rules below](images/workflow.png)
+
 "Needs you" lists, most urgent first, results assigned to you, escalated, overdue against the SLA, waiting for your approval, unassigned ones you may pick up (approvers and admins), and failed publications. It shows the 50 most urgent.
 
 ## New project wizard
+
+![New project wizard at its third step, "What it does"](images/new-project.png)
 
 `#/projects/new` is a five-step wizard (project, pull requests, what it does, model, connect), with a needinfo step before the model for Bugzilla. Each step shows only what the earlier answers make relevant: the host only for self-hosted forges, name and slug (filled from the repository) once a repository is named, the GitHub App fields after choosing an app, a confidence threshold for automatic publishing, or assignment, approvals and SLA when people decide, model, URL and key only for a real provider. The last step summarises the choices and shows the webhook URL, secret and the forge's setup instructions. All other options are in project settings, where existing projects are edited.
 
@@ -620,6 +630,8 @@ Administrators can open **Manage needinfo** to select requests and access remind
 Both open from an "Add user…" / "Add channel…" button (the latter under **Notifications → Manage notification channels**) and use the same step-by-step form as the project wizard. Users: account (the password field appears once there is a username; "Generate" makes one), then access (role with a one-line description; an optional team and team role, hidden for admins). Channels: kind, then a destination whose labels and hints follow the kind (the signing secret or API token only for webhook, Jira and Linear), then which project and events, in plain words, and a name suggested from the choices.
 
 ## Teams and editing projects
+
+![Project settings: sections at the side, the Behaviour rules folded, and the save bar below](images/project-settings.png)
 
 Project settings list their sections at the side; **Save** stays visible, tells you when there are unsaved changes, and names the section that needs attention when something is missing. They warn before discarding unsaved changes when navigating away, signing out, or leaving the page.
 
