@@ -161,7 +161,7 @@ The UI opens `GET /api/stream` (server-sent events, any logged-in role). Every d
 
 ### Theme, small screens, accessibility
 
-The header's **Theme** button cycles auto (follow the OS) → light → dark and is remembered per browser. Below 640 px the navigation collapses behind a **Menu** button (`aria-expanded`). After each navigation focus moves to the page content so screen readers announce it; a skip link, visible focus rings and `aria-current` on the active link are always present.
+The user menu (your name at the foot of the sidebar, or your initial at the top right on small screens) holds the account link, **Theme** (same as system, light or dark), **Language** and **Sign out**. Theme and language are remembered per browser. Below 900 px the navigation collapses behind a **Menu** button (`aria-expanded`). After each navigation focus moves to the page content so screen readers announce it; a skip link, visible focus rings and `aria-current` on the active link are always present.
 
 ### Redelivery preview and replay cap
 

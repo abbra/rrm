@@ -213,6 +213,7 @@ function showAuth() {
   state.refresh = null;
   nav.hidden = true;
   userbox.hidden = true;
+  document.getElementById('usermenu').hidePopover();
   document.getElementById('menu').hidden = true;
   const setup = state.session.setup_required;
   const user = inp('text', '', { required: true, autocomplete: 'username' });
@@ -300,7 +301,9 @@ function showApp() {
   document.getElementById('menu').hidden = false;
   nav.hidden = false;
   userbox.hidden = false;
-  document.getElementById('who').textContent = `${state.session.username} (${state.session.role})`;
+  document.getElementById('who').textContent = state.session.username;
+  document.getElementById('role').textContent = t(state.session.role);
+  document.getElementById('avatar').textContent = [...state.session.username][0].toUpperCase();
   const admin = state.session.role === 'admin';
   nav.querySelector('[data-r="audit"]').hidden = !admin;
   nav.querySelector('[data-r="channels"]').hidden = !admin;
@@ -313,6 +316,7 @@ const ROUTES = { dashboard: viewDashboard, workflow: viewWorkflow, needinfo: vie
 
 async function route(silent = false) {
   if (!state.session.authenticated) return;
+  if (!silent) document.getElementById('usermenu').hidePopover();
   const [path, query = ''] = location.hash.replace(/^#\/?/, '').split('?');
   const [name = 'dashboard', ...args] = path.split('/').filter(Boolean);
   const key = Object.hasOwn(ROUTES, name) ? name : 'dashboard';
@@ -2660,27 +2664,19 @@ document.getElementById('logout').addEventListener('click', guard(async () => {
   location.hash = '';
   showAuth();
 }));
-// theme: auto (follow the OS) -> light -> dark, remembered in this browser
-const THEMES = ['auto', 'light', 'dark'];
-const themeBtn = document.getElementById('theme');
-function applyTheme(t) {
-  if (t === 'auto') document.documentElement.removeAttribute('data-theme');
-  else document.documentElement.dataset.theme = t;
-  themeBtn.textContent = `Theme: ${t}`;
+// theme: auto follows the OS; remembered in this browser
+const THEMES = [['auto', 'Same as system'], ['light', 'Light'], ['dark', 'Dark']];
+function applyTheme(theme) {
+  if (theme === 'auto') document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.dataset.theme = theme;
 }
-let theme = THEMES.includes(localStorage.getItem('rrm-theme')) ? localStorage.getItem('rrm-theme') : 'auto';
+const savedTheme = localStorage.getItem('rrm-theme');
+const theme = THEMES.some(([key]) => key === savedTheme) ? savedTheme : 'auto';
 applyTheme(theme);
-themeBtn.addEventListener('click', () => {
-  theme = THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length];
-  localStorage.setItem('rrm-theme', theme);
-  applyTheme(theme);
-});
-
-// language picker: the choice is kept in the browser and applied on reload
-const langSel = h('select', { id: 'lang', 'aria-label': 'Language', class: 'btn small' },
-  ...Object.entries(LANGS).map(([code, name]) => h('option', { value: code, selected: code === currentLang() }, name)));
-langSel.addEventListener('change', () => setLang(langSel.value));
-document.getElementById('theme').before(langSel);
+// the language is kept in the browser too and applied on reload
+document.getElementById('account').after(
+  field('Theme', sel(THEMES, theme, { id: 'theme', onchange: (e) => { localStorage.setItem('rrm-theme', e.target.value); applyTheme(e.target.value); } })),
+  field('Language', sel(Object.entries(LANGS), currentLang(), { id: 'lang', onchange: (e) => setLang(e.target.value) })));
 translatePage();
 
 // mobile menu: the button is only visible on narrow screens (CSS); links close it

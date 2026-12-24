@@ -26,11 +26,12 @@
       <a href="#/users" data-r="users"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18 14a6.5 6.5 0 0 1 3.5 6"/></svg><span>Users</span></a>
       <a href="#/audit" data-r="audit"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h8l4 4v14H4V3z"/><path d="M8 11h8M8 15h8"/></svg><span>Audit log</span></a>
     </nav>
-    <button id="theme" type="button" class="btn small" aria-label="Colour theme"></button>
     <div id="userbox" class="userbox" hidden>
-      <span id="who"></span>
-      <a id="account" href="#/account" data-t>Account</a>
-      <button id="logout" type="button" class="btn small">Logout</button>
+      <button type="button" class="user" popovertarget="usermenu"><span id="avatar" aria-hidden="true"></span><span class="names"><span id="who"></span><span id="role"></span></span></button>
+      <div id="usermenu" popover>
+        <a id="account" href="#/account" data-t>Account</a>
+        <button id="logout" type="button" class="btn">Sign out</button>
+      </div>
     </div>
   </header>
   <main id="main" tabindex="-1"><p class="muted">Loading…</p></main>
