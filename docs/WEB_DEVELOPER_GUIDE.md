@@ -264,7 +264,7 @@ A forge token, webhook secret or LLM key can be a reference: `env:NAME` or `file
 
 ## Sign-in and provisioning
 
-Roles are `member`, `viewer`, `approver` and `admin` (the OpenID Connect and LDAP options take the last three); see [what they allow](WEB_USER_GUIDE.md#what-your-role-allows). An external sign-in never takes over an existing local account with the same name.
+Roles are `member`, `viewer`, `approver` and `admin`; see [what they allow](WEB_USER_GUIDE.md#what-your-role-allows). An external sign-in never takes over an existing local account with the same name.
 
 ### OpenID Connect
 
@@ -276,7 +276,7 @@ RRM_OIDC_CLIENT_SECRET=… rrm --data-dir D web serve --public-url https://rrm.e
 
 Register `<public-url>/api/oidc/callback` as the redirect URI. The first sign-in creates a user named after the e-mail address, else `preferred_username`, else the subject.
 
-- `--oidc-default-role` (viewer) applies without a role map or match. Use `member` if new users should see only projects they are added to or invited to; LDAP and SCIM have the same choice. With a map, the role is set again at every sign-in and the highest match wins.
+- `--oidc-default-role` (member) applies without a role map or match. A member sees only projects they are added to or invited to; use `viewer` to let every user read all projects. LDAP and SCIM have the same option and default. With a map, the role is set again at every sign-in and the highest match wins.
 - `--oidc-allowed-domain` limits the e-mail domain. Unverified addresses are refused.
 - It uses the code flow with PKCE, `state` and `nonce`. ID tokens must be signed with RS256; the signature, issuer, audience, expiry and nonce are checked.
 - The issuer must be `https://`, except on localhost.

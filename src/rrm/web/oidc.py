@@ -64,7 +64,7 @@ class OIDC:
     issuer: str
     client_id: str
     client_secret: str
-    default_role: str = "viewer"
+    default_role: str = "member"
     allowed_domain: str = ""
     fetch: Callable[..., dict[str, Any]] = _fetch
     role_claim: str = ""  # claim listing the user's groups, e.g. "groups"

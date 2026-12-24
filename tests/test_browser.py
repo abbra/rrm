@@ -1376,7 +1376,7 @@ def test_invitation_survives_single_sign_on(web: Harness, chrome: CDP) -> None: 
 
     idp = LocalIdP()
     web.app.public_url, web.app.setup_token = web.base, ""
-    web.app.oidc = OIDC("https://idp.example", "rrm", "", "member", fetch=idp)
+    web.app.oidc = OIDC("https://idp.example", "rrm", "", fetch=idp)
     authorize = web.app.oidc.authorize_url
 
     def authorize_url(redirect_uri: str) -> tuple[str, dict[str, str]]:

@@ -151,7 +151,7 @@ def _int(value: str | None, default: int, lo: int = 0, hi: int = 1000) -> int:
 class App:
     def __init__(self, db: WebDB, root: Path, *, public_url: str = "", secure_cookies: bool = False,
                  worker: Worker | None = None, metrics_token: str = "", trusted_proxies: tuple[str, ...] = (),
-                 oidc: OIDC | None = None, ldap: LDAP | None = None, scim_token: str = "", scim_default_role: str = "viewer") -> None:
+                 oidc: OIDC | None = None, ldap: LDAP | None = None, scim_token: str = "", scim_default_role: str = "member") -> None:
         self.scim_token, self.scim = scim_token, scim.Users(db, scim_default_role)
         self.oidc = oidc
         self.ldap = ldap

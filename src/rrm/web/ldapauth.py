@@ -134,7 +134,7 @@ class LDAP:
     url: str  # ldap://host[:389] or ldaps://host[:636]
     user_dn: str  # template with {user}
     starttls: bool = False
-    default_role: str = "viewer"
+    default_role: str = "member"
     role_map: dict[str, str] = field(default_factory=dict)  # group DN (lower case) -> role
     ca_file: str = ""
 

@@ -109,7 +109,7 @@ else
     echo "    break-glass local admin 'rrm-admin' created; its password is in $ENVF (used on first start only)"
   fi
 fi
-# IPA users in none of the groups sign in as viewers (rrm's --ldap-default-role default)
+# IPA users in none of the groups sign in as members, who see only projects they are added to (rrm's --ldap-default-role default)
 UNITTXT="[Unit]
 Description=rrm web admin and webhook backend (FreeIPA realm $REALM)
 After=network-online.target

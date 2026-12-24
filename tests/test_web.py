@@ -2995,7 +2995,7 @@ def test_ldap_login_maps_groups_and_never_takes_over_local_accounts(web: Harness
     assert login("ann", ann_password) == 200
     assert web.db.one("SELECT role FROM users WHERE username='ann'")["role"] == "admin"
     assert login("bob", bob_password) == 200
-    assert web.db.one("SELECT role FROM users WHERE username='bob'")["role"] == "viewer"
+    assert web.db.one("SELECT role FROM users WHERE username='bob'")["role"] == "member"
     assert login("ann", secrets.token_urlsafe(24)) == 401
     assert login("nobody", secrets.token_urlsafe(24)) == 401
     assert login("bob", "") == 401  # an empty password must not be an anonymous bind
@@ -4730,20 +4730,20 @@ def test_invite_gives_an_existing_account_the_project_role(web: Harness) -> None
 
 
 @pytest.mark.parametrize("source", ["oidc", "ldap", "scim"])
-def test_external_accounts_can_default_to_member(web: Harness, source: str) -> None:
+def test_external_accounts_default_to_member(web: Harness, source: str) -> None:
     from rrm.web import scim
     from rrm.web.ldapauth import LDAP
     from rrm.web.oidc import OIDC
     if source == "oidc":
-        o = OIDC("https://idp.example", "rrm", "", "member", role_claim="groups", role_map={"devs": "approver", "guests": "member"})
+        o = OIDC("https://idp.example", "rrm", "", role_claim="groups", role_map={"devs": "approver", "guests": "member"})
         assert [o.role_for({"groups": g}) for g in ([], ["guests"], ["guests", "devs"])] == ["member", "member", "approver"]
     elif source == "ldap":
-        d = LDAP("ldaps://dir.example", "uid={user}", default_role="member", role_map={"cn=devs": "approver", "cn=guests": "member"})
+        d = LDAP("ldaps://dir.example", "uid={user}", role_map={"cn=devs": "approver", "cn=guests": "member"})
         assert [d.role_for(g) for g in ([], ["cn=guests"], ["cn=guests", "cn=devs"])] == ["member", "member", "approver"]
         with pytest.raises(ValueError):
             LDAP("ldaps://dir.example", "uid={user}", default_role="owner")
     else:
-        scim.Users(web.db, "member").create({"userName": "eve"}, "")
+        scim.Users(web.db).create({"userName": "eve"}, "")
         assert web.db.one("SELECT role FROM users WHERE username='eve'")["role"] == "member"
 
 

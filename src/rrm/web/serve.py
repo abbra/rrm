@@ -45,10 +45,10 @@ def serve(data_dir: str | Path, *, host: str, port: int, public_url: str = "", w
           secure_cookies: bool = False, admin_user: str = "", metrics_token: str = "", retention_days: int = 90, audit_retention_days: int = 365,
           tls_cert: str = "", tls_key: str = "", trusted_proxies: tuple[str, ...] = (), log_format: str = "text",
           backup_dir: str = "", backup_hours: float = 24.0, backup_keep: int = 7, backup_command: str = "", skills_dirs: tuple[str, ...] = (), skills_cwd: str = "", skill_timeout: int = 30, preflight_timeout: int = 600, lens_concurrency: int = 3, oidc_issuer: str = "", oidc_client_id: str = "",
-          oidc_default_role: str = "viewer", oidc_allowed_domain: str = "", oidc_role_claim: str = "",
+          oidc_default_role: str = "member", oidc_allowed_domain: str = "", oidc_role_claim: str = "",
           oidc_role_map: str = "", ldap_url: str = "", ldap_user_dn: str = "", ldap_starttls: bool = False,
-          ldap_default_role: str = "viewer", ldap_role_map: str = "", ldap_ca_file: str = "",
-          scim_token: str = "", scim_default_role: str = "viewer", block_private_urls: bool = False) -> int:
+          ldap_default_role: str = "member", ldap_role_map: str = "", ldap_ca_file: str = "",
+          scim_token: str = "", scim_default_role: str = "member", block_private_urls: bool = False) -> int:
     if bool(tls_cert) != bool(tls_key):
         raise SystemExit("--tls-cert and --tls-key must be given together")
     configure_logging(log_format)
