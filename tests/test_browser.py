@@ -591,14 +591,14 @@ def test_project_settings_protect_unsaved_changes(web: Harness, chrome: CDP) -> 
     set_name(original)
     assert not chrome.eval(f"({beforeunload})()")
     chrome.eval(f"document.querySelector('a[href=\"#/projects/{p['id']}/administration\"]').click()")
-    chrome.wait_for("document.querySelector('main h1')?.textContent.startsWith('Project administration:')")
+    chrome.wait_for(tab_is("Administration"))
     assert chrome.eval("window.prompts.length") == 1
 
     chrome.eval(f"location.hash = '#/projects/{p['id']}/settings'")
     chrome.wait_for("document.querySelector('form.wizard') !== null")
     set_name("Saved")
     chrome.eval("document.querySelector('form.wizard button[type=submit]').click()")
-    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Project settings: Saved'")
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Saved'")
     assert web.req("GET", f"/api/projects/{p['id']}")[1]["name"] == "Saved"
     assert not chrome.eval(f"({beforeunload})()")
     set_name("Discarded")
@@ -607,7 +607,7 @@ def test_project_settings_protect_unsaved_changes(web: Harness, chrome: CDP) -> 
     assert chrome.eval(f"{field}.value === 'Discarded'")
     chrome.eval("window.confirm = () => true")
     chrome.eval("history.back()")
-    chrome.wait_for("document.querySelector('main h1')?.textContent.startsWith('Project administration:')")
+    chrome.wait_for(tab_is("Administration"))
     assert web.req("GET", f"/api/projects/{p['id']}")[1]["name"] == "Saved"
 
 
@@ -623,7 +623,7 @@ def test_cancelled_settings_navigation_preserves_forward_history(web: Harness, c
     if not chrome.eval("Number.isInteger(window.navigation?.currentEntry?.index)"):
         pytest.skip("browser does not expose navigation entry indices")
     chrome.eval(f"document.querySelector('a[href=\"#/projects/{p['id']}/administration\"]').click()")
-    chrome.wait_for("document.querySelector('main h1')?.textContent.startsWith('Project administration:')")
+    chrome.wait_for(tab_is("Administration"))
     chrome.eval("history.back()")
     chrome.wait_for("document.querySelector('form.wizard') !== null")
     chrome.eval("(() => { const e = document.querySelector('form.wizard input[type=text]'); e.value = 'Unsaved'; e.dispatchEvent(new Event('input', {bubbles: true})); })()")
@@ -633,7 +633,7 @@ def test_cancelled_settings_navigation_preserves_forward_history(web: Harness, c
     assert chrome.eval("document.querySelector('form.wizard input[type=text]').value") == "Unsaved"
     chrome.eval("window.confirm = () => true")
     chrome.eval("history.forward()")
-    chrome.wait_for("document.querySelector('main h1')?.textContent.startsWith('Project administration:')")
+    chrome.wait_for(tab_is("Administration"))
 
 
 def test_users_and_teams_have_separate_views(web: Harness, chrome: CDP) -> None:  # noqa: F811
@@ -804,6 +804,7 @@ def test_project_controls_follow_project_roles(web: Harness, chrome: CDP) -> Non
     assert not chrome.eval("document.querySelector('main').innerText.includes('Enqueue manually')")
     visit(f"projects/{other['id']}/settings", "document.querySelector('main').innerText.includes('You do not have permission')")
     assert not chrome.eval("document.querySelector('form.wizard')")
+    assert not chrome.eval("document.querySelector('main .page-head .tabs')")
 
     visit(f"projects/{p['id']}", "document.querySelector('main a[href$=\"/settings\"]') !== null")
     assert chrome.eval("document.querySelector('main').innerText.includes('Enqueue manually')")
@@ -836,9 +837,7 @@ def test_project_use_and_settings_are_separate(web: Harness, chrome: CDP) -> Non
     assert chrome.eval("document.querySelector('main').innerText.includes('Delete project')")
     assert not chrome.eval("document.querySelector('form.wizard')")
     assert not chrome.eval("document.querySelector('main').innerText.includes('Enqueue manually')")
-    chrome.eval("document.querySelector('main a').click()")
-    chrome.wait_for("document.querySelector('form.wizard') !== null")
-    chrome.eval("document.querySelector('main a').click()")
+    chrome.eval(f"document.querySelector('main a[href=\"#/projects/{p['id']}\"]').click()")
     chrome.wait_for("document.querySelector('main').innerText.includes('Enqueue manually')")
 
 
@@ -891,7 +890,7 @@ def test_team_and_project_edit_wizards(web: Harness, chrome: CDP) -> None:  # no
     assert chrome.eval("document.querySelectorAll('.stepper a').length") == 4  # all but the current step are links
     set_("form.wizard input[type=text]", "Renamed")
     chrome.eval(f"{submit}.click()")
-    chrome.wait_for("document.querySelector('main h1').textContent === 'Project settings: Renamed'")
+    chrome.wait_for("document.querySelector('main h1').textContent === 'Renamed'")
     after = web.req("GET", f"/api/projects/{p['id']}")[1]
     assert after["name"] == "Renamed" and {**after, "name": ""} == {**before, "name": ""}
 

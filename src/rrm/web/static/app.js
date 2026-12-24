@@ -1858,18 +1858,26 @@ async function viewProject(id, page) {
   }
   const p = await api('GET', `/api/projects/${id}`);
   const admin = canManageProject(p.id);
+  const at = p.tracker || p;
+  const head = pageHead(p.name || p.slug, {
+    back: ['#/projects', 'Projects'],
+    desc: [`${at.forge} · ${at.repo}`, p.tracker && ` · ${t('pull requests on')} ${p.forge}: ${p.repo}`, !p.enabled && [' ', badge('disabled', 'warn')]],
+    tabs: admin ? [['', 'Overview'], ['/settings', 'Settings'], ['/administration', 'Administration']].map(([path, label]) =>
+      [`#/projects/${p.id}${path}`, label, path === (['settings', 'administration'].includes(page) ? `/${page}` : '')]) : [],
+  });
   if (page !== 'settings' && page !== 'administration') {
-    const root = h('div', null, h('p', null, h('a', { href: '#/projects' }, '← Projects')),
-      h('div', { class: 'row' }, h('h1', { class: 'grow' }, p.name || p.slug),
-        admin && h('a', { class: 'btn', href: `#/projects/${id}/settings` }, 'Project settings')),
+    const stat = (label, n, href) => h('a', { class: 'stat', href }, h('span', { class: 'num' }, n), h('span', { class: 'lbl' }, label));
+    const root = h('div', null, head,
+      h('div', { class: 'stats' },
+        stat('Awaiting review', p.counts.outbox_pending, `#/queue?status=pending&project=${p.id}`),
+        stat('Active jobs', p.counts.jobs_queued, `#/jobs?status=active&project=${p.id}`)),
       !p.worker_running && h('p', { class: 'injection' }, 'No local background worker is running. Jobs wait unless another worker processes them or an admin starts them with Run now in Manage jobs & deliveries.'),
       admin && projectActions(p, false));
     if (p.forge !== 'bugzilla') root.append(releaseNotesPanel(p.id));
     root.append(memoryPanel(p.id));
     return root;
   }
-  if (!admin) return h('div', null, h('p', null, h('a', { href: `#/projects/${p.id}` }, '← Project')),
-    h('h1', null, 'Project settings'), h('p', null, 'You do not have permission to manage this project.'));
+  if (!admin) return h('div', null, head, h('p', null, 'You do not have permission to manage this project.'));
   if (page === 'administration') {
     const del = btn('Delete project', async () => {
       if (!await askText('Delete project', { body: 'This permanently deletes the project, its queue, history and review memory.',
@@ -1878,8 +1886,7 @@ async function viewProject(id, page) {
       toast('Project deleted', 'ok');
       location.hash = '#/projects';
     }, 'danger');
-    return h('div', null, h('p', null, h('a', { href: `#/projects/${p.id}/settings` }, '← Project settings')),
-      h('h1', null, `Project administration: ${p.name || p.slug}`),
+    return h('div', null, head,
       projectActions(p, true), membersPanel(p.id), usagePanel(p.id), thresholdPanel(p.id), backtestPanel(p.id),
       state.session.role === 'admin' && h('div', { class: 'row' }, del));
   }
@@ -2003,10 +2010,7 @@ async function viewProject(id, page) {
     projectSettingsChanged = () => values() !== initial;
     projectSettingsHistoryIndex = window.navigation?.currentEntry?.index;
   }
-  return h('div', null, h('p', null, h('a', { href: `#/projects/${p.id}` }, '← Project')),
-    h('div', { class: 'row' }, h('h1', { class: 'grow' }, `Project settings: ${p.name || p.slug}`),
-      h('a', { class: 'btn', href: `#/projects/${p.id}/administration` }, 'Project administration')),
-    form);
+  return h('div', null, head, form);
 }
 
 function importButton(label, onload) {
