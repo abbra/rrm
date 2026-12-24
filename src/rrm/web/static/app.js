@@ -26,7 +26,8 @@ function h(tag, attrs, ...kids) {
     if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
     else el.setAttribute(k, v === true ? '' : (k === 'placeholder' || k === 'title' || k === 'aria-label') ? t(v) : v);
   }
-  for (const kid of kids.flat(Infinity)) if (kid != null && kid !== false) el.append(t(kid));
+  const verbatim = tag === 'textarea' || tag === 'code' || tag === 'pre';  // data, never interface text
+  for (const kid of kids.flat(Infinity)) if (kid != null && kid !== false) el.append(verbatim ? kid : t(kid));
   return el;
 }
 
@@ -62,7 +63,7 @@ const guard = (fn) => async (e) => {
 
 const btn = (text, onclick, cls = '') => h('button', { type: 'button', class: `btn ${cls}`.trim(), onclick: guard(onclick) }, text);
 const badge = (text, cls = '') => h('span', { class: `badge ${cls}`.trim() }, text);
-const chips = (arr) => (arr || []).map((x) => h('span', { class: 'chip' }, x));
+const chips = (arr) => (arr || []).map((x) => h('span', { class: 'chip' }, document.createTextNode(x)));  // labels are data: not translated
 const muted = (t) => h('span', { class: 'muted' }, t);
 
 const STATUS_CLS = {
