@@ -545,7 +545,7 @@ def test_account_is_separate_from_user_administration(web: Harness, chrome: CDP)
     assert not chrome.eval("document.querySelector('main').innerText.includes('Change password')")
     chrome.eval("document.querySelector('#account').click()")
     chrome.wait_for("document.querySelector('main h1')?.textContent === 'Account'")
-    assert chrome.eval("document.querySelector('main').innerText.includes('Change your password')")
+    assert chrome.eval("document.querySelector('main').innerText.includes('Change password')")
     assert chrome.eval("document.querySelector('main').innerText.includes('API tokens')")
     assert not chrome.eval("document.querySelector('main').innerText.includes('Add user')")
     assert chrome.eval("document.querySelector('#account').getAttribute('aria-current')") == "page"
