@@ -103,6 +103,11 @@ const STATUS_CLS = {
   queued: 'info', running: 'warn', done: 'ok', cancelled: '', ignored: '', rejected: 'bad',
 };
 const statusBadge = (s) => badge(s, STATUS_CLS[s] || '');
+const KIND_NAMES = {
+  review_pr: 'Review pull request', triage_issue: 'Triage issue', sync_issues: 'Sync issues', poll_project: 'Poll for new work',
+  ingest_issue: 'Remember issue', comment_reply: 'Reply to comment', pr_review: 'Pull request review', issue_triage: 'Issue triage',
+};
+const kindName = (k) => t(KIND_NAMES[k] || k);
 
 function when(iso) {
   if (!iso) return muted('—');
@@ -546,7 +551,7 @@ function needsPanel(d) {
     h('h2', null, `${t('Needs you')} (${d.needs_total})`),
     d.needs.length ? h('div', { class: 'needs' }, d.needs.map((n) => h('a', {
       class: 'need', href: `#/queue?status=${n.why.includes('publishing failed') ? 'failed' : 'pending'}&project=${n.project_id}&item=${n.id}`,
-    }, h('span', { class: 'who' }, n.project, badge(KIND_LABEL[n.kind] || n.kind, 'kind')),
+    }, h('span', { class: 'who' }, n.project, badge(kindName(n.kind), 'kind')),
     h('span', { class: 'what' }, n.title),
     h('span', { class: 'why' }, n.why.map((w) => badge(w, WHY_CLS[w] || 'warn')), when(n.created_at)))))
       : h('p', { class: 'muted' }, 'Nothing needs you right now.'),
@@ -628,7 +633,6 @@ async function viewDashboard() {
 // ---------------------------------------------------------------- review queue
 const VERDICT_CLS = { approve: 'ok', comment: 'info', request_changes: 'bad' };
 const SEV_CLS = { critical: 'bad', high: 'bad', error: 'bad', medium: 'warn', warning: 'warn', low: 'info', info: 'info' };
-const KIND_LABEL = { pr_review: 'PR review', issue_triage: 'Issue triage' };
 const pct = (x) => `${Math.round(x * 100)}%`;
 
 function canReview(item) {
@@ -1100,7 +1104,7 @@ async function outboxDetail(item, controls, reload, initialTab) {
   const admin = state.session.role === 'admin' || state.session.memberships?.[full.project_id] === 'admin';
   const root = h('article', { class: 'review' },
     h('div', { class: 'review-scroll' },
-      h('header', null, back, h('span', { class: 'grow muted' }, `${full.project_slug} / ${KIND_LABEL[full.kind] || full.kind} #${full.target_ref}`), prev, next),
+      h('header', null, back, h('span', { class: 'grow muted' }, `${full.project_slug} / ${kindName(full.kind)} #${full.target_ref}`), prev, next),
       h('h2', null, link(full.target_url, full.target_title || `#${full.target_ref}`)),
       h('div', { class: 'row' }, full.verdict && verdict(full), statusBadge(full.status), full.auto && badge('auto'),
         full.assignee && muted(`@${full.assignee}`), when(full.created_at), full.confidence != null && muted(`confidence ${pct(full.confidence)}`),
@@ -2289,7 +2293,7 @@ async function viewJob(q, [id]) {
     h('p', null, statusBadge(j.status), ` project ${j.project_slug} · attempts ${j.attempts} · created `, when(j.created_at),
       j.finished_at ? [' · finished ', when(j.finished_at)] : ''),
     j.error && h('p', { class: 'error' }, j.error),
-    j.outbox.length > 0 && h('p', null, 'Results: ', j.outbox.map((o) => h('a', { href: `#/queue?status=all&item=${o.id}` }, `#${o.id} ${o.kind} (${o.status}) `))),
+    j.outbox.length > 0 && h('p', null, 'Results: ', j.outbox.map((o) => h('a', { href: `#/queue?status=all&item=${o.id}` }, `#${o.id} ${kindName(o.kind)} (${o.status}) `))),
     h('h2', null, 'Log'),
     j.logs.length ? h('pre', { class: 'joblog' }, j.logs.map((l) => `${l.ts} ${l.level.padEnd(7)} ${l.msg}`).join('\n'))
       : h('p', { class: 'muted' }, 'No log lines were recorded for this job.'),
@@ -2339,7 +2343,7 @@ async function viewJobs(q) {
 
   const content = tab === 'jobs'
     ? table(['ID', 'Project', 'Kind', 'Ref', 'Status', 'Attempts', 'Error', 'Created', 'Finished', ...(manage ? [''] : [])], d.items.map((j) => [
-      h('a', { href: `#/job/${j.id}` }, `#${j.id}`), j.project_slug, j.kind, j.ref, statusBadge(j.status), j.attempts,
+      h('a', { href: `#/job/${j.id}` }, `#${j.id}`), j.project_slug, kindName(j.kind), j.ref, statusBadge(j.status), j.attempts,
       h('span', { title: j.error }, (j.error || '').slice(0, 80)), when(j.created_at), when(j.finished_at),
       ...(manage ? [canManageProject(j.project_id) && h('span', null,
         (j.status === 'failed' || j.status === 'cancelled') && btn('Retry', async () => {
