@@ -88,6 +88,13 @@ class CDP:
         raise AssertionError(f"timed out waiting for {js}")
 
 
+def answer(chrome: CDP, label: str) -> None:
+    """Press a button in the open in-app dialog and wait until the dialog is gone."""
+    chrome.wait_for("document.querySelector('dialog[open]') !== null")
+    chrome.eval(f"[...document.querySelectorAll('dialog[open] button')].find(b => b.textContent === {json.dumps(label)}).click()")
+    chrome.wait_for("document.querySelector('dialog') === null")
+
+
 @pytest.fixture
 def chrome(tmp_path: Path):
     port = socket.socket()
@@ -575,13 +582,13 @@ def test_project_settings_protect_unsaved_changes(web: Harness, chrome: CDP) -> 
     assert chrome.eval(f"location.hash === '#/projects/{p['id']}/settings' && {field}.value === 'Unsaved'")
     assert chrome.eval("history.length === window.historyLength")
     chrome.eval("document.querySelector('#logout').click()")
-    chrome.wait_for("window.prompts.length === 2")
-    assert chrome.eval("document.querySelector('form.wizard') !== null")
+    answer(chrome, "Cancel")
+    assert chrome.eval(f"{field}.value") == "Unsaved"
     set_name(original)
     assert not chrome.eval(f"({beforeunload})()")
     chrome.eval(f"document.querySelector('a[href=\"#/projects/{p['id']}/administration\"]').click()")
     chrome.wait_for("document.querySelector('main h1')?.textContent.startsWith('Project administration:')")
-    assert chrome.eval("window.prompts.length") == 2
+    assert chrome.eval("window.prompts.length") == 1
 
     chrome.eval(f"location.hash = '#/projects/{p['id']}/settings'")
     chrome.wait_for("document.querySelector('form.wizard') !== null")
@@ -592,7 +599,7 @@ def test_project_settings_protect_unsaved_changes(web: Harness, chrome: CDP) -> 
     assert not chrome.eval(f"({beforeunload})()")
     set_name("Discarded")
     chrome.eval("history.back()")
-    chrome.wait_for(f"window.prompts.length === 3 && location.hash === '#/projects/{p['id']}/settings'")
+    chrome.wait_for(f"window.prompts.length === 2 && location.hash === '#/projects/{p['id']}/settings'")
     assert chrome.eval(f"{field}.value === 'Discarded'")
     chrome.eval("window.confirm = () => true")
     chrome.eval("history.back()")
@@ -721,11 +728,11 @@ def test_notification_channels_separate_status_and_management(web: Harness, chro
     chrome.wait_for("document.querySelector('main h1')?.textContent === 'Manage notification channels'")
     assert chrome.eval("[...document.querySelectorAll('main button')].some(b => b.textContent === 'Test')")
     assert chrome.eval("[...document.querySelectorAll('main button')].some(b => b.textContent === 'Add channel…')")
-    chrome.eval("window.confirm = () => false")
     chrome.eval("[...document.querySelectorAll('main button')].find(b => b.textContent === 'Delete').click()")
+    answer(chrome, "Cancel")
     assert web.req("GET", "/api/channels")[1]["items"][0]["id"] == channel["id"]
-    chrome.eval("window.confirm = () => true")
     chrome.eval("[...document.querySelectorAll('main button')].find(b => b.textContent === 'Delete').click()")
+    answer(chrome, "Delete channel")
     chrome.wait_for("document.querySelector('main').innerText.includes('No channels yet.')")
     assert web.req("GET", "/api/channels")[1]["items"] == []
     chrome.eval("document.querySelector('main a[href=\"#/channels\"]').click()")
@@ -1137,11 +1144,11 @@ def test_retention_cleanup_is_separate_from_audit_browsing(web: Harness, chrome:
     chrome.eval("[...document.querySelectorAll('main a')].find(a => a.textContent === 'Retention cleanup').click()")
     chrome.wait_for("document.querySelector('main h1')?.textContent === 'Retention cleanup'")
     assert chrome.eval("location.hash.includes('q=needle')")
-    chrome.eval("window.confirm = () => false")
     chrome.eval("[...document.querySelectorAll('main button')].find(b => b.textContent === 'Run cleanup now').click()")
+    answer(chrome, "Cancel")
     assert web.db.one("SELECT 1 FROM events WHERE delivery_id='old'")
-    chrome.eval("window.confirm = () => true")
     chrome.eval("[...document.querySelectorAll('main button')].find(b => b.textContent === 'Run cleanup now').click()")
+    answer(chrome, "Delete old data")
     chrome.wait_for("document.querySelector('#toasts').innerText.includes('Removed 1 events')")
     assert not web.db.one("SELECT 1 FROM events WHERE delivery_id='old'")
     assert web.db.one("SELECT 1 FROM audit WHERE action='cleanup_now'")
