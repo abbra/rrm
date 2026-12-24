@@ -62,7 +62,8 @@ Each row names where it lives. Tick all that apply; state in the commit message 
 - [ ] Strings: English only unless the string is in an existing translated surface; if it is, add `de`, `fr`, `es`.
 
 ### 5. Documentation
-- [ ] `docs/WEB.md`: where the workflow is described, the policy keys with units and defaults, its states, what clears it, and its limits (`# shortcut:` in code, a sentence in docs).
+- [ ] `docs/WEB_USER_GUIDE.md`: what the workflow does for the user, its states and what clears it, in the words shown on screen.
+- [ ] `docs/WEB_DEVELOPER_GUIDE.md`: the policy keys with units and defaults, the API, and the limits (`# shortcut:` in code, a sentence in docs).
 - [ ] Anything unverified against a real service is said to be mock-tested.
 
 ### 6. Tests

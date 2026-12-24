@@ -1,7 +1,7 @@
 """OpenAPI 3.0 description generated from the route table, so it cannot drift from what the server serves.
 
 Only what the routes themselves know is described: paths, methods, path parameters, authentication and the
-least role. Request/response bodies are documented in docs/WEB.md.
+least role. The notable request bodies are documented in docs/WEB_DEVELOPER_GUIDE.md.
 """
 
 from __future__ import annotations
