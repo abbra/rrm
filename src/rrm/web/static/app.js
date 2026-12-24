@@ -62,6 +62,37 @@ const guard = (fn) => async (e) => {
   }
 };
 
+// In-app confirm/prompt on the native <dialog>: focus stays inside and Esc cancels.
+// Resolves to value() of the confirmed dialog, or null when it was cancelled.
+function dialog(title, { body = [], ok = 'Continue', danger = false, valid = () => true, value = () => true, alt } = {}) {
+  return new Promise((resolve) => {
+    let result = null;
+    const finish = (v) => { result = v; box.close(); };
+    const submit = h('button', { type: 'submit', class: `btn ${danger ? 'danger solid' : 'primary'}`, autofocus: !danger }, ok);
+    const refresh = () => { submit.disabled = !valid(); };
+    const box = h('dialog', { class: 'dialog', 'aria-labelledby': 'dialog-title', onclose: () => { box.remove(); resolve(result); } },
+      h('form', { oninput: refresh, onchange: refresh, onsubmit: (e) => { e.preventDefault(); if (valid()) finish(value()); } },
+        h('h2', { id: 'dialog-title' }, title),
+        [body].flat().filter(Boolean).map((x) => (typeof x === 'string' ? h('p', null, x) : x)),
+        h('div', { class: 'row end' },
+          h('button', { type: 'button', class: 'btn', onclick: () => box.close() }, 'Cancel'),
+          alt && h('button', { type: 'button', class: 'btn', onclick: () => finish(alt.value) }, alt.label),
+          submit)));
+    refresh();
+    document.body.append(box);
+    box.showModal();
+    box.querySelector('input, textarea, select')?.focus();
+  });
+}
+// One text field; resolves to the trimmed text ('' when left empty) or null when cancelled.
+function askText(title, { label, value = '', help, type = 'text', attrs, required = true, body = [], valid = () => true, ...rest }) {
+  const c = type === 'textarea' ? h('textarea', { rows: 4, ...attrs }, value) : inp(type, value, attrs);
+  const text = () => (type === 'password' ? c.value : c.value.trim());
+  return dialog(title, { ...rest, body: [body, field(label, c, help)].flat(), value: text,
+    valid: () => (!required || text() !== '') && c.checkValidity() && valid(text()) });
+}
+const closeDialog = () => document.querySelector('dialog[open]')?.close();
+
 const btn = (text, onclick, cls = '') => h('button', { type: 'button', class: `btn ${cls}`.trim(), onclick: guard(onclick) }, text);
 const badge = (text, cls = '') => h('span', { class: `badge ${cls}`.trim() }, text);
 const chips = (arr) => (arr || []).map((x) => h('span', { class: 'chip' }, document.createTextNode(x)));  // labels are data: not translated
@@ -205,6 +236,7 @@ const go = (route, params) => {
 // ---------------------------------------------------------------- shell: auth + router
 function showAuth() {
   ++renderToken;
+  closeDialog();
   drafts.clear();
   projectSettingsChanged = null;
   state.queueKey = null;
@@ -279,6 +311,11 @@ function notifyToggle() {
   return h('p', null, h('label', null, box, ' Desktop notification when new results wait for approval and this tab is in the background'));
 }
 
+// Nothing changes under an open dialog: its answer is about what is on the page.
+function refreshPage() {
+  if (!document.hidden && !document.querySelector('dialog[open]')) state.refresh?.().catch(() => {});
+}
+
 let live = null;
 function startLive() {
   if (live || !window.EventSource) return;
@@ -291,7 +328,7 @@ function startLive() {
     clearTimeout(timer);
     timer = setTimeout(() => {
       notifyPending().catch(() => {});
-      if (!document.hidden && (state.queueKey || !busy())) state.refresh?.().catch(() => {});
+      if (state.queueKey || !busy()) refreshPage();
     }, 500);
   };
 }
@@ -317,6 +354,7 @@ const ROUTES = { dashboard: viewDashboard, workflow: viewWorkflow, needinfo: vie
 
 async function route(silent = false) {
   if (!state.session.authenticated) return;
+  closeDialog();
   if (!silent) document.getElementById('usermenu').hidePopover();
   const [path, query = ''] = location.hash.replace(/^#\/?/, '').split('?');
   const [name = 'dashboard', ...args] = path.split('/').filter(Boolean);
@@ -373,7 +411,7 @@ async function viewNeedinfo(q) {
   const close = btn('Close selected as incomplete', async () => {
     const items = picked((i) => ['waiting', 'reminded'].includes(i.stage));
     if (!items.length) throw new Error('Select at least one waiting or reminded request');
-    if (!confirm(`Close ${items.length} bug(s) as incomplete?`)) return;
+    if (!await dialog(t('Close {n} bug(s) as incomplete?', { n: items.length }), { body: 'The closing message is posted and the bugs are closed on Bugzilla.', ok: 'Close bugs', danger: true })) return;
     const r = await api('POST', '/api/needinfo/close', { items });
     toast(`${r.queued} close(s) approved for publishing${r.skipped ? `, ${r.skipped} skipped` : ''}`, 'ok');
     await route();
@@ -381,7 +419,7 @@ async function viewNeedinfo(q) {
   const reassign = btn('Reassign selected…', async () => {
     const items = picked(() => true);
     if (!items.length) throw new Error('Select at least one request');
-    const who = (prompt(`Ask whom instead? Bugzilla login (e-mail) for ${items.length} bug(s):`) || '').trim();
+    const who = await askText(t('Reassign {n} request(s)', { n: items.length }), { label: 'Ask whom instead?', help: 'Bugzilla login (e-mail).', ok: 'Reassign' });
     if (!who) return;
     const r = await api('POST', '/api/needinfo/reassign', { items, who });
     toast(`${r.reassigned} reassigned${r.skipped ? `, ${r.skipped} skipped` : ''}${r.errors.length ? `, ${r.errors.length} refused: ${r.errors[0]}` : ''}`, r.errors.length ? 'error' : 'ok');
@@ -390,7 +428,8 @@ async function viewNeedinfo(q) {
   const message = btn('Set reminder message…', async () => {
     const items = picked(() => true);
     if (!items.length) throw new Error('Select at least one request');
-    const text = prompt(`Reminder text for ${items.length} bug(s) ({days} = days waited). Leave empty to use the project's message again:`);
+    const text = await askText(t('Reminder message for {n} bug(s)', { n: items.length }), { label: 'Reminder text', type: 'textarea', required: false, ok: 'Set message',
+      help: '{days} is replaced by the days waited. Leave empty to use the project\'s message again.' });
     if (text === null) return;
     const r = await api('POST', '/api/needinfo/message', { items, message: text });
     toast(`${r.updated} updated${r.skipped ? `, ${r.skipped} skipped` : ''}`, 'ok');
@@ -399,10 +438,10 @@ async function viewNeedinfo(q) {
   const snooze = btn('Snooze selected…', async () => {
     const items = picked(() => true);
     if (!items.length) throw new Error('Select at least one request');
-    const text = prompt(`Hold back the automatic reminder and close of ${items.length} bug(s) for how many days? (0 lifts a snooze)`, '7');
+    const text = await askText(t('Snooze {n} request(s)', { n: items.length }), { label: 'Days', type: 'number', value: '7', attrs: { min: 0, max: 365, step: 1 }, ok: 'Snooze',
+      help: 'Holds back the automatic reminder and close. 0 lifts a snooze.' });
     if (text === null) return;
-    const days = Number(text.trim());
-    if (!Number.isInteger(days) || days < 0 || days > 365) throw new Error('Enter a whole number of days from 0 to 365');
+    const days = Number(text);
     const r = await api('POST', '/api/needinfo/snooze', { items, days });
     toast(`${r.updated} ${days ? 'snoozed' : 'woken'}${r.skipped ? `, ${r.skipped} skipped` : ''}`, 'ok');
     await route();
@@ -410,7 +449,7 @@ async function viewNeedinfo(q) {
   const note = btn('Add audit note…', async () => {
     const items = picked(() => true);
     if (!items.length) throw new Error('Select at least one request');
-    const text = (prompt(`Note for the audit log, one entry per bug (${items.length}):`) || '').trim();
+    const text = await askText(t('Add a note to {n} bug(s)', { n: items.length }), { label: 'Note', type: 'textarea', help: 'Saved in the audit log, one entry per bug.', ok: 'Add note' });
     if (!text) return;
     const r = await api('POST', '/api/needinfo/note', { items, note: text });
     toast(`${r.noted} noted${r.skipped ? `, ${r.skipped} skipped` : ''}`, 'ok');
@@ -434,11 +473,11 @@ async function viewNeedinfo(q) {
   const deleteNotes = btn('Delete audit notes', async () => {
     const items = picked(() => true);
     if (!items.length) throw new Error('Select at least one request');
-    if (!confirm(`Delete the audit notes of ${items.length} bug(s)? The removal itself stays in the audit log.`)) return;
+    if (!await dialog(t('Delete the audit notes of {n} bug(s)?', { n: items.length }), { body: 'The removal itself stays in the audit log.', ok: 'Delete notes', danger: true })) return;
     const r = await api('POST', '/api/needinfo/notes/delete', { items });
     notesBox.replaceChildren();
-    toast(`${r.deleted} note(s) deleted`, 'ok');
-  }, 'small');
+    toast(t('{n} note(s) deleted', { n: r.deleted }), 'ok');
+  }, 'small danger');
   const drop = btn('Drop pending reminders', async () => {
     const items = picked((i) => i.stage !== 'waiting');
     if (!items.length) throw new Error('Select at least one request with a pending reminder or close proposal');
@@ -637,7 +676,8 @@ async function viewQueue(q) {
     if (ids.some((id) => drafts.has(id))) throw new Error('Save selected drafts before applying a bulk action.');
     const add = parseList(addLabels.value);
     if (action === 'label' && !add.length) throw new Error('Enter labels');
-    if (action !== 'label' && !confirm(`${action === 'approve' ? 'Approve for publishing' : 'Drop'} ${ids.length} item(s)?`)) return;
+    if (action === 'approve' && !await dialog(t('Approve {n} item(s)?', { n: ids.length }), { body: 'They are published as soon as they have enough approvals.', ok: 'Approve' })) return;
+    if (action === 'drop' && !await dialog(t('Drop {n} item(s)?', { n: ids.length }), { body: 'Nothing is published for them.', ok: 'Drop', danger: true })) return;
     const r = await api('POST', '/api/outbox/bulk', { ids, action, add });
     toast(`${r.updated} of ${ids.length} updated`, 'ok');
     addLabels.value = '';
@@ -661,7 +701,7 @@ async function viewQueue(q) {
       onchange: (e) => { const f = saved.find((x) => String(x.id) === e.target.value); if (f) go('queue', { status: 'pending', project: '', q: '', ...f.filter }); },
     })),
     btn('Save this filter', async () => {
-      const name = prompt('Name for this filter');
+      const name = await askText('Save this filter', { label: 'Name', ok: 'Save' });
       if (!name) return;
       await api('POST', '/api/me/filters', { name, filter: filters });
       toast('Filter saved', 'ok');
@@ -828,7 +868,7 @@ async function viewQueue(q) {
   return root;
 }
 
-document.addEventListener('keydown', (e) => state.queueKey?.(e));
+document.addEventListener('keydown', (e) => { if (!document.querySelector('dialog[open]')) state.queueKey?.(e); });
 
 // Pairs each diff line with the findings that point at it (new-file side, same rule as the server's inline comments).
 function annotateDiff(diff, findings) {
@@ -948,8 +988,8 @@ async function outboxDetail(item, controls, reload, initialTab) {
     queue.inert = true;
     try { await fn(); } finally { queue.inert = false; }
   };
-  const discard = btn('Discard local changes', () => {
-    if (!confirm('Discard unsaved changes to this draft?')) return;
+  const discard = btn('Discard local changes', async () => {
+    if (!await dialog('Discard unsaved changes?', { body: 'The draft goes back to its last saved text.', ok: 'Discard changes', danger: true })) return;
     ta.value = full.body;
     lab.value = full.labels.join(', ');
     if (close) close.checked = full.close;
@@ -994,12 +1034,12 @@ async function outboxDetail(item, controls, reload, initialTab) {
     toggle.setAttribute('aria-label', `${toggle.textContent} ${f.pattern_key}`);
     return [active !== 'Diff' && f.file_path && f.line && btn('View in diff', () => show('Diff', f), 'small'),
       off && badge('Dismissed', 'dismissed'), editable && toggle, editable && btn('Edit', write(async () => {
-        const message = prompt('Finding text', f.message)?.trim();
+        const message = await askText('Edit finding', { label: 'Finding text', type: 'textarea', value: f.message, ok: 'Save' });
         if (message && message !== f.message) await changeFinding(f, { message });
       }), 'small')];
   }
   async function duplicate(value) {
-    if (!confirm('Replace the draft, labels and close action with this triage decision?')) return;
+    if (!await dialog(value ? t('Mark as duplicate of #{ref}?', { ref: value }) : 'Not a duplicate?', { body: 'This replaces the draft, the labels and the close action.', ok: 'Replace draft', danger: true })) return;
     await api('POST', `${path}/duplicate`, { duplicate_of: value });
     drafts.delete(id);
     await reload();
@@ -1045,9 +1085,10 @@ async function outboxDetail(item, controls, reload, initialTab) {
   const approve = retry ? 'Retry' : item.approvals || close ? 'Approve' : 'Approve & publish';
   const decide = async (action) => {
     if (action === 'drop') {
-      if (!confirm(`Drop ${full.project_slug} #${full.target_ref} and discard any unsaved changes?`)) return;
+      if (!await dialog(t('Drop {item}?', { item: `${full.project_slug} #${full.target_ref}` }), { body: 'Nothing is published. Unsaved changes are discarded.', ok: 'Drop', danger: true })) return;
     } else {
-      if (!confirm(`${t(approve)} ${full.project_slug} #${full.target_ref}?${close?.checked ? ' This will close the issue when published.' : ''}`)) return;
+      if (!await dialog(`${t(approve)} ${full.project_slug} #${full.target_ref}?`, { ok: approve,
+        body: [drafts.has(id) && 'Your unsaved changes are saved first.', close?.checked && 'This will close the issue when published.'] })) return;
       await save();
     }
     const result = await api('POST', `${path}/${action}`);
@@ -1071,7 +1112,7 @@ async function outboxDetail(item, controls, reload, initialTab) {
       tabs, content,
       h('div', { class: 'row' },
         editable && btn('Assign to me', write(() => assign(state.session.username)), 'small'),
-        editable && btn('Assign to…', write(() => assign(prompt('Username (empty to unassign)', full.assignee || ''))), 'small'),
+        editable && btn('Assign to…', write(async () => assign(await askText('Assign review', { label: 'Username', value: full.assignee || '', help: 'Leave empty to unassign.', required: false, ok: 'Assign' }))), 'small'),
         admin && (review || full.kind === 'issue_triage') && btn('Re-review', async () => {
           await api('POST', `/api/projects/${full.project_id}/enqueue`, { kind: review ? 'review_pr' : 'triage_issue', ref: full.target_ref });
           toast('Review queued; the result will appear as a new item', 'ok');
@@ -1373,7 +1414,8 @@ async function viewProjects(q, args) {
     h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Manage projects'),
       h('a', { class: 'btn', href: '#/projects/presets' }, 'Model presets'),
       importButton('Import project…', async (settings) => {
-        const slug = prompt('Slug for the new project', settings.slug || '');
+        const slug = await askText('Import project', { label: 'Slug for the new project', value: settings.slug || '', ok: 'Import',
+          help: 'Used in the webhook URL; 1-40 characters of a-z, 0-9 and "-". Cannot be changed later.' });
         if (!slug) return;
         const r = await api('POST', '/api/projects/import', { settings, slug });
         toast('Project created; add its forge token in project settings', 'ok');
@@ -1416,7 +1458,7 @@ function presetsPanel() {
     out.replaceChildren(table(['Name', 'Model', 'Lenses', 'Description', ''], items.map((p) => [
       p.name, p.llm.provider + (p.llm.model ? ` (${p.llm.model})` : ''), p.policy.lenses?.join(', ') || '', p.description,
       admin && h('span', { class: 'row' }, btn('Edit', () => out.replaceChildren(editForm(p)), 'small'),
-        btn('Delete', async () => { if (!confirm(`Delete preset ${p.name}? Projects that used it keep their settings.`)) return; await api('DELETE', `/api/presets/${p.id}`); toast('Preset deleted', 'ok'); await paint(); }, 'small danger')),
+        btn('Delete', async () => { if (!await dialog(t('Delete preset "{name}"?', { name: p.name }), { body: 'Projects that used it keep their settings.', ok: 'Delete preset', danger: true })) return; await api('DELETE', `/api/presets/${p.id}`); toast('Preset deleted', 'ok'); await paint(); }, 'small danger')),
     ]), 'No presets yet. Save one from a project\'s Model step.'));
   };
   paint().catch(() => out.replaceChildren(h('p', { class: 'error' }, 'Could not load presets.')));
@@ -1424,7 +1466,9 @@ function presetsPanel() {
     btn('New preset', () => out.replaceChildren(editForm(blank)), 'small primary'),
     h('a', { class: 'btn small', href: '/api/presets/export', download: '' }, 'Export presets'),
     importButton('Import presets…', async (presets) => {
-      const overwrite = confirm('Replace presets that already have the same name?\nOK: replace them. Cancel: keep them and import only the new ones.');
+      const overwrite = await dialog('Import presets', { body: 'What should happen to presets that already have the same name?',
+        ok: 'Replace existing', alt: { label: 'Keep existing', value: false } });
+      if (overwrite === null) return;
       const r = await api('POST', '/api/presets/import', { presets, overwrite });
       toast(`${r.created} added, ${r.updated} replaced, ${r.skipped} skipped`, 'ok');
       await paint();
@@ -1808,7 +1852,8 @@ async function viewProject(id, page) {
     h('h1', null, 'Project settings'), h('p', null, 'You do not have permission to manage this project.'));
   if (page === 'administration') {
     const del = btn('Delete project', async () => {
-      if (prompt(`This permanently deletes the project, its queue, history and review memory.\nType "${p.slug}" to confirm.`) !== p.slug) return;
+      if (!await askText('Delete project', { body: 'This permanently deletes the project, its queue, history and review memory.',
+        label: t('Type "{name}" to confirm', { name: p.slug }), valid: (v) => v === p.slug, attrs: { autocomplete: 'off' }, ok: 'Delete project', danger: true })) return;
       await api('DELETE', `/api/projects/${p.id}`);
       toast('Project deleted', 'ok');
       location.hash = '#/projects';
@@ -2046,8 +2091,8 @@ function projectActions(p, admin) {
 async function confirmReplay(path, what, body = {}) {
   const d = await api('POST', path, { ...body, dry_run: true });
   if (!d.would_replay) { toast('Nothing to redeliver.', 'ok'); return false; }
-  const more = d.more || d.next_after ? ' (first batch; the rest follows in further batches)' : '';
-  return confirm(`${what}\n\nThis would replay ${d.would_replay} deliver${d.would_replay === 1 ? 'y' : 'ies'}${more}.`);
+  const more = d.more || d.next_after ? t(' (first batch; the rest follows in further batches)') : '';
+  return dialog('Redeliver webhooks?', { body: [what, t(d.would_replay === 1 ? 'This would replay 1 delivery{more}.' : 'This would replay {n} deliveries{more}.', { n: d.would_replay, more })], ok: 'Redeliver' });
 }
 
 function teamWizard(roles, users) {
@@ -2117,7 +2162,7 @@ async function teamsPanel(users) {
           editor.scrollIntoView?.({ block: 'nearest' });
         }, 'small'),
         btn('Delete', async () => {
-          if (!confirm(`Delete team "${team.name}"? Its projects stay, without a team.`)) return;
+          if (!await dialog(t('Delete team "{name}"?', { name: team.name }), { body: 'Its projects stay, without a team. Its members lose the role the team gave them.', ok: 'Delete team', danger: true })) return;
           await api('DELETE', `/api/teams/${team.id}`);
           await route();
         }, 'danger small'))]), 'No teams.'),
@@ -2278,7 +2323,7 @@ async function viewJobs(q) {
       byProject.set(c.dataset.project, [...(byProject.get(c.dataset.project) || []), +c.dataset.id]);
     });
     if (!byProject.size) throw new Error('Select at least one delivery');
-    if (!confirm(`Re-run ${[...byProject.values()].flat().length} delivery(ies) through their projects' current policies?`)) return;
+    if (!await dialog(t('Redeliver {n} webhook(s)?', { n: [...byProject.values()].flat().length }), { body: 'They run again through their projects\' current policies.', ok: 'Redeliver' })) return;
     let queued = 0;
     let ignored = 0;
     let skipped = 0;
@@ -2323,7 +2368,7 @@ async function viewJobs(q) {
       when(x.received_at), x.project_slug, x.event, statusBadge(x.outcome), x.http_status, x.reason,
       h('code', null, x.delivery_id), x.ip, x.size,
       ...(manage && state.session.role === 'admin' ? [x.has_payload ? btn('Redeliver', async () => {
-        if (!confirm(`Re-run this delivery through ${x.project_slug}'s current policy?`)) return;
+        if (!await dialog('Redeliver this webhook?', { body: t('It runs again through the current policy of {project}.', { project: x.project_slug }), ok: 'Redeliver' })) return;
         const r = await api('POST', `/api/deliveries/${x.id}/redeliver`);
         toast(`Redelivered: ${r.status}${r.reason ? ` (${r.reason})` : ''}`, 'ok');
         await route();
@@ -2431,7 +2476,7 @@ async function viewUsers(q, [page]) {
       }) }),
       when(u.created_at),
       btn('Delete', async () => {
-        if (!confirm(`Delete user "${u.username}"?`)) return;
+        if (!await dialog(t('Delete user "{name}"?', { name: u.username }), { body: 'They are signed out and can no longer use rrm.', ok: 'Delete user', danger: true })) return;
         await api('DELETE', `/api/users/${u.id}`);
         toast('User deleted', 'ok');
         await route();
@@ -2548,7 +2593,7 @@ async function viewChannels(q, [page]) {
           await route();
         }), ' ',
         btn('Delete', async () => {
-          if (!confirm(`Delete channel ${c.name}?`)) return;
+          if (!await dialog(t('Delete channel "{name}"?', { name: c.name }), { body: 'It gets no further notifications.', ok: 'Delete channel', danger: true })) return;
           await api('DELETE', `/api/channels/${c.id}`);
           await route();
         }, 'danger'))] : []),
@@ -2638,7 +2683,7 @@ async function viewAudit(q, [page]) {
       h('h1', null, 'Retention cleanup'),
       h('p', null, 'Delete finished data and audit entries older than their configured retention periods. Project retention overrides apply. This cannot be undone.'),
       btn('Run cleanup now', async () => {
-        if (!confirm('Delete finished data older than the retention settings now? This cannot be undone.')) return;
+        if (!await dialog('Run cleanup now?', { body: 'Finished data older than the retention settings is deleted. This cannot be undone.', ok: 'Delete old data', danger: true })) return;
         const { removed } = await api('POST', '/api/maintenance/cleanup');
         const parts = Object.entries(removed).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`);
         toast(parts.length ? `Removed ${parts.join(', ')}` : 'Nothing to remove', 'ok');
@@ -2657,8 +2702,8 @@ async function viewAudit(q, [page]) {
 
 // ---------------------------------------------------------------- boot
 document.getElementById('logout').addEventListener('click', guard(async () => {
-  if (projectSettingsChanged?.() && !confirm(t('Sign out and discard unsaved project settings?'))) return;
-  if (drafts.size && !confirm('Sign out and discard unsaved drafts?')) return;
+  if ((projectSettingsChanged?.() || drafts.size) && !await dialog('Sign out?', { ok: 'Sign out', danger: true,
+    body: [projectSettingsChanged?.() && 'Unsaved project settings are discarded.', drafts.size > 0 && 'Unsaved drafts are discarded.'] })) return;
   await api('POST', '/api/logout');
   stopLive();
   state.session = { authenticated: false, setup_required: false };
@@ -2714,10 +2759,8 @@ window.addEventListener('hashchange', (e) => {
   projectSettingsChanged = null;
   route();
 });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) state.refresh?.().catch(() => {}); });
-setInterval(() => {
-  if (!document.hidden && (!state.queueKey || live?.readyState !== 1)) state.refresh?.().catch(() => {});
-}, 15000);
+document.addEventListener('visibilitychange', refreshPage);
+setInterval(() => { if (!state.queueKey || live?.readyState !== 1) refreshPage(); }, 15000);
 
 (async () => {
   try {
