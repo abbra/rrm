@@ -1069,7 +1069,7 @@ async function outboxDetail(item, controls, reload, initialTab) {
     await reload();
   }
   const names = [evidence, ...(review ? ['Diff'] : []), 'Draft', 'History'];
-  for (const key of names) tabs.append(btn(key, () => show(key)));
+  for (const key of names) tabs.append(h('button', { type: 'button', onclick: () => show(key) }, key));
   async function show(name, target) {
     active = name;
     names.forEach((key, i) => tabs.children[i].setAttribute('aria-pressed', String(key === name)));
@@ -1102,7 +1102,7 @@ async function outboxDetail(item, controls, reload, initialTab) {
   const assign = async (who) => {
     if (who === null) return;
     await api('POST', `${path}/assign`, { assignee: who });
-    toast('Assigned', 'ok');
+    toast(who ? 'Assigned' : 'Unassigned', 'ok');
     await reload();
   };
   const retry = full.status === 'failed';
@@ -1128,19 +1128,19 @@ async function outboxDetail(item, controls, reload, initialTab) {
       h('h2', null, link(full.target_url, full.target_title || `#${full.target_ref}`)),
       h('div', { class: 'row' }, full.verdict && verdict(full), statusBadge(full.status), full.auto && badge('auto'),
         full.assignee && muted(`@${full.assignee}`), when(full.created_at), full.confidence != null && muted(`confidence ${pct(full.confidence)}`),
-        full.duplicate_of && badge(`duplicate of #${full.duplicate_of}`, 'warn'), chips(full.labels)),
+        full.duplicate_of && badge(`duplicate of #${full.duplicate_of}`, 'warn'), chips(full.labels),
+        h('span', { class: 'item-tools' },
+          editable && full.assignee !== state.session.username && btn('Assign to me', write(() => assign(state.session.username)), 'small'),
+          editable && btn('Assign to…', write(async () => assign(await askText('Assign review', { label: 'Username', value: full.assignee || '', help: 'Leave empty to unassign.', required: false, ok: 'Assign' }))), 'small'),
+          admin && (review || full.kind === 'issue_triage') && btn('Re-review', async () => {
+            await api('POST', `/api/projects/${full.project_id}/enqueue`, { kind: review ? 'review_pr' : 'triage_issue', ref: full.target_ref });
+            toast('Review queued; the result will appear as a new item', 'ok');
+          }, 'small'))),
       item.approvals && h('p', { role: 'note' }, `${(d.approvals || []).length} of ${item.approvals[1]} approvals · ${(d.approvals || []).join(', ')}`),
       (d.unconfirmed || []).length > 0 && h('p', { class: 'injection', role: 'note' }, `Held for review: the second model did not confirm ${d.unconfirmed.length} finding(s): ${d.unconfirmed.map((f) => f.message).join('; ')}`),
       (d.injection || []).length > 0 && h('p', { class: 'injection', role: 'note' }, `Held for review: the submitted text looks like it tries to steer the model (${d.injection.join(', ')}). Check the review before publishing.`),
       full.error && h('pre', { class: 'error' }, full.error),
-      tabs, content,
-      h('div', { class: 'row' },
-        editable && btn('Assign to me', write(() => assign(state.session.username)), 'small'),
-        editable && btn('Assign to…', write(async () => assign(await askText('Assign review', { label: 'Username', value: full.assignee || '', help: 'Leave empty to unassign.', required: false, ok: 'Assign' }))), 'small'),
-        admin && (review || full.kind === 'issue_triage') && btn('Re-review', async () => {
-          await api('POST', `/api/projects/${full.project_id}/enqueue`, { kind: review ? 'review_pr' : 'triage_issue', ref: full.target_ref });
-          toast('Review queued; the result will appear as a new item', 'ok');
-        }, 'small'))),
+      tabs, content),
     (editable || draft) && h('footer', null,
       editable && btn('Drop', write(() => decide('drop')), 'danger'), h('span', { class: 'grow' }, dirty),
       editable && btn('Save draft', write(async () => { await save(); toast('Saved', 'ok'); await reload(); }), 'save-draft'),
