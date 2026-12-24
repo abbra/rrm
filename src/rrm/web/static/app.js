@@ -241,8 +241,8 @@ function showAuth() {
   field('Password', pass),
   codeField,
   h('button', { type: 'submit', class: 'btn primary' }, setup ? 'Create administrator' : 'Sign in'));
-  main.replaceChildren(form, !setup && state.session.passkeys && window.PublicKeyCredential && h('p', null, btn('Sign in with a passkey', guard(passkeyLogin))),
-    !setup && state.session.oidc && h('p', null, h('a', { class: 'btn', href: '/api/oidc/login' }, 'Sign in with single sign-on')));
+  main.replaceChildren(form, ...[!setup && state.session.passkeys && window.PublicKeyCredential && h('p', null, btn('Sign in with a passkey', guard(passkeyLogin))),
+    !setup && state.session.oidc && h('p', null, h('a', { class: 'btn', href: '/api/oidc/login' }, 'Sign in with single sign-on'))].filter(Boolean));
   user.focus();
 }
 
