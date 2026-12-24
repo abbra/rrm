@@ -1553,14 +1553,14 @@ function wizard(steps, rv, { createLabel, onRefresh, submit, free = false }) {
   return form;
 }
 
-// A collapsed "add" panel: the wizard inside only appears when asked for.
+// "Add" button for the page header and the panel it opens: the wizard inside only appears when asked for.
 function addPanel(label, make) {
-  const body = h('div', { hidden: true });
+  const body = h('section', { class: 'panel add', hidden: true });
   const open = btn(label, () => {
     body.hidden = !body.hidden;
-    if (!body.hidden) body.replaceChildren(make(() => { body.hidden = true; }));
+    if (!body.hidden) body.replaceChildren(make());
   }, 'primary');
-  return h('section', { class: 'panel add' }, open, body);
+  return [open, body];
 }
 
 // Bugzilla uses a product, not a repository. Keep the key next to its server, also for split trackers.
@@ -2168,12 +2168,13 @@ function teamMembersForm(team, roles, users, close) {
   return form;
 }
 
-const usersHead = (page) => pageHead('Users & teams', { tabs: [['#/users', 'Users', page !== 'teams'], ['#/users/teams', 'Teams', page === 'teams']] });
+const usersHead = (page, add) => pageHead('Users & teams', { actions: [add], tabs: [['#/users', 'Users', page !== 'teams'], ['#/users/teams', 'Teams', page === 'teams']] });
 
 async function viewTeams(users) {
   const d = await api('GET', '/api/teams');
   const editor = h('div');
-  return h('div', null, usersHead('teams'),
+  const [add, adding] = addPanel('Add team…', () => teamWizard(d.roles, users));
+  return h('div', null, usersHead('teams', add), adding,
     h('p', { class: 'muted' }, 'A team owns projects (set on the project) and gives its members a role on all of them. Quotas: number of projects and LLM tokens per day across the team.'),
     table(['Team', 'Projects', 'Quota', 'Daily tokens', 'Members', ''], d.items.map((team) => [
       team.name, team.projects.join(', '), team.max_projects || '∞', team.daily_llm_tokens || '∞',
@@ -2188,8 +2189,7 @@ async function viewTeams(users) {
           await api('DELETE', `/api/teams/${team.id}`);
           await route();
         }, 'danger small'))]), emptyState('No teams.', 'Add one to give several people the same role on a group of projects.')),
-    editor,
-    addPanel('Add team…', () => teamWizard(d.roles, users)));
+    editor);
 }
 
 function membersPanel(id) {
@@ -2484,7 +2484,8 @@ async function viewUsers(q, [page]) {
   if (d.role !== 'admin') return viewAccount();
   if (page === 'teams') return viewTeams(d);
   const teams = (await api('GET', '/api/teams')).items;
-  return h('div', null, usersHead('users'),
+  const [add, adding] = addPanel('Add user…', () => userWizard(d.roles, teams));
+  return h('div', null, usersHead('users', add), adding,
     table(['Username', 'Role', 'Created', ''], d.items.map((u) => [
       [u.username, u.username === d.me && [' ', badge('you', 'info')]],
       u.username === d.me ? u.role : sel(d.roles, u.role, { 'aria-label': `Role of ${u.username}`, onchange: guard(async (e) => {
@@ -2499,8 +2500,7 @@ async function viewUsers(q, [page]) {
         toast('User deleted', 'ok');
         await route();
       }, 'small danger'),
-    ])),
-    addPanel('Add user…', () => userWizard(d.roles, teams)));
+    ])));
 }
 
 const b64u = {
@@ -2598,10 +2598,12 @@ async function securityPanel() {
 async function viewChannels(q, [page]) {
   const manage = page === 'manage';
   const [d, projects] = await Promise.all([api('GET', '/api/channels'), manage ? api('GET', '/api/projects') : null]);
+  const [add, adding] = manage ? addPanel('Add channel…', () => channelWizard(d, projects.items)) : [];
   return h('div', null,
     pageHead(manage ? 'Manage notification channels' : 'Notifications', { back: manage && ['#/channels', 'Notifications'],
       desc: 'Where rrm reports results, failures and deadlines.',
-      actions: [!manage && h('a', { class: 'btn', href: '#/channels/manage' }, 'Manage notification channels')] }),
+      actions: [manage ? add : h('a', { class: 'btn', href: '#/channels/manage' }, 'Manage notification channels')] }),
+    adding,
     table(['Name', 'Kind', 'Target', 'Events', 'Last result', ...(manage ? [''] : [])], d.items.map((c) => [
       c.name + (c.enabled ? '' : ' (off)'), c.kind, c.target_hint, chips(c.events),
       c.last_at ? [when(c.last_at), ' ', c.last_error ? badge(c.last_error, 'bad') : badge('ok', 'ok')] : 'never',
@@ -2610,14 +2612,13 @@ async function viewChannels(q, [page]) {
           const r = await api('POST', `/api/channels/${c.id}/test`);
           toast(r.ok ? 'Sent' : r.error, r.ok ? 'ok' : 'error');
           await route();
-        }), ' ',
+        }, 'small'), ' ',
         btn('Delete', async () => {
           if (!await dialog(t('Delete channel "{name}"?', { name: c.name }), { body: 'It gets no further notifications.', ok: 'Delete channel', danger: true })) return;
           await api('DELETE', `/api/channels/${c.id}`);
           await route();
-        }, 'danger'))] : []),
-    ]), emptyState('No channels yet.', 'Send results and failures to Slack, e-mail, Jira, Linear or your own webhook.')),
-    manage && addPanel('Add channel…', () => channelWizard(d, projects.items)));
+        }, 'small danger'))] : []),
+    ]), emptyState('No channels yet.', 'Send results and failures to Slack, e-mail, Jira, Linear or your own webhook.')));
 }
 
 const KIND_INFO = {
