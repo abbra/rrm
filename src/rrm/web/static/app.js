@@ -550,7 +550,7 @@ async function viewWorkflow() {
       h('ul', { class: 'rules' }, ...st.rules.map((r) => h('li', null, r))),
       !last && h('span', { class: 'arrow', 'aria-hidden': 'true' }, '→'));
   };
-  return h('div', null, pageHead('Workflow', { desc: 'How work moves through each project, from arrival to publishing.' }), needsPanel(d),
+  return h('div', null, pageHead('Workflow', { desc: 'How work moves through each project, from arrival to publishing.' }),
     ...d.projects.map((p) => h('section', { class: `panel flow${p.enabled ? '' : ' off'}` },
       h('h2', null, h('a', { href: `#/projects/${p.id}` }, p.name || p.slug), !p.enabled && badge('disabled', '')),
       h('div', { class: 'pipeline' }, ...p.stages.map((st, i) => stage(st, i === p.stages.length - 1))),
@@ -567,11 +567,11 @@ function needsPanel(d) {
     h('h2', null, `${t('Needs you')} (${d.needs_total})`),
     d.needs.length ? h('div', { class: 'needs' }, d.needs.map((n) => h('a', {
       class: 'need', href: `#/queue?status=${n.why.includes('publishing failed') ? 'failed' : 'pending'}&project=${n.project_id}&item=${n.id}`,
-    }, h('span', { class: 'who' }, n.project, badge(kindName(n.kind), 'kind')),
-    h('span', { class: 'what' }, n.title),
-    h('span', { class: 'why' }, n.why.map((w) => badge(w, WHY_CLS[w] || 'warn')), when(n.created_at)))))
-      : h('p', { class: 'muted' }, 'Nothing needs you right now.'),
-    h('a', { href: '#/queue' }, 'Review queue'));
+    }, h('span', { class: 'what' }, n.title),
+    h('span', { class: 'who' }, `${n.project} · ${kindName(n.kind)}`),
+    h('span', { class: 'why' }, n.why.filter((w) => w !== 'unassigned').map((w) => badge(w, WHY_CLS[w] || 'warn')), when(n.created_at)))))
+      : emptyState('Nothing needs you right now.', 'New results appear here when they wait for a decision.'),
+    d.needs_total > d.needs.length && h('a', { href: '#/queue' }, 'Show all in the review queue'));
 }
 
 const eventRows = (items, full) => table(
