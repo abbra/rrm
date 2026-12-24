@@ -109,6 +109,14 @@ const KIND_NAMES = {
 };
 const kindName = (k) => t(KIND_NAMES[k] || k);
 
+// The same top of page everywhere. back: [href, label]; tabs: [[href, label, current], ...]
+const pageHead = (title, { desc, back, actions = [], tabs = [] } = {}) => h('header', { class: 'page-head' },
+  back && h('a', { class: 'back', href: back[0] }, back[1]),
+  h('div', { class: 'title' }, h('div', { class: 'grow' }, h('h1', null, title), desc && h('p', { class: 'muted' }, desc)),
+    actions.some(Boolean) && h('div', { class: 'row' }, actions)),
+  tabs.length > 0 && h('div', { class: 'tabs' }, tabs.map(([href, label, current]) => h('a', { href, 'aria-current': current ? 'page' : null }, label))));
+// Why a list is empty, and what to do about it.
+const emptyState = (title, help, action) => h('div', { class: 'empty' }, h('strong', null, title), help && h('p', { class: 'muted' }, help), action);
 function when(iso) {
   if (!iso) return muted('—');
   const t = Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(iso) ? iso : `${iso.replace(' ', 'T')}Z`);
@@ -122,7 +130,7 @@ function when(iso) {
 // On narrow screens each row becomes a card with the column names as labels (CSS, .stack); a header that is not
 // plain text (a select-all checkbox) keeps the table scrolling sideways instead, so that control stays reachable.
 function table(head, rows, empty = 'Nothing to show.') {
-  if (!rows.length) return h('p', { class: 'muted' }, empty);
+  if (!rows.length) return typeof empty === 'string' ? emptyState(empty) : empty;
   const stack = head.every((x) => typeof x === 'string');
   return h('div', { class: stack ? 'table-wrap stack' : 'table-wrap' }, h('table', null,
     h('thead', null, h('tr', null, head.map((x) => h('th', { scope: 'col' }, x)))),
@@ -498,9 +506,10 @@ async function viewNeedinfo(q) {
     await route();
   }, 'small');
   return h('div', null,
-    h('div', { class: 'row' }, h('h1', { class: 'grow' }, manage ? 'Manage needinfo' : 'Needinfo'),
-      admin && h('a', { class: 'btn', href: `#/needinfo${qs({ project, who, stage, manage: manage ? '' : '1' })}` }, manage ? 'Back to needinfo' : 'Manage needinfo')),
-    h('p', { class: 'muted' }, 'Bugzilla bugs where rrm asked the reporter for information and the flag is still set, oldest request first. A request disappears when the reporter answers or the bug is closed.'),
+    pageHead(manage ? 'Manage needinfo' : 'Needinfo', {
+      back: manage && [`#/needinfo${qs({ project, who, stage })}`, 'Needinfo'],
+      desc: 'Bugzilla bugs waiting for an answer from their reporter, oldest first. A request disappears when the reporter answers or the bug is closed.',
+      actions: [admin && !manage && h('a', { class: 'btn', href: `#/needinfo${qs({ project, who, stage, manage: '1' })}` }, 'Manage needinfo')] }),
     filters,
     chipsOf.length > 0 && h('p', null, ...chipsOf.map((t) => h('span', { class: 'chip' }, t))),
     manage && h('div', null,
@@ -516,7 +525,8 @@ async function viewNeedinfo(q) {
       i.who, `${i.days} d`,
       badge(i.stage, NEEDINFO_CLS[i.stage] ?? 'warn'),
       i.pending_followup_id || i.failed_followup_id ? h('a', { href: `#/queue?status=${i.pending_followup_id ? 'pending' : 'failed'}&project=${i.project_id}&item=${i.pending_followup_id || i.failed_followup_id}` }, 'Review') : i.snoozed_until ? `snoozed until ${i.snoozed_until.slice(0, 10)}` : i.reminds_in != null ? `reminder in ${i.reminds_in} d` : '',
-    ]), 'No open needinfo requests.'),
+    ]), emptyState('No open needinfo requests', project || who || stage ? 'No request matches these filters.' : 'Requests appear when rrm asks a Bugzilla reporter for missing information.',
+      (project || who || stage) && h('a', { href: `#/needinfo${qs({ manage: manage ? '1' : '' })}` }, 'Reset filters'))),
     d.total > d.items.length && h('p', { class: 'muted' }, `Showing the ${d.items.length} oldest of ${d.total}.`));
 }
 
@@ -534,7 +544,7 @@ async function viewWorkflow() {
       h('ul', { class: 'rules' }, ...st.rules.map((r) => h('li', null, r))),
       !last && h('span', { class: 'arrow', 'aria-hidden': 'true' }, '→'));
   };
-  return h('div', null, h('h1', null, 'Workflow'), needsPanel(d),
+  return h('div', null, pageHead('Workflow', { desc: 'How work moves through each project, from arrival to publishing.' }), needsPanel(d),
     ...d.projects.map((p) => h('section', { class: `panel flow${p.enabled ? '' : ' off'}` },
       h('h2', null, h('a', { href: `#/projects/${p.id}` }, p.name || p.slug), !p.enabled && badge('disabled', '')),
       h('div', { class: 'pipeline' }, ...p.stages.map((st, i) => stage(st, i === p.stages.length - 1))),
@@ -542,7 +552,7 @@ async function viewWorkflow() {
         h('a', { href: `#/queue?status=dropped&project=${p.id}&recent=7d` }, `${p.dropped} dropped (7 days)`),
         p.failed.jobs > 0 && h('a', { class: 'bad', href: `#/jobs?status=failed&project=${p.id}` }, `${p.failed.jobs} failed jobs`),
         p.failed.outbox > 0 && h('a', { class: 'bad', href: `#/queue?status=failed&project=${p.id}` }, `${p.failed.outbox} failed to publish`)))),
-    d.projects.length === 0 && h('p', { class: 'muted' }, 'No projects yet.'));
+    d.projects.length === 0 && emptyState('No projects yet.', 'Each project shows its stages here.', h('a', { href: '#/projects' }, 'Projects')));
 }
 
 // ---------------------------------------------------------------- dashboard
@@ -627,7 +637,7 @@ async function viewDashboard() {
   const token = renderToken;
   await paint();
   if (token === renderToken) state.refresh = paint;
-  return h('div', { class: 'overview' }, h('h1', null, 'Overview'), overview, analytics);
+  return h('div', { class: 'overview' }, pageHead('Overview'), overview, analytics);
 }
 
 // ---------------------------------------------------------------- review queue
@@ -823,7 +833,11 @@ async function viewQueue(q) {
             item.findings != null && [item.assignee ? ' · ' : '', h('span', { class: 'finding-count' }, `${t('Findings')} ${item.findings}`)]),
           h('span', { class: 'draft-flag', hidden: !drafts.has(item.id) }, 'Unsaved changes'))))));
     list.scrollTop = previousScroll;
-    if (!d.items.length) list.append(h('p', { class: 'empty' }, 'No matching reviews. ', h('a', { href: '#/queue' }, 'Reset filters')));
+    if (!d.items.length) {
+      const plain = status === 'pending' && !project && !search && !assignee && !recent;
+      list.append(plain ? emptyState('All caught up', 'New results appear here when they wait for a decision.')
+        : emptyState('No matching reviews.', 'Nothing matches these filters.', h('a', { href: '#/queue' }, 'Reset filters')));
+    }
     pg.replaceChildren();
     if (offset || d.total > LIMIT) pg.append(pager(d.total, offset, (o) => go('queue', { ...filters, offset: o })));
     selection();
@@ -1401,21 +1415,23 @@ const summarizeReplay = (t) => `Replayed ${t.replayed}: ${t.queued} queued, ${t.
 
 async function viewProjects(q, args) {
   const id = args[0];
-  if (id === 'presets') return h('div', null, h('p', null, h('a', { href: '#/projects/manage' }, '← Manage projects')), presetsPanel());
+  if (id === 'presets') return presetsPage();
   if (id === 'new' || /^\d+$/.test(id || '')) return viewProject(id, args[1]);
   const items = (await api('GET', '/api/projects')).items;
+  const admin = state.session.role === 'admin';
+  const none = emptyState('No projects yet.', admin ? 'A project connects a repository or bug tracker to rrm.' : 'An administrator can add one or give you access.',
+    admin && h('a', { class: 'btn', href: '#/projects/new' }, 'New project'));
   if (id !== 'manage') return h('div', null,
-    h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Projects'),
-      state.session.role === 'admin' && h('a', { class: 'btn', href: '#/projects/manage' }, 'Manage projects')),
-    table(['Name', 'Repository', 'Enabled', 'Pending', 'Queued'], items.map((p) => [
+    pageHead('Projects', { desc: 'Repositories and bug trackers rrm works on.',
+      actions: [admin && h('a', { class: 'btn', href: '#/projects/manage' }, 'Manage projects')] }),
+    table(['Name', 'Repository', 'Status', 'Awaiting review', 'Active jobs'], items.map((p) => [
       h('a', { href: `#/projects/${p.id}` }, p.name || p.slug),
       p.host ? `${p.host}: ${p.repo}` : p.repo,
       badge(p.enabled ? 'enabled' : 'disabled', p.enabled ? 'ok' : ''),
       p.counts?.outbox_pending ?? 0, p.counts?.jobs_queued ?? 0,
-    ]), 'No projects yet.'));
+    ]), none));
   return h('div', null,
-    h('p', null, h('a', { href: '#/projects' }, '← Projects')),
-    h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Manage projects'),
+    pageHead('Manage projects', { back: ['#/projects', 'Projects'], actions: [
       h('a', { class: 'btn', href: '#/projects/presets' }, 'Model presets'),
       importButton('Import project…', async (settings) => {
         const slug = await askText('Import project', { label: 'Slug for the new project', value: settings.slug || '', ok: 'Import',
@@ -1425,17 +1441,17 @@ async function viewProjects(q, args) {
         toast('Project created; add its forge token in project settings', 'ok');
         location.hash = `#/projects/${r.id}/settings`;
       }),
-      h('a', { class: 'btn primary', href: '#/projects/new' }, 'New project')),
-    table(['Name', 'Slug', 'Forge', 'Repository', 'Enabled', 'Token'], items.map((p) => [
+      h('a', { class: 'btn primary', href: '#/projects/new' }, 'New project')] }),
+    table(['Name', 'Slug', 'Forge', 'Repository', 'Status', 'Token'], items.map((p) => [
       h('a', { href: `#/projects/${p.id}/settings` }, p.name || p.slug), p.slug, p.forge,
       p.host ? `${p.host}: ${p.repo}` : p.repo,
       badge(p.enabled ? 'enabled' : 'disabled', p.enabled ? 'ok' : ''),
       badge(p.has_token ? 'set' : 'missing', p.has_token ? 'ok' : 'warn'),
-    ]), 'No projects yet.'));
+    ]), none));
 }
 
 // Reusable model setups: a project's Model step can start from one and save its own as one.
-function presetsPanel() {
+function presetsPage() {
   const out = h('div');
   const admin = state.session.role === 'admin';
   const blank = { id: null, name: '', description: '', llm: { provider: 'heuristic', model: '', base_url: '' }, policy: {} };
@@ -1466,9 +1482,8 @@ function presetsPanel() {
     ]), 'No presets yet. Save one from a project\'s Model step.'));
   };
   paint().catch(() => out.replaceChildren(h('p', { class: 'error' }, 'Could not load presets.')));
-  const share = admin && h('div', { class: 'row' },
-    btn('New preset', () => out.replaceChildren(editForm(blank)), 'small primary'),
-    h('a', { class: 'btn small', href: '/api/presets/export', download: '' }, 'Export presets'),
+  const share = admin ? [
+    h('a', { class: 'btn', href: '/api/presets/export', download: '' }, 'Export presets'),
     importButton('Import presets…', async (presets) => {
       const overwrite = await dialog('Import presets', { body: 'What should happen to presets that already have the same name?',
         ok: 'Replace existing', alt: { label: 'Keep existing', value: false } });
@@ -1476,9 +1491,10 @@ function presetsPanel() {
       const r = await api('POST', '/api/presets/import', { presets, overwrite });
       toast(`${r.created} added, ${r.updated} replaced, ${r.skipped} skipped`, 'ok');
       await paint();
-    }));
-  return h('section', { class: 'panel' }, h('h2', null, 'Model presets'),
-    h('p', { class: 'muted' }, 'Reusable model, lens and price setups. Applying one copies its values into the project; API keys are never part of a preset.'), share, out);
+    }),
+    btn('New preset', () => out.replaceChildren(editForm(blank)), 'primary')] : [];
+  return h('div', null, pageHead('Model presets', { back: ['#/projects/manage', 'Manage projects'], actions: share,
+    desc: 'Reusable model, lens and price setups. Applying one copies its values into the project; API keys are never part of a preset.' }), out);
 }
 
 const HOWTO = {
@@ -1829,7 +1845,7 @@ function projectWizard(teams, presets) {
       location.hash = `#/projects/${saved.id}`;
     },
   });
-  return h('div', null, h('p', null, h('a', { href: '#/projects' }, '← Projects')), h('h1', null, 'New project'), form,
+  return h('div', null, pageHead('New project', { back: ['#/projects/manage', 'Manage projects'] }), form,
     h('p', { class: 'muted' }, 'Every other option (paths, labels, notifications, limits and more) is in project settings once it exists.'));
 }
 
@@ -2288,10 +2304,9 @@ function memoryPanel(id) {
 async function viewJob(q, [id]) {
   const j = await api('GET', `/api/jobs/${encodeURIComponent(id || '')}`);
   return h('div', null,
-    h('p', null, h('a', { href: '#/jobs' }, '← Jobs')),
-    h('h1', null, `Job #${j.id}: ${j.kind} ${j.ref}`),
-    h('p', null, statusBadge(j.status), ` project ${j.project_slug} · attempts ${j.attempts} · created `, when(j.created_at),
-      j.finished_at ? [' · finished ', when(j.finished_at)] : ''),
+    pageHead(`${kindName(j.kind)}${j.ref ? ` #${j.ref}` : ''}`, { back: ['#/jobs', 'Jobs & events'],
+      desc: [statusBadge(j.status), t(' Job #{id} · {project} · attempts {n} · created ', { id: j.id, project: j.project_slug, n: j.attempts }), when(j.created_at),
+        j.finished_at ? [' · finished ', when(j.finished_at)] : ''] }),
     j.error && h('p', { class: 'error' }, j.error),
     j.outbox.length > 0 && h('p', null, 'Results: ', j.outbox.map((o) => h('a', { href: `#/queue?status=all&item=${o.id}` }, `#${o.id} ${kindName(o.kind)} (${o.status}) `))),
     h('h2', null, 'Log'),
@@ -2365,7 +2380,8 @@ async function viewJobs(q) {
           toast(`Job #${j.id} cancelled`, 'ok');
           await route();
         }, 'small'))] : []),
-    ]), 'No jobs.')
+    ]), emptyState('No jobs.', status || project || search ? 'No job matches these filters.' : 'A job is created for each webhook, poll and manual run.',
+      (status || project || search) && h('a', { href: `#/jobs${qs({ manage: manage ? '1' : '' })}` }, 'Reset filters')))
     : tab === 'events' ? eventRows(d.items, true)
     : table([...(canSelect ? ['Select'] : []), 'Received', 'Project', 'Event', 'Outcome', 'HTTP', 'Reason', 'Delivery', 'From', 'Bytes', ...(manage && state.session.role === 'admin' ? [''] : [])], d.items.map((x) => [
       ...(canSelect ? [x.has_payload && canManageProject(x.project_id) ? cbox(false, { class: 'sel', 'aria-label': `Select delivery ${x.id}`, 'data-id': x.id, 'data-project': x.project_id }) : ''] : []),
@@ -2379,13 +2395,14 @@ async function viewJobs(q) {
       }, 'small') : ''] : []),
     ]), 'No webhook deliveries yet. Add the webhook on the forge, then use its "redeliver" or ping button.');
 
+  const other = (m) => `#/jobs${qs({ tab: tab === 'jobs' ? '' : tab, status, outcome, project, q: search, offset: offset || '', manage: m })}`;
   const root = h('div', null,
-    h('div', { class: 'row' }, h('h1', { class: 'grow' }, manage ? 'Manage jobs & deliveries' : 'Jobs & events'),
-      canManage && h('a', { class: 'btn', href: `#/jobs${qs({ tab: tab === 'jobs' ? '' : tab, status, outcome, project, q: search, offset: offset || '', manage: manage ? '' : '1' })}` }, manage ? 'Back to jobs & events' : 'Manage jobs & deliveries')),
-    h('div', { class: 'tabs' },
-      h('a', { href: `#/jobs${qs({ project, manage: manage ? '1' : '' })}`, 'aria-current': tab === 'jobs' ? 'page' : null }, 'Jobs'),
-      h('a', { href: `#/jobs${qs({ tab: 'events', project, manage: manage ? '1' : '' })}`, 'aria-current': tab === 'events' ? 'page' : null }, 'Events'),
-      h('a', { href: `#/jobs${qs({ tab: 'deliveries', project, manage: manage ? '1' : '' })}`, 'aria-current': tab === 'deliveries' ? 'page' : null }, 'Deliveries')),
+    pageHead(manage ? 'Manage jobs & deliveries' : 'Jobs & events', {
+      back: manage && [other(''), 'Jobs & events'],
+      desc: { jobs: 'What rrm is doing and has done.', events: 'What the forges reported.', deliveries: 'Every webhook request received, with its outcome.' }[tab],
+      actions: [canManage && !manage && h('a', { class: 'btn', href: other('1') }, 'Manage jobs & deliveries')],
+      tabs: [['', 'Jobs'], ['events', 'Events'], ['deliveries', 'Deliveries']].map(([key, label]) =>
+        [`#/jobs${qs({ tab: key, project, manage: manage ? '1' : '' })}`, label, tab === (key || 'jobs')]) }),
     h('div', { class: 'filters' },
       tab === 'jobs' && h('label', null, 'Status', sel([['', 'All'], ['active', 'Queued and running'], 'queued', 'running', 'done', 'failed', 'cancelled'], status,
         { onchange: (e) => go('jobs', { tab, status: e.target.value, project, q: search, manage: manage ? '1' : '' }) })),
@@ -2585,8 +2602,9 @@ async function viewChannels(q, [page]) {
   const manage = page === 'manage';
   const [d, projects] = await Promise.all([api('GET', '/api/channels'), manage ? api('GET', '/api/projects') : null]);
   return h('div', null,
-    h('div', { class: 'row' }, h('h1', { class: 'grow' }, manage ? 'Manage notification channels' : 'Notifications'),
-      h('a', { class: 'btn', href: manage ? '#/channels' : '#/channels/manage' }, manage ? 'Back to notifications' : 'Manage notification channels')),
+    pageHead(manage ? 'Manage notification channels' : 'Notifications', { back: manage && ['#/channels', 'Notifications'],
+      desc: 'Where rrm reports results, failures and deadlines.',
+      actions: [!manage && h('a', { class: 'btn', href: '#/channels/manage' }, 'Manage notification channels')] }),
     table(['Name', 'Kind', 'Target', 'Events', 'Last result', ...(manage ? [''] : [])], d.items.map((c) => [
       c.name + (c.enabled ? '' : ' (off)'), c.kind, c.target_hint, chips(c.events),
       c.last_at ? [when(c.last_at), ' ', c.last_error ? badge(c.last_error, 'bad') : badge('ok', 'ok')] : 'never',
@@ -2601,7 +2619,7 @@ async function viewChannels(q, [page]) {
           await api('DELETE', `/api/channels/${c.id}`);
           await route();
         }, 'danger'))] : []),
-    ]), 'No channels yet.'),
+    ]), emptyState('No channels yet.', 'Send results and failures to Slack, e-mail, Jira, Linear or your own webhook.')),
     manage && addPanel('Add channel…', () => channelWizard(d, projects.items)));
 }
 
@@ -2682,9 +2700,7 @@ async function viewAudit(q, [page]) {
   const context = qs({ q: search, offset: offset || '' });
   if (page === 'maintenance') {
     if (state.session.role !== 'admin') return h('p', { class: 'error' }, 'Only administrators can run cleanup.');
-    return h('div', null,
-      h('p', null, h('a', { href: `#/audit${context}` }, '← Audit log')),
-      h('h1', null, 'Retention cleanup'),
+    return h('div', null, pageHead('Retention cleanup', { back: [`#/audit${context}`, 'Audit log'] }),
       h('p', null, 'Delete finished data and audit entries older than their configured retention periods. Project retention overrides apply. This cannot be undone.'),
       btn('Run cleanup now', async () => {
         if (!await dialog('Run cleanup now?', { body: 'Finished data older than the retention settings is deleted. This cannot be undone.', ok: 'Delete old data', danger: true })) return;
@@ -2696,11 +2712,11 @@ async function viewAudit(q, [page]) {
   }
   const d = await api('GET', `/api/audit${qs({ q: search, limit: LIMIT, offset })}`);
   const text = (x) => (typeof x === 'string' ? x : JSON.stringify(x));
-  const exportLink = (fmt) => h('a', { class: 'btn small', href: `/api/audit/export${qs({ format: fmt, q: search })}`, download: '' }, `Export ${fmt.toUpperCase()}`);
-  return h('div', null, h('div', { class: 'row' }, h('h1', { class: 'grow' }, 'Audit log'), exportLink('csv'), exportLink('json'),
-    h('a', { class: 'btn small', href: `#/audit/maintenance${context}` }, 'Retention cleanup')),
+  const exportLink = (fmt) => h('a', { class: 'btn', href: `/api/audit/export${qs({ format: fmt, q: search })}`, download: '' }, t('Export {format}', { format: fmt.toUpperCase() }));
+  return h('div', null, pageHead('Audit log', { desc: 'Who did what, newest first.', actions: [exportLink('csv'), exportLink('json'),
+    h('a', { class: 'btn', href: `#/audit/maintenance${context}` }, 'Retention cleanup')] }),
     h('div', { class: 'filters' }, searchBox(search, (v) => go('audit', { q: v }))),
-    table(['When', 'Actor', 'Action', 'Detail'], d.items.map((a) => [when(a.at), a.actor, a.action, h('span', { class: 'msg' }, text(a.detail ?? ''))]), 'No audit entries.'),
+    table(['When', 'Actor', 'Action', 'Detail'], d.items.map((a) => [when(a.at), a.actor, a.action, h('span', { class: 'msg' }, text(a.detail ?? ''))]), search ? emptyState('No audit entries.', 'Nothing matches this search.', h('a', { href: '#/audit' }, 'Reset filters')) : 'No audit entries.'),
     pager(d.total, offset, (o) => go('audit', { q: search, offset: o })));
 }
 

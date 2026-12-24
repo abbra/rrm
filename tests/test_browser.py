@@ -514,7 +514,7 @@ def test_needinfo_management_is_separate_and_preserves_filters(web: Harness, chr
     chrome.eval("document.querySelectorAll('main details')[2].open = true")
     chrome.eval("[...document.querySelectorAll('main button')].find(b => b.textContent === 'Show audit notes').click()")
     chrome.wait_for("document.querySelector('main').innerText.includes('Audit notes (0)')")
-    chrome.eval("[...document.querySelectorAll('main a')].find(a => a.textContent === 'Back to needinfo').click()")
+    chrome.eval("[...document.querySelectorAll('main a')].find(a => a.textContent === 'Needinfo').click()")
     chrome.wait_for("document.querySelector('main h1')?.textContent === 'Needinfo'")
     assert not chrome.eval("location.hash.includes('manage=1')")
 
@@ -1072,7 +1072,7 @@ def test_jobs_management_is_separate_and_project_scoped(web: Harness, chrome: CD
     chrome.wait_for(f"document.querySelector('input[aria-label=\"Select delivery {delivery}\"]') !== null")
     assert chrome.eval("location.hash.includes('manage=1')")
     assert chrome.eval("[...document.querySelectorAll('main button')].filter(b => b.textContent === 'Redeliver').length") == 2
-    chrome.eval("[...document.querySelectorAll('main a')].find(a => a.textContent === 'Back to jobs & events').click()")
+    chrome.eval("[...document.querySelectorAll('main a')].find(a => a.textContent === 'Jobs & events').click()")
     chrome.wait_for("document.querySelector('main h1')?.textContent === 'Jobs & events'")
     assert not chrome.eval("document.querySelector('main input[type=checkbox]')")
 
