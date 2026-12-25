@@ -83,8 +83,9 @@ node --check src/rrm/web/static/app.js
 - `tests/test_browser.py` drives headless Chrome over DevTools with a small standard-library client. It fails on any script or console error, including CSP violations, and is skipped without a browser.
 - `pytest tests/test_web.py -k webhook_burst` sends each signed delivery twice from 8 threads and checks that every PR gets one job and one result. `RRM_LOAD_N` sets the size. It checks correctness, not capacity.
 - `deploy/smoke.sh` builds the container (`CONTAINERFILE` selects the file) and checks health, login, project creation, a signed webhook and `openssl`. It needs podman or docker and network access.
+- `deploy/check_secrets.sh` looks for credentials in tracked files (`pip install detect-secrets==1.5.0`). Generate sample credentials, for example with `secrets.token_hex()`, instead of writing them down: public scanners report even harmless ones.
 
-CI (`.github/workflows/test.yml`) runs the suite on Python 3.11–3.13, the syntax check, and the smoke test for both Containerfiles.
+CI (`.github/workflows/test.yml`) runs the suite on Python 3.11–3.13, the syntax check, the credential check, and the smoke test for both Containerfiles.
 
 ### Change the UI
 

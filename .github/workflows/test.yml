@@ -17,6 +17,15 @@ jobs:
       - run: pip install pytest .
       - run: node --check src/rrm/web/static/app.js
       - run: python -m pytest tests -q  # tests/test_browser.py runs on the runner's Chrome
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install detect-secrets==1.5.0
+      - run: ./deploy/check_secrets.sh
   # Builds each image and runs deploy/smoke.sh against it with the runner's podman. Containerfile.fedora is the Fedora base image;
   # podman inside a Fedora container does not work here (nested overlay mounts fail), so the runner itself is Ubuntu.
   container:
