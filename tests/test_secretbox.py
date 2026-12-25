@@ -81,8 +81,8 @@ def test_rotate_key_reencrypts_everything_and_swaps_key_file(tmp_path: Path, mon
     monkeypatch.delenv("RRM_SECRET_KEY", raising=False)
     db = WebDB(tmp_path / "web.db", load_box(tmp_path))
     pid = db.save_project(project)
-    cid = db.save_channel({"name": "n", "kind": "webhook", "target": "https://h/x", "events": ["job_failed"],
-                           "project_id": None, "enabled": True, "secret": channel_secret})
+    db.save_channel({"name": "n", "kind": "webhook", "target": "https://h/x", "events": ["job_failed"],
+                     "project_id": None, "enabled": True, "secret": channel_secret})
     old_key = (tmp_path / "secret.key").read_text()
     before = raw_row(tmp_path / "web.db")
     db.close()

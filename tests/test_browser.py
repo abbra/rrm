@@ -14,11 +14,12 @@ import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from helpers import BAD_DIFF, FakeIdP, Harness, MockForge, login_as, make_project, pr_payload
 from rrm.web.policy import DEFAULT_POLICY
-from test_web import BAD_DIFF, Harness, _login_as, make_project, pr_payload, web  # noqa: F401
 
 CHROME = next((p for p in map(shutil.which, ("google-chrome", "chromium", "chromium-browser")) if p), None)
 pytestmark = pytest.mark.skipif(CHROME is None, reason="no Chrome/Chromium installed")
@@ -135,7 +136,7 @@ def chrome(tmp_path: Path) -> Iterator[CDP]:
         yield cdp
 
 
-def test_every_page_renders_without_script_errors(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_every_page_renders_without_script_errors(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     web.hook(p, "pull_request", pr_payload(), "d1")
     web.drain()
@@ -189,7 +190,7 @@ def test_every_page_renders_without_script_errors(web: Harness, chrome: CDP) -> 
     assert not bad, bad
 
 
-def test_issue_technical_assessment_is_visible_and_not_html(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_issue_technical_assessment_is_visible_and_not_html(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     assessment = "Investigate the parser. <script>window.injected = true</script>"
     item = web.db.add_outbox(p["id"], None, "issue_triage", "22", title="Crash",
@@ -203,7 +204,7 @@ def test_issue_technical_assessment_is_visible_and_not_html(web: Harness, chrome
     assert chrome.eval("window.injected") is None
 
 
-def test_queue_rereview_enqueues_pr_and_issue_for_project_admins(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_queue_rereview_enqueues_pr_and_issue_for_project_admins(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     pr = web.db.add_outbox(p["id"], None, "pr_review", "7", title="Pull request", body="Review")
     issue = web.db.add_outbox(p["id"], None, "issue_triage", "22", title="Issue", body="Triage")
@@ -247,7 +248,7 @@ def test_queue_rereview_enqueues_pr_and_issue_for_project_admins(web: Harness, c
     assert not chrome.eval(f"!!{button}")
 
 
-def test_new_project_wizard_places_issues_and_pull_requests_on_different_forges(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_new_project_wizard_places_issues_and_pull_requests_on_different_forges(web: Harness, chrome: CDP) -> None:
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
     name, value = web.cookie.split("=", 1)
@@ -282,7 +283,7 @@ def test_new_project_wizard_places_issues_and_pull_requests_on_different_forges(
     assert p["policy"]["review_prs"] is True
 
 
-def test_new_project_wizard_reveals_steps_and_creates_the_project(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_new_project_wizard_reveals_steps_and_creates_the_project(web: Harness, chrome: CDP) -> None:
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
     name, value = web.cookie.split("=", 1)
@@ -317,7 +318,7 @@ def test_new_project_wizard_reveals_steps_and_creates_the_project(web: Harness, 
     assert made["repo"] == "acme/Widgets Core" and pol["publish"] == {"pr_review": "auto", "issue_triage": "auto"}
 
 
-def test_new_project_wizard_saves_its_lens_and_price_fields_in_the_policy(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_new_project_wizard_saves_its_lens_and_price_fields_in_the_policy(web: Harness, chrome: CDP) -> None:
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
     name, value = web.cookie.split("=", 1)
@@ -354,7 +355,7 @@ def test_new_project_wizard_saves_its_lens_and_price_fields_in_the_policy(web: H
     assert {k: v for k, v in pol.items() if k not in asked} == {k: v for k, v in DEFAULT_POLICY.items() if k not in asked}  # as if created through the API
 
 
-def test_wizard_starts_from_a_preset_and_saves_one(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_wizard_starts_from_a_preset_and_saves_one(web: Harness, chrome: CDP) -> None:
     web.app.setup_token = ""
     web.db.save_preset({"name": "Careful", "description": "two lenses", "llm": {"provider": "ollama", "model": "llama3:8b", "base_url": "http://gpu:11434"},
                         "policy": {"lenses": ["security", "tests"], "lens_models": ["tests: small"], "llm_prices": ["small: 1 2"], "lens_synthesis": False,
@@ -396,11 +397,11 @@ def test_wizard_starts_from_a_preset_and_saves_one(web: Harness, chrome: CDP) ->
     assert mine["llm"]["model"] == "llama3:8b" and mine["policy"]["lenses"] == ["security", "tests"] and "api_key" not in mine["llm"]
 
 
-def test_project_admin_cannot_edit_a_preset_address(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_project_admin_cannot_edit_a_preset_address(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     web.app.setup_token = ""
     web.db.save_preset({"name": "Internal", "llm": {"provider": "ollama", "model": "m", "base_url": "http://10.0.0.5:11434"}, "policy": {}})
-    _login_as(web, "lead", "viewer")
+    login_as(web, "lead", "viewer")
     web.db.set_member(p["id"], "lead", "admin")
     chrome.call("Runtime.enable")
     name, value = web.cookie.split("=", 1)
@@ -423,7 +424,7 @@ def test_project_admin_cannot_edit_a_preset_address(web: Harness, chrome: CDP) -
     assert chrome.eval(f"!{url}.readOnly && {url}.value === ''")
 
 
-def test_presets_are_renamed_and_edited_on_the_projects_page(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_presets_are_renamed_and_edited_on_the_projects_page(web: Harness, chrome: CDP) -> None:
     web.app.setup_token = ""
     web.db.save_preset({"name": "Careful", "llm": {"provider": "anthropic", "model": "big"}, "policy": {"lenses": ["security"]}})
     chrome.call("Runtime.enable")
@@ -454,7 +455,7 @@ def test_presets_are_renamed_and_edited_on_the_projects_page(web: Harness, chrom
     assert [p["name"] for p in only] == ["Thorough"] and only[0]["llm"]["model"] == "bigger" and only[0]["policy"]["lenses"] == ["security", "tests"]
 
 
-def test_bugzilla_wizard_has_a_needinfo_step_that_other_forges_skip(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_bugzilla_wizard_has_a_needinfo_step_that_other_forges_skip(web: Harness, chrome: CDP) -> None:
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
     name, value = web.cookie.split("=", 1)
@@ -490,7 +491,7 @@ def test_bugzilla_wizard_has_a_needinfo_step_that_other_forges_skip(web: Harness
     assert (pol["needinfo_remind_days"], pol["needinfo_close_days"]) == (7, 7)
 
 
-def test_needinfo_review_opens_its_actionable_followup(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_needinfo_review_opens_its_actionable_followup(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     followups = []
     for ref, title, verdict, status in (("5", "Crash", "needinfo_reminder", "pending"), ("6", "Freeze", "needinfo_close", "pending"),
@@ -533,7 +534,7 @@ def test_needinfo_review_opens_its_actionable_followup(web: Harness, chrome: CDP
         chrome.eval("location.hash = '#/needinfo'")
 
 
-def test_needinfo_management_is_separate_and_preserves_filters(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_needinfo_management_is_separate_and_preserves_filters(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     oid = web.db.add_outbox(p["id"], None, "issue_triage", "5", title="Crash", body="Please provide details", detail={"needinfo": "bob@example.org"})
     web.db.x("UPDATE outbox SET status='published', published_at=?, result_json=? WHERE id=?",
@@ -576,7 +577,7 @@ def test_needinfo_management_is_separate_and_preserves_filters(web: Harness, chr
     assert not chrome.eval("document.querySelector('main').innerText.includes('Manage needinfo')")
 
 
-def test_account_is_separate_from_user_administration(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_account_is_separate_from_user_administration(web: Harness, chrome: CDP) -> None:
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
     name, value = web.cookie.split("=", 1)
@@ -606,7 +607,7 @@ def test_account_is_separate_from_user_administration(web: Harness, chrome: CDP)
     chrome.wait_for("document.querySelector('main h1')?.textContent === 'Account' && !document.querySelector('main').hasAttribute('aria-busy')")
 
 
-def test_project_settings_protect_unsaved_changes(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_project_settings_protect_unsaved_changes(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
@@ -656,7 +657,7 @@ def test_project_settings_protect_unsaved_changes(web: Harness, chrome: CDP) -> 
     assert web.req("GET", f"/api/projects/{p['id']}")[1]["name"] == "Saved"
 
 
-def test_cancelled_settings_navigation_preserves_forward_history(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_cancelled_settings_navigation_preserves_forward_history(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
@@ -681,7 +682,7 @@ def test_cancelled_settings_navigation_preserves_forward_history(web: Harness, c
     chrome.wait_for(tab_is("Administration"))
 
 
-def test_users_and_teams_have_separate_views(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_users_and_teams_have_separate_views(web: Harness, chrome: CDP) -> None:
     web.db.create_user("viewer", web.password, "viewer")
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
@@ -710,7 +711,7 @@ def test_users_and_teams_have_separate_views(web: Harness, chrome: CDP) -> None:
     assert not chrome.eval("document.querySelector('main').innerText.includes('Add team…')")
 
 
-def test_add_user_and_channel_wizards(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_add_user_and_channel_wizards(web: Harness, chrome: CDP) -> None:
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
     name, value = web.cookie.split("=", 1)
@@ -762,7 +763,7 @@ def test_add_user_and_channel_wizards(web: Harness, chrome: CDP) -> None:  # noq
     assert [(c["kind"], c["events"]) for c in ch] == [("webhook", ["outbox_pending"])]
 
 
-def test_notification_channels_separate_status_and_management(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_notification_channels_separate_status_and_management(web: Harness, chrome: CDP) -> None:
     status, channel = web.req("POST", "/api/channels", {"name": "ops", "kind": "slack", "target": "https://example.invalid/h", "events": ["job_failed"]})
     assert status == 200
     web.db.create_user("viewer", web.password, "viewer")
@@ -799,7 +800,7 @@ def test_notification_channels_separate_status_and_management(web: Harness, chro
     assert not chrome.eval("document.querySelector('.panel.add')")
 
 
-def test_project_list_separates_browsing_from_management(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_project_list_separates_browsing_from_management(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
@@ -828,7 +829,7 @@ def test_project_list_separates_browsing_from_management(web: Harness, chrome: C
     assert not chrome.eval("document.querySelector('main a[href=\"#/projects/manage\"]')")
 
 
-def test_project_controls_follow_project_roles(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_project_controls_follow_project_roles(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     other = web.req("POST", "/api/projects", {"slug": "other", "name": "Other", "forge": "github", "repo": "acme/other"})[1]
     web.db.create_user("scoped", web.password, "viewer")
@@ -863,7 +864,7 @@ def test_project_controls_follow_project_roles(web: Harness, chrome: CDP) -> Non
     assert chrome.eval("document.querySelector('main').innerText.includes('Project roles')")
 
 
-def test_project_use_and_settings_are_separate(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_project_use_and_settings_are_separate(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
@@ -887,7 +888,7 @@ def test_project_use_and_settings_are_separate(web: Harness, chrome: CDP) -> Non
     chrome.wait_for("document.querySelector('main').innerText.includes('Look for new work')")
 
 
-def test_deleting_a_project_needs_its_name(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_deleting_a_project_needs_its_name(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     web.app.setup_token = ""
     name, value = web.cookie.split("=", 1)
@@ -917,7 +918,7 @@ def test_deleting_a_project_needs_its_name(web: Harness, chrome: CDP) -> None:  
     assert web.req("GET", f"/api/projects/{p['id']}")[0] == 404
 
 
-def test_team_and_project_edit_wizards(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_team_and_project_edit_wizards(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
@@ -970,7 +971,7 @@ def test_team_and_project_edit_wizards(web: Harness, chrome: CDP) -> None:  # no
     assert after["name"] == "Renamed" and {**after, "name": ""} == {**before, "name": ""}
 
 
-def test_overview_analytics_links_match_job_and_published_counts(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_overview_analytics_links_match_job_and_published_counts(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     queued = web.db.enqueue_job(p["id"], "review_pr", "queued")
     running = web.db.enqueue_job(p["id"], "review_pr", "running")
@@ -1012,7 +1013,7 @@ def test_overview_analytics_links_match_job_and_published_counts(web: Harness, c
     assert not chrome.eval(f"document.querySelector('.queue-item[data-id=\"{old}\"]')")
 
 
-def test_workflow_recent_links_match_project_and_time_counts(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_workflow_recent_links_match_project_and_time_counts(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     other = web.req("POST", "/api/projects", {"slug": "other", "name": "Other", "forge": "github", "repo": "acme/other"})[1]
     published = web.db.add_outbox(p["id"], None, "issue_triage", "1", body="", title="Recent published")
@@ -1061,7 +1062,7 @@ def test_workflow_recent_links_match_project_and_time_counts(web: Harness, chrom
     chrome.wait_for("location.hash.includes('recent=7d') && [...document.querySelectorAll('.queue-tools details select')].some(s => s.value === '7d')")
 
 
-def test_workflow_publishing_link_matches_project_and_status_count(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_workflow_publishing_link_matches_project_and_status_count(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     other = web.req("POST", "/api/projects", {"slug": "other", "name": "Other", "forge": "github", "repo": "acme/other"})[1]
     approved = web.db.add_outbox(p["id"], None, "issue_triage", "1", body="", title="Approved")
@@ -1090,7 +1091,7 @@ def test_workflow_publishing_link_matches_project_and_status_count(web: Harness,
     assert chrome.eval("document.querySelector('.queue-tools details select').value") == "in_flight"
 
 
-def test_workflow_job_links_match_project_and_status_counts(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_workflow_job_links_match_project_and_status_counts(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     other = web.req("POST", "/api/projects", {"slug": "other", "name": "Other", "forge": "github", "repo": "acme/other"})[1]
     queued = web.db.enqueue_job(p["id"], "review_pr", "alpha")
@@ -1124,7 +1125,7 @@ def test_workflow_job_links_match_project_and_status_counts(web: Harness, chrome
     assert not chrome.eval(f"document.querySelector('a[href=\"#/job/{foreign_failed}\"]')")
 
 
-def test_jobs_management_is_separate_and_project_scoped(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_jobs_management_is_separate_and_project_scoped(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     other = web.req("POST", "/api/projects", {"slug": "other", "name": "Other", "forge": "github", "repo": "acme/other"})[1]
     job = web.db.enqueue_job(p["id"], "review_pr", "1")
@@ -1184,7 +1185,7 @@ def test_jobs_management_is_separate_and_project_scoped(web: Harness, chrome: CD
     assert not chrome.eval("document.querySelector('main').innerText.includes('Manage jobs & deliveries')")
 
 
-def test_run_now_executes_only_the_selected_job_without_background_workers(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_run_now_executes_only_the_selected_job_without_background_workers(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     first = web.db.enqueue_job(p["id"], "review_pr", "1")
     selected = web.db.enqueue_job(p["id"], "review_pr", "2")
@@ -1204,7 +1205,7 @@ def test_run_now_executes_only_the_selected_job_without_background_workers(web: 
     assert web.db.one("SELECT target_ref FROM outbox WHERE job_id=?", (selected,))["target_ref"] == "2"
 
 
-def test_retention_cleanup_is_separate_from_audit_browsing(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_retention_cleanup_is_separate_from_audit_browsing(web: Harness, chrome: CDP) -> None:
     p = make_project(web, retention_days=30)
     web.db.x("INSERT INTO events(project_id, delivery_id, kind, status, received_at) VALUES (?,?,?,?,?)",
              (p["id"], "old", "issue", "queued", "2001-01-01T00:00:00+00:00"))
@@ -1244,7 +1245,7 @@ def test_retention_cleanup_is_separate_from_audit_browsing(web: Harness, chrome:
     assert not chrome.eval("[...document.querySelectorAll('main button')].some(b => b.textContent === 'Run cleanup now')")
 
 
-def test_tables_fit_a_phone(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_tables_fit_a_phone(web: Harness, chrome: CDP) -> None:
     pid = make_project(web)["id"]
     web.db.log_delivery(pid, "d1", "pull_request", "queued", 200, "", "203.0.113.9", 1234)
     web.app.setup_token = ""
@@ -1275,8 +1276,7 @@ def test_tables_fit_a_phone(web: Harness, chrome: CDP) -> None:  # noqa: F811
     assert chrome.eval("document.querySelectorAll('.stack td[data-label=Received]').length === 1")
 
 
-def test_bugzilla_product_picker_replaces_an_invalid_product(web: Harness, chrome: CDP) -> None:  # noqa: F811
-    from test_forges_rest import MockForge
+def test_bugzilla_product_picker_replaces_an_invalid_product(web: Harness, chrome: CDP) -> None:
 
     web.app.setup_token = ""
     name, value = web.cookie.split("=", 1)
@@ -1302,7 +1302,7 @@ def test_bugzilla_product_picker_replaces_an_invalid_product(web: Harness, chrom
         server.srv.shutdown()
 
 
-def test_settings_show_the_needinfo_section_for_bugzilla_projects(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_settings_show_the_needinfo_section_for_bugzilla_projects(web: Harness, chrome: CDP) -> None:
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
     name, value = web.cookie.split("=", 1)
@@ -1331,7 +1331,7 @@ def test_settings_show_the_needinfo_section_for_bugzilla_projects(web: Harness, 
     assert web.req("GET", f"/api/projects/{bz['id']}")[1]["policy"]["needinfo_flag"]
 
 
-def test_wizard_asks_for_escalation_quorum_and_stale_reminders(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_wizard_asks_for_escalation_quorum_and_stale_reminders(web: Harness, chrome: CDP) -> None:
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
     name, value = web.cookie.split("=", 1)
@@ -1369,7 +1369,7 @@ def test_wizard_asks_for_escalation_quorum_and_stale_reminders(web: Harness, chr
     assert (pol["stale_days"], pol["stale_close_days"]) == (30, 14)
 
 
-def test_needinfo_dashboard_has_project_reporter_and_state_filters(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_needinfo_dashboard_has_project_reporter_and_state_filters(web: Harness, chrome: CDP) -> None:
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
     name, value = web.cookie.split("=", 1)
@@ -1397,8 +1397,7 @@ def test_needinfo_dashboard_has_project_reporter_and_state_filters(web: Harness,
     assert chrome.eval("[...document.querySelectorAll('button')].some((b) => b.textContent === 'Drop pending reminders')")
 
 
-def test_invitation_survives_single_sign_on(web: Harness, chrome: CDP) -> None:  # noqa: F811
-    from test_web import FakeIdP
+def test_invitation_survives_single_sign_on(web: Harness, chrome: CDP) -> None:
     from rrm.web.oidc import OIDC
 
     class LocalIdP(FakeIdP):
@@ -1430,7 +1429,7 @@ def test_invitation_survives_single_sign_on(web: Harness, chrome: CDP) -> None: 
     assert [(m["username"], m["role"]) for m in web.db.members(p["id"])] == [("dana@corp.example", "viewer")]
 
 
-def test_invitation_link_creates_a_confined_account(web: Harness, chrome: CDP) -> None:  # noqa: F811
+def test_invitation_link_creates_a_confined_account(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     web.req("POST", "/api/projects", {"slug": "hidden", "name": "Hidden", "forge": "github", "repo": "acme/hidden"})
     web.app.setup_token = ""

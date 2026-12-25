@@ -64,7 +64,7 @@ You need Python 3.11 or later. Browser tests also need Chrome or Chromium, and t
 No forge or model is needed:
 
 ```sh
-pip install -e . pytest
+pip install -e . pytest ruff
 python deploy/demo_seed.py /tmp/rrm-demo
 RRM_ADMIN_PASSWORD='choose-a-password' rrm --data-dir /tmp/rrm-demo web serve --admin-user admin
 ```
@@ -76,11 +76,13 @@ Open <http://127.0.0.1:8080>. `deploy/demo_seed.py --more` adds long lists.
 ```sh
 python -m pytest tests -q                                   # everything
 python -m pytest tests/test_web.py tests/test_browser.py    # the web app
-node --check src/rrm/web/static/app.js
+ruff check --select F src tests deploy                      # undefined and unused names
+npx eslint@9 src/rrm/web/static                             # the same for the browser code
 ```
 
-- `tests/test_web.py` has the `Harness` that starts a real server on a free port. `tests/test_forges_rest.py` has `MockForge`.
+- `tests/helpers.py` has what several test modules need: `Harness` starts a real server on a free port, `MockForge` answers like a forge. The fixtures are in `tests/conftest.py`.
 - `tests/test_browser.py` drives headless Chrome over DevTools with a small standard-library client. It fails on any script or console error, including CSP violations, and is skipped without a browser.
+- `tests/fixtures/route_access.txt` lists who may call each endpoint. After adding a route or changing its role, run `RRM_UPDATE_ACCESS=1 pytest tests/test_routes.py` and review the difference.
 - `pytest tests/test_web.py -k webhook_burst` sends each signed delivery twice from 8 threads and checks that every PR gets one job and one result. `RRM_LOAD_N` sets the size. It checks correctness, not capacity.
 - `deploy/smoke.sh` builds the container (`CONTAINERFILE` selects the file) and checks health, login, project creation, a signed webhook and `openssl`. It needs podman or docker and network access.
 - `deploy/check_secrets.sh` looks for credentials in tracked files (`pip install detect-secrets==1.5.0`). Generate sample credentials, for example with `secrets.token_hex()`, instead of writing them down: public scanners report even harmless ones.

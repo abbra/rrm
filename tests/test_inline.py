@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import urllib.error
 from types import SimpleNamespace
 
-from rrm.forges import create_forge_adapter
+from helpers import MockForge, adapter
 from rrm.web.inline import inline_comments, new_side_lines
-from test_forges_rest import MockForge, adapter, mock  # noqa: F401
 
 DIFF = """\
 diff --git a/a.py b/a.py

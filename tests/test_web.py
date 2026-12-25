@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 
-from rrm.ingestors import parse_diff_submission
+from helpers import BAD_DIFF, FakeIdP, Harness, MockForge, issue_payload, login_as, make_project, pr_payload
 from rrm.topics import TopicClassifier
 from rrm.web import worker as worker_mod
 from rrm.web.db import WebDB, now_iso
@@ -27,171 +27,7 @@ from rrm.web.policy import normalize_policy
 from rrm.web.server import App, make_server
 from rrm.web.worker import Worker
 
-BAD_DIFF = """\
-diff --git a/src/auth/session.py b/src/auth/session.py
---- a/src/auth/session.py
-+++ b/src/auth/session.py
-@@ -1,2 +1,7 @@
- def load_session(raw):
-+    try:
-+        return eval(raw)
-+    except:
-+        return None
-"""
-
-
-class FakeAdapter:
-    """Records forge writes instead of calling a forge."""
-
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, Any]] = []
-        self.fail_labels = False
-        self.inline: list[dict[str, Any]] = []
-
-    diff_text = BAD_DIFF
-    commits: list[dict[str, str]] = []
-    ci: list[dict[str, str]] = []
-    description = ""
-
-    def fetch_ci(self, pr_id: str) -> list[dict[str, str]]:
-        return self.ci
-
-    files: dict[str, str] = {}
-
-    def fetch_file(self, pr_id: str, path: str) -> str | None:
-        return self.files.get(path)
-
-    def fetch_commits(self, pr_id: str) -> list[dict[str, str]]:
-        return self.commits
-
-    def fetch_submission(self, pr_id: str, classifier: TopicClassifier):
-        return parse_diff_submission(self.diff_text, classifier, title="auth: loader", author_name="alice",
-                                     author_email="alice@example.com", description=self.description, submission_id=f"github-pr-{pr_id}")
-
-    reviewers_error: str | None = None
-
-    def request_reviewers(self, pr_id, handles):
-        if self.reviewers_error:
-            raise RuntimeError(self.reviewers_error)
-        self.calls.append(("reviewers", (pr_id, handles)))
-        return {"ok": 1}
-
-    def post_review_body(self, pr_id, body, verdict="comment"):
-        self.calls.append(("review", (pr_id, verdict, body)))
-        return {"id": 1}
-
-    def post_review_inline(self, pr_id, body, verdict, comments):
-        self.inline = comments
-        return self.post_review_body(pr_id, body, verdict)
-
-    def post_issue_comment(self, issue_id, body):
-        self.calls.append(("comment", (issue_id, body)))
-        return {"id": 2}
-
-    def add_issue_labels(self, issue_id, labels):
-        if self.fail_labels:
-            raise RuntimeError("labels API down")
-        self.calls.append(("labels", (issue_id, labels)))
-        return {}
-
-    def add_pr_labels(self, pr_id, labels):
-        self.calls.append(("pr_labels", (pr_id, labels)))
-        return {}
-
-    def close_issue(self, issue_id, duplicate_of=""):
-        self.calls.append(("close", issue_id))
-        return {}
-
-    open_prs: list[dict[str, Any]] = []
-    open_issues: list[Any] = []
-
-    def list_open_prs(self, limit=100):
-        return self.open_prs
-
-    def fetch_issues(self, classifier, *, state="all", limit=50, **filters):
-        self.issue_filters = filters
-        return self.open_issues
-
-
 _REAL_PROJECT_ADAPTER = worker_mod.project_adapter  # the Harness replaces it with a fake
-
-
-class Harness:
-    def __init__(self, tmp: Path) -> None:
-        self.db = WebDB(tmp / "web.db")
-        self.worker = Worker(self.db, tmp)
-        self.app = App(self.db, tmp, worker=self.worker)
-        self.srv = make_server(self.app, "127.0.0.1", 0)
-        threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
-        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
-        self.cookie = ""
-        self.password = secrets.token_urlsafe(24)
-        self.metrics_token = secrets.token_urlsafe(24)
-
-    def req(self, method: str, path: str, body: Any = None, *, headers: dict[str, str] | None = None, raw: bytes | None = None,
-            csrf: bool = True) -> tuple[int, dict[str, Any]]:
-        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
-        h = dict(headers or {})
-        if csrf:
-            h["X-Requested-With"] = "rrm"
-        if self.cookie:
-            h["Cookie"] = self.cookie
-        r = urllib.request.Request(self.base + path, data=data, method=method, headers=h)
-        try:
-            resp = urllib.request.urlopen(r)
-        except urllib.error.HTTPError as e:
-            resp = e
-        sc = resp.headers.get("Set-Cookie")
-        if sc and "Max-Age=0" not in sc:
-            self.cookie = sc.split(";")[0]
-        return resp.status, json.loads(resp.read() or b"{}")
-
-    def login(self) -> None:
-        self.db.create_user("admin", self.password)
-        assert self.req("POST", "/api/login", {"username": "admin", "password": self.password})[0] == 200
-
-    def hook(self, project: dict[str, Any], event: str, payload: dict[str, Any], delivery: str, *, secret: str | None = None):
-        body = json.dumps(payload).encode()
-        sig = hmac.new((secret or project["webhook_secret"]).encode(), body, hashlib.sha256).hexdigest()
-        return self.req("POST", f"/hooks/{project['slug']}", raw=body, csrf=False, headers={
-            "X-GitHub-Event": event, "X-GitHub-Delivery": delivery, "X-Hub-Signature-256": f"sha256={sig}"})
-
-    def drain(self) -> None:
-        while self.worker.run_once():
-            pass
-
-    def close(self) -> None:
-        self.app.closing.set()
-        self.srv.shutdown()
-        self.db.close()
-
-
-@pytest.fixture
-def web(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    h = Harness(tmp_path)
-    h.adapter = FakeAdapter()  # type: ignore[attr-defined]
-    monkeypatch.setattr(worker_mod, "project_adapter", lambda project: h.adapter)  # type: ignore[attr-defined]
-    h.login()
-    yield h
-    h.close()
-
-
-def make_project(web: Harness, **policy: Any) -> dict[str, Any]:
-    status, p = web.req("POST", "/api/projects", {"slug": "demo", "name": "Demo", "forge": "github",
-                                                   "repo": "acme/demo", "policy": policy})
-    assert status == 200, p
-    return p
-
-
-def issue_payload(number: int, title: str, body: str, created: str) -> dict[str, Any]:
-    return {"action": "opened", "issue": {"number": number, "title": title, "body": body, "state": "open",
-                                          "user": {"login": "reporter"}, "labels": [], "created_at": created,
-                                          "updated_at": created, "html_url": f"https://example.test/issues/{number}"}}
-
-
-def pr_payload(number: int = 7, action: str = "opened") -> dict[str, Any]:
-    return {"action": action, "number": number, "pull_request": {"number": number, "title": "auth: loader",
-                                                                  "user": {"login": "alice"}, "labels": [], "draft": False}}
 
 
 def test_auth_and_csrf_guards(tmp_path: Path) -> None:
@@ -338,7 +174,6 @@ def test_policy_validation_and_secret_masking(web: Harness) -> None:
 
 def test_publish_through_real_github_adapter_against_mock_forge(tmp_path: Path) -> None:
     """Approve a duplicate-triage item and check the actual REST calls the worker makes."""
-    from test_forges_rest import MockForge
 
     mock = MockForge()
     h = Harness(tmp_path)
@@ -933,15 +768,9 @@ def test_native_tls_serves_https(tmp_path: Path) -> None:
         db.close()
 
 
-def _login_as(web: Harness, name: str, role: str) -> None:
-    web.db.create_user(name, web.password, role)
-    web.cookie = ""
-    assert web.req("POST", "/api/login", {"username": name, "password": web.password})[0] == 200
-
-
 def test_roles_limit_what_each_user_may_do(web: Harness) -> None:
     p = make_project(web)
-    _login_as(web, "viewer1", "viewer")
+    login_as(web, "viewer1", "viewer")
     s, sess = web.req("GET", "/api/session")
     assert sess["role"] == "viewer"
     assert web.req("GET", "/api/projects")[0] == 200 and web.req("GET", "/api/dashboard")[0] == 200
@@ -952,7 +781,7 @@ def test_roles_limit_what_each_user_may_do(web: Harness) -> None:
                                ("POST", "/api/outbox/bulk", {"ids": [1], "action": "drop"}),
                                ("POST", "/api/maintenance/cleanup", {}), ("POST", "/api/users", {"username": "u", "password": secrets.token_urlsafe(24)})):
         assert web.req(method, path, body)[0] == 403, path
-    _login_as(web, "approver1", "approver")
+    login_as(web, "approver1", "approver")
     assert web.req("POST", "/api/outbox/bulk", {"ids": [], "action": "drop"})[0] != 403  # allowed (validation may still 400)
     assert web.req("POST", f"/api/projects/{p['id']}/sync", {})[0] == 403
     assert web.req("GET", f"/api/projects/{p['id']}")[1]["webhook_secret"] == ""
@@ -1232,7 +1061,7 @@ def test_channel_validation_and_permissions(web: Harness) -> None:
     assert web.req("POST", "/api/channels", {**good, "project_id": 99})[0] == 400
     assert web.req("POST", "/api/channels", good)[0] == 200
     assert web.req("POST", "/api/channels", good)[0] == 409  # unique name
-    _login_as(web, "v", "viewer")
+    login_as(web, "v", "viewer")
     assert web.req("GET", "/api/channels")[0] == 403
 
 
@@ -1413,7 +1242,7 @@ def test_audit_export_csv_json_and_formula_guard(web: Harness) -> None:
     # exporting is itself audited, and only admins may do it
     assert any(a["action"] == "audit_export" for a in web.req("GET", "/api/audit")[1]["items"])
     web2 = web
-    _login_as(web2, "view", "viewer")
+    login_as(web2, "view", "viewer")
     assert get("/api/audit/export", web2.cookie)[0] == 403
 
 
@@ -1579,7 +1408,7 @@ def test_jobs_can_be_prioritised_cancelled_and_retried(web: Harness) -> None:
     assert web.req("POST", f"/api/jobs/{second}/cancel")[0] == 409  # already running
     assert web.req("POST", f"/api/jobs/{first}/cancel")[0] == 200
     assert web.db.claim_job() is None
-    assert web.req("GET", f"/api/jobs?status=cancelled")[1]["total"] == 1
+    assert web.req("GET", "/api/jobs?status=cancelled")[1]["total"] == 1
     assert web.req("POST", f"/api/jobs/{first}/priority", {"priority": 1})[0] == 409
     assert web.req("POST", f"/api/jobs/{first}/retry")[0] == 200
     assert web.db.claim_job()["id"] == first
@@ -2201,44 +2030,6 @@ def test_register_webhook_needs_public_url_and_token_then_reports_the_forge_resu
     monkeypatch.setattr("rrm.web.server.project_adapter", boom)
     s, out = web.req("POST", f"/api/projects/{p['id']}/webhook")
     assert s == 502 and "Resource not accessible" in out["error"]
-
-
-class FakeIdP:
-    """Stands in for the issuer's HTTP endpoints; the id_token carries whatever `claims` says."""
-
-    N = 161708982178154697622425428083507621534793510112826859546686236328749724089351055348336399247317518261327702899296231557490530290346310707494034880891575001223456025614978993331973914989067252356635142857411044874826313642354774275638314699530238534066108151185682089097931424828383773122127908224646488548061  # a throw-away 1024-bit test key
-    D = 76767167455433555891006605711797749686291647262313948673520334843829614048062774219104354080634490869988365238001500773862785577509718460282808386320684203530730616256824159896412409549559775029365971960017922445292576862585392392211927923364176198872736009219752990996652147900267851849414193023661149917665
-    jwks_calls = 0
-
-    def __init__(self) -> None:
-        self.claims: dict[str, Any] = {}
-        self.token_requests: list[dict[str, str]] = []
-        self.header: dict[str, Any] = {"alg": "RS256", "kid": "k1"}
-        self.tamper = False
-
-    def sign(self) -> str:
-        import base64
-        b = lambda o: base64.urlsafe_b64encode(json.dumps(o).encode()).decode().rstrip("=")  # noqa: E731
-        signing = f"{b(self.header)}.{b(self.claims)}".encode()
-        k = (self.N.bit_length() + 7) // 8
-        tail = bytes.fromhex("3031300d060960864801650304020105000420") + hashlib.sha256(signing).digest()
-        em = b"\x00\x01" + b"\xff" * (k - len(tail) - 3) + b"\x00" + tail
-        sig = pow(int.from_bytes(em, "big"), self.D, self.N).to_bytes(k, "big")
-        if self.tamper:
-            sig = bytes([sig[0] ^ 1]) + sig[1:]
-        return f"{signing.decode()}.{base64.urlsafe_b64encode(sig).decode().rstrip('=')}"
-
-    def __call__(self, url: str, data: dict[str, str] | None = None) -> dict[str, Any]:
-        if url.endswith("/.well-known/openid-configuration"):
-            return {"issuer": "https://idp.example", "authorization_endpoint": "https://idp.example/auth",
-                    "token_endpoint": "https://idp.example/token", "jwks_uri": "https://idp.example/jwks"}
-        if url == "https://idp.example/jwks":
-            import base64
-            self.jwks_calls += 1
-            return {"keys": [{"kty": "RSA", "kid": "k1", "n": base64.urlsafe_b64encode(self.N.to_bytes(128, "big")).decode().rstrip("="), "e": "AQAB"}]}
-        assert url == "https://idp.example/token" and data
-        self.token_requests.append(data)
-        return {"id_token": self.sign()}
 
 
 def _sso_flow(web: Harness, idp: FakeIdP, **claims: Any) -> tuple[int, str, str]:
@@ -2969,7 +2760,6 @@ def _fake_directory(users: dict[str, tuple[str, list[str]]]):
                     dn = ""
                     while True:
                         tag, body = L._read_message(conn)
-                        mid = 0
                         if tag == 0x60:
                             parts = L.children(body)
                             dn, pw = parts[1][1].decode(), parts[2][1].decode()
@@ -3834,7 +3624,6 @@ def test_project_reports_live_workers(web: Harness) -> None:
 def test_bugzilla_products_and_connection_use_only_the_selected_server_key(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
     from urllib.parse import parse_qs, urlsplit
 
-    from test_forges_rest import MockForge
 
     primary_key, entered_key, tracker_key, rotated_key = (secrets.token_urlsafe(24) for _ in range(4))
     monkeypatch.setenv("BUGZILLA_API_KEY", secrets.token_urlsafe(24))
@@ -3930,7 +3719,6 @@ def test_bugzilla_project_validation_and_webhook(web: Harness) -> None:
 
 
 def test_bugzilla_bug_is_triaged_over_rest_and_published_as_a_comment(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    from test_forges_rest import MockForge
 
     monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
 
@@ -3985,7 +3773,6 @@ def test_moving_the_project_home_to_the_tracker_slot_keeps_its_token_and_only_fo
 
 
 def test_split_project_reads_issues_from_the_tracker_and_keeps_prs_on_the_pr_forge(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    from test_forges_rest import MockForge
 
     monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
     mock = MockForge()
@@ -4027,7 +3814,6 @@ def test_split_project_reads_issues_from_the_tracker_and_keeps_prs_on_the_pr_for
 
 
 def test_bugzilla_needinfo_flag_is_set_on_the_reporter_once(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    from test_forges_rest import MockForge
 
     monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
     mock = MockForge()
@@ -4057,7 +3843,6 @@ def test_bugzilla_needinfo_flag_is_set_on_the_reporter_once(web: Harness, monkey
 
 
 def test_bugzilla_needinfo_is_cleared_when_the_reporter_answers_or_the_bug_closes(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    from test_forges_rest import MockForge
 
     monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
     mock = MockForge()
@@ -4098,7 +3883,6 @@ def test_bugzilla_needinfo_is_cleared_when_the_reporter_answers_or_the_bug_close
 
 
 def test_bugzilla_needinfo_is_cleared_when_the_bug_is_closed_and_found_by_polling(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    from test_forges_rest import MockForge
 
     monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
     mock = MockForge()
@@ -4128,7 +3912,6 @@ def test_bugzilla_needinfo_is_cleared_when_the_bug_is_closed_and_found_by_pollin
 def test_bugzilla_unanswered_needinfo_gets_a_reminder_then_an_incomplete_close(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
     from datetime import datetime, timedelta, timezone
 
-    from test_forges_rest import MockForge
 
     monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
     mock = MockForge()
@@ -4171,7 +3954,7 @@ def test_bugzilla_unanswered_needinfo_gets_a_reminder_then_an_incomplete_close(w
         assert s == 200 and rows[0][:2] == ["project", "ref"] and rows[1][1] == "5" and rows[1][4] == "bob@example.org" and rows[1][-1] == "waiting"
         assert len(list(_csv.reader(_io.StringIO(export("?who=nobody")[1])))) == 1  # filters apply: header only
         assert any(a["action"] == "needinfo_export" for a in web.req("GET", "/api/audit")[1]["items"])
-        _login_as(web, "view", "viewer")
+        login_as(web, "view", "viewer")
         assert export(cookie=web.cookie)[0] == 403
         _login_as_existing(web, "admin")
         assert web.worker.remind_needinfo() == 0  # too early
@@ -4308,7 +4091,6 @@ def test_queued_needinfo_reminders_are_dropped_once_there_is_nothing_left_to_wai
 
 
 def test_admin_can_send_needinfo_reminders_now_for_selected_requests(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    from test_forges_rest import MockForge
 
     monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
     mock = MockForge()
@@ -4335,7 +4117,7 @@ def test_admin_can_send_needinfo_reminders_now_for_selected_requests(web: Harnes
         assert [(r["status"], r["decided_by"]) for r in rem] == [("published", "admin")] and "still waiting" in rem[0]["body"]
         assert [i["stage"] for i in web.req("GET", "/api/needinfo")[1]["items"]] == ["reminded"]
         assert any(a["action"] == "needinfo_reminder" for a in web.req("GET", "/api/audit")[1]["items"])
-        _login_as(web, "view", "viewer")
+        login_as(web, "view", "viewer")
         assert web.req("POST", "/api/needinfo/remind", {"items": sel[:1]})[0] == 403
     finally:
         mock.srv.shutdown()
@@ -4351,12 +4133,11 @@ def test_admin_can_drop_pending_needinfo_reminders_and_close_proposals(web: Harn
     rows = {r["target_ref"]: (r["status"], r["decided_by"]) for r in web.db.q("SELECT target_ref, status, decided_by FROM outbox")}
     assert rows == {"5": ("dropped", "admin"), "6": ("dropped", "admin"), "7": ("pending", "")}
     assert web.req("POST", "/api/needinfo/drop", {"items": sel[:2]})[1] == {"dropped": 0, "skipped": 2}  # nothing pending any more
-    _login_as(web, "view", "viewer")
+    login_as(web, "view", "viewer")
     assert web.req("POST", "/api/needinfo/drop", {"items": sel[:1]})[0] == 403
 
 
 def test_admin_can_send_needinfo_close_proposals_now_for_selected_requests(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    from test_forges_rest import MockForge
 
     monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
     mock = MockForge()
@@ -4387,7 +4168,7 @@ def test_admin_can_send_needinfo_close_proposals_now_for_selected_requests(web: 
         row = web.db.one("SELECT status, close, decided_by, detail_json FROM outbox WHERE verdict='needinfo_close'")
         assert (row["status"], row["close"], row["decided_by"]) == ("published", 1, "admin") and '"INCOMPLETE"' in row["detail_json"]
         assert any(r[1] == "PUT" and "INCOMPLETE" in json.dumps(r[2]) for r in [(0, q["method"], q["json"]) for q in mock.requests])
-        _login_as(web, "view", "viewer")
+        login_as(web, "view", "viewer")
         assert web.req("POST", "/api/needinfo/close", {"items": sel[:1]})[0] == 403
         assert web.req("POST", "/api/needinfo/note", {"items": sel[:1], "note": "x"})[0] == 403
         assert web.req("GET", f"/api/needinfo/notes?items={p['id']}:5")[0] == 403
@@ -4398,7 +4179,6 @@ def test_admin_can_send_needinfo_close_proposals_now_for_selected_requests(web: 
 
 
 def test_admin_can_reassign_needinfo_requests_to_another_person(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    from test_forges_rest import MockForge
 
     monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
     mock = MockForge()
@@ -4431,14 +4211,13 @@ def test_admin_can_reassign_needinfo_requests_to_another_person(web: Harness, mo
         r = web.req("POST", "/api/needinfo/reassign", {"items": sel[:1], "who": "nobody@example.org"})[1]
         assert r["reassigned"] == 0 and len(r["errors"]) == 1
         assert [i["who"] for i in web.req("GET", "/api/needinfo")[1]["items"]] == ["carol@example.org"]
-        _login_as(web, "view", "viewer")
+        login_as(web, "view", "viewer")
         assert web.req("POST", "/api/needinfo/reassign", {"items": sel[:1], "who": "x@y"})[0] == 403
     finally:
         mock.srv.shutdown()
 
 
 def test_admin_can_set_the_needinfo_reminder_message_of_selected_requests(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    from test_forges_rest import MockForge
 
     monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
     mock = MockForge()
@@ -4467,7 +4246,7 @@ def test_admin_can_set_the_needinfo_reminder_message_of_selected_requests(web: H
         assert post({"items": sel[:1], "message": "Second try"})[1]["updated"] == 1 and body() == "Second try"
         assert post({"items": sel[:1], "message": ""})[1]["updated"] == 1 and "still waiting" in body()  # back to the project's text
         assert any(a["action"] == "needinfo_message" for a in web.req("GET", "/api/audit")[1]["items"])
-        _login_as(web, "view", "viewer")
+        login_as(web, "view", "viewer")
         assert post({"items": sel[:1], "message": "x"})[0] == 403
     finally:
         mock.srv.shutdown()
@@ -4579,7 +4358,7 @@ def test_model_presets_are_validated_saved_by_name_and_admin_only(web: Harness) 
     assert web.req("DELETE", f"/api/presets/{other['id']}")[0] == 200
     web.req("PUT", f"/api/presets/{saved['id']}", {**good, "name": "Careful"})
 
-    _login_as(web, "viewer1", "viewer")
+    login_as(web, "viewer1", "viewer")
     assert web.req("GET", "/api/presets")[0] == 200  # everyone can start from a preset
     assert web.req("POST", "/api/presets", good)[0] == 403 and web.req("PUT", f"/api/presets/{saved['id']}", good)[0] == 403 and web.req("DELETE", f"/api/presets/{saved['id']}")[0] == 403
     _login_as_existing(web, "admin")
@@ -4616,7 +4395,7 @@ def test_presets_export_and_import_between_servers(web: Harness) -> None:
     actions = [r["action"] for r in web.db.q("SELECT action FROM audit")]
     assert "preset_export" in actions and actions.count("preset_import") == 3
 
-    _login_as(web, "viewer2", "viewer")
+    login_as(web, "viewer2", "viewer")
     assert web.req("POST", "/api/presets/import", {"presets": doc})[0] == 403
 
 
@@ -4630,7 +4409,7 @@ def test_project_admin_cannot_send_server_credentials_elsewhere(web: Harness) ->
     own, evil = f"/api/projects/{p['id']}", "https://evil.example"
     app = {"app_id": "1", "installation_id": "2", "private_key": _pem(secrets.token_urlsafe(24))}
     assert web.req("PUT", own, {"github_app": app})[0] == 200
-    _login_as(web, "lead", "viewer")
+    login_as(web, "lead", "viewer")
     web.db.set_member(p["id"], "lead", "admin")
     for body in ({"token": "env:HOME"}, {"llm": {"api_key": "file:/etc/passwd"}}, {"webhook_secret": "env:HOME"},
                  {"host": evil}, {"host": evil, "token": " "}, {"forge": "gitlab"}, {"tracker": {"forge": "forgejo", "repo": "a/b", "host": evil}},
@@ -4657,7 +4436,7 @@ def test_project_admin_uses_private_addresses_only_from_presets(web: Harness, mo
     llm = lambda **kw: web.req("PUT", own, {"llm": kw})  # noqa: E731
     private = lambda: project_llm(web.db.get_project(p["id"])).private  # noqa: E731
     admin = web.cookie
-    _login_as(web, "lead", "viewer")
+    login_as(web, "lead", "viewer")
     web.db.set_member(p["id"], "lead", "admin")
     lead = web.cookie
     for url in ("http://10.0.0.5:11434", "http://127.0.0.1:11434", "http://localhost:1", "http://[::ffff:10.0.0.5]/", "http://100.64.0.1/", "http://0.0.0.0/"):
@@ -4717,7 +4496,7 @@ def test_forge_address_from_a_project_admin_stays_public(web: Harness, forge: st
     p = make_project(web)
     own, inside, public = f"/api/projects/{p['id']}", f"http://127.0.0.1:{srv.server_port}", "https://8.8.8.8"
     admin = web.cookie
-    _login_as(web, "lead", "viewer")
+    login_as(web, "lead", "viewer")
     web.db.set_member(p["id"], "lead", "admin")
     tracker = {"forge": forge, "repo": repo, "host": public, "token": "own"}
     assert web.req("PUT", own, {"tracker": tracker})[0] == 200
@@ -4765,7 +4544,7 @@ def test_member_sees_only_their_projects(web: Harness) -> None:
         web.db.x("UPDATE projects SET team_id=? WHERE id=?", (tid, proj["id"]))
     rows = {t: web.db.one(f"SELECT id FROM {t} WHERE project_id=?", (hidden["id"],))["id"] for t in ("outbox", "jobs", "deliveries")}
     before = web.req("GET", "/api/dashboard")[1]
-    _login_as(web, "ann", "member")
+    login_as(web, "ann", "member")
     web.db.set_member(mine["id"], "ann", "admin")
     # every readable endpoint: refused, or without a trace of the other project
     seen = set()
@@ -4847,7 +4626,7 @@ def test_invite_gives_an_existing_account_the_project_role(web: Harness) -> None
     admin = web.cookie
     low, high, spare = _invite(web, p["id"]), _invite(web, p["id"], role="approver"), _invite(web, p["id"])
     assert web.req("POST", "/api/invite/join", {"token": low})[0] == 409  # a global admin gains nothing
-    _login_as(web, "ann", "member")
+    login_as(web, "ann", "member")
     join = lambda token: web.req("POST", "/api/invite/join", {"token": token})[0]  # noqa: E731
     role = lambda: web.req("GET", "/api/session")[1]["memberships"].get(str(p["id"]))  # noqa: E731
     assert [join("nope"), join(low), role(), join(low)] == [404, 200, "viewer", 404]
