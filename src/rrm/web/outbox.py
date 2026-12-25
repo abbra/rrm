@@ -125,13 +125,6 @@ class Publishing(Item):
 class Published(Item):
     status = "published"
 
-    def annotate(self, **notes: Any) -> None:
-        self._annotate(**notes)
-
-    def needinfo_cleared(self) -> None:
-        with self._current() as row:
-            self._write(result={**row["result"], "needinfo_cleared": now_iso()})
-
 
 class Dropped(Item):
     status = "dropped"

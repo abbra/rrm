@@ -21,8 +21,7 @@ from ..reviewer import ReviewEngine
 from ..skills import ScriptRun, load_skills
 from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
-from . import backup, connect, consensus, followups, jobs, outbox, repoctx, replies, sarif
-from . import needinfo as needinfo_mod
+from . import backup, connect, consensus, followups, jobs, needinfo, outbox, replies, repoctx, sarif
 
 from .db import WebDB, now_iso
 from .metrics import TimedLLM, Timings
@@ -234,8 +233,8 @@ class Worker:
                 feed(ev, baseline)
                 batch -= made - before
         if policy["needinfo_flag"]:  # webhooks may be missing (Bugzilla has none built in): look again at every open request
-            for r in needinfo_mod.open_requests(self.db, project):
-                jobs.enqueue(self.db, pid, "ingest_issue", r["target_ref"])
+            for r in needinfo.open_requests(self.db, pid):
+                jobs.enqueue(self.db, pid, "ingest_issue", r.ref)
         if first:  # a project with nothing open still gets its baseline marker
             self.db.record_event(pid, "poll:start", "other", "other", "", "ignored", "polling started")
         return made
@@ -598,7 +597,7 @@ class Worker:
         if prio and prio not in labels:
             labels.append(prio)
         tripwires = injection.scan(item.title, item.body)
-        close = needinfo = False
+        close = ask = False
         if res.is_duplicate:
             body = triage_comment(res, dup_title) + pr_note
             if policy["duplicate_action"] in ("comment_label", "comment_close"):
@@ -608,7 +607,7 @@ class Worker:
             body = triage_comment(res, "") + pr_note
             if res.missing_info and policy["needs_info_label"]:
                 labels.append(policy["needs_info_label"])
-            needinfo = bool(res.missing_info and policy["needinfo_flag"] and connect.issue_view(project)["forge"] == "bugzilla" and item.author)
+            ask = bool(res.missing_info and policy["needinfo_flag"] and connect.issue_view(project)["forge"] == "bugzilla" and item.author)
         elif labels or pr_note:
             body = pr_note.strip()
         else:
@@ -619,7 +618,7 @@ class Worker:
             duplicate_of=res.duplicate_of if res.is_duplicate else "",
             detail={"summary": res.summary, "reasoning": res.reasoning, "technical_review": res.technical_review, "candidates": res.candidates,
                     "suggested_labels": res.suggested_labels, "missing_info": res.missing_info, "injection": tripwires, "related_prs": related_prs,
-                    **({"needinfo": item.author} if needinfo else {})},
+                    **({"needinfo": item.author} if ask else {})},
             auto=should_auto_publish(policy, "issue_triage", confidence=res.confidence, is_duplicate=res.is_duplicate)
                  and not tripwires and not res.technical_review,
         )
