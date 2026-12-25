@@ -59,7 +59,7 @@ def test_scim_changes_everything_or_nothing(db: WebDB) -> None:
 
 def test_an_identity_provider_account_has_no_password(db: WebDB) -> None:
     user = accounts.sso(db, "oidc|1", "dan", "viewer")
-    for guess in ("", "\0", "scrypt$00$00", accounts.NO_PASSWORD):
+    for guess in ("", "\0", "scrypt$00$00", accounts.NO_SIGN_IN):
         assert db.check_login(user["username"], guess) is None
     assert accounts.sso(db, "oidc|1", "renamed" * 20, "admin")["role"] == "viewer"  # found by its subject, role not synced
 

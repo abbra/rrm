@@ -46,7 +46,7 @@ def test_each_route_admits_exactly_the_callers_in_the_table(web: Harness) -> Non
                 if status == 200:
                     allowed.append(name)
             who = {len(CALLERS): "everyone", len(CALLERS) - 1: "signed in"}.get(len(allowed), " ".join(allowed))
-            rows.append(f"{method} {raw}{owner}: {who}")
+            rows.append(f"{method} {raw}{owner} -> {who}")
     text = "\n".join(sorted(rows)) + "\n"
     if os.environ.get("RRM_UPDATE_ACCESS"):
         TABLE.write_text(text)

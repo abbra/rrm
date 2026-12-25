@@ -1,177 +1,177 @@
-DELETE /api/channels/(\d+): admin
-DELETE /api/me/filters/(\d+): signed in
-DELETE /api/me/passkeys/(\d+): signed in
-DELETE /api/me/sessions/(\d+): signed in
-DELETE /api/me/tokens/(\d+): signed in
-DELETE /api/presets/(\d+): admin
-DELETE /api/projects/(\d+) [other project]: admin
-DELETE /api/projects/(\d+)/invites/(\d+) [other project]: admin
-DELETE /api/projects/(\d+)/invites/(\d+): project-admin admin
-DELETE /api/projects/(\d+)/members/([^/]+) [other project]: admin
-DELETE /api/projects/(\d+)/members/([^/]+): project-admin admin
-DELETE /api/projects/(\d+): admin
-DELETE /api/teams/(\d+)/members/([^/]+): admin
-DELETE /api/teams/(\d+): admin
-DELETE /api/users/(\d+): admin
-DELETE /scim/v2/Users/([^/]+): everyone
-GET /api/audit/export: admin
-GET /api/audit/feed: admin
-GET /api/audit: admin
-GET /api/channels: admin
-GET /api/dashboard: signed in
-GET /api/deliveries: signed in
-GET /api/events: signed in
-GET /api/jobs/(\d+) [other project]: viewer approver admin
-GET /api/jobs/(\d+): project-viewer project-approver project-admin viewer approver admin
-GET /api/jobs: signed in
-GET /api/me/filters: signed in
-GET /api/me/passkeys: signed in
-GET /api/me/sessions: signed in
-GET /api/me/tokens: signed in
-GET /api/me/totp: signed in
-GET /api/needinfo/export: admin
-GET /api/needinfo/notes/export: admin
-GET /api/needinfo/notes: admin
-GET /api/needinfo: signed in
-GET /api/oidc/callback: everyone
-GET /api/oidc/login: everyone
-GET /api/openapi.json: everyone
-GET /api/outbox/(\d+) [other project]: viewer approver admin
-GET /api/outbox/(\d+)/compare [other project]: viewer approver admin
-GET /api/outbox/(\d+)/compare: project-viewer project-approver project-admin viewer approver admin
-GET /api/outbox/(\d+)/diff [other project]: viewer approver admin
-GET /api/outbox/(\d+)/diff: project-viewer project-approver project-admin viewer approver admin
-GET /api/outbox/(\d+): project-viewer project-approver project-admin viewer approver admin
-GET /api/outbox: signed in
-GET /api/policy/defaults: viewer approver admin
-GET /api/presets/export: viewer approver admin
-GET /api/presets: signed in
-GET /api/projects/(\d+) [other project]: viewer approver admin
-GET /api/projects/(\d+)/export [other project]: viewer approver admin
-GET /api/projects/(\d+)/export: project-viewer project-approver project-admin viewer approver admin
-GET /api/projects/(\d+)/invites [other project]: admin
-GET /api/projects/(\d+)/invites: project-admin admin
-GET /api/projects/(\d+)/members [other project]: viewer approver admin
-GET /api/projects/(\d+)/members: project-viewer project-approver project-admin viewer approver admin
-GET /api/projects/(\d+)/memory [other project]: viewer approver admin
-GET /api/projects/(\d+)/memory: project-viewer project-approver project-admin viewer approver admin
-GET /api/projects/(\d+)/release-notes [other project]: viewer approver admin
-GET /api/projects/(\d+)/release-notes: project-viewer project-approver project-admin viewer approver admin
-GET /api/projects/(\d+)/threshold [other project]: viewer approver admin
-GET /api/projects/(\d+)/threshold: project-viewer project-approver project-admin viewer approver admin
-GET /api/projects/(\d+)/usage [other project]: viewer approver admin
-GET /api/projects/(\d+)/usage: project-viewer project-approver project-admin viewer approver admin
-GET /api/projects/(\d+): project-viewer project-approver project-admin viewer approver admin
-GET /api/projects: signed in
-GET /api/session: everyone
-GET /api/stats/feedback: signed in
-GET /api/stats/process: signed in
-GET /api/stats/trends: signed in
-GET /api/stream: signed in
-GET /api/teams: signed in
-GET /api/users: signed in
-GET /api/workflow: signed in
-GET /healthz: everyone
-GET /metrics: everyone
-GET /scim/v2/ServiceProviderConfig: everyone
-GET /scim/v2/Users/([^/]+): everyone
-GET /scim/v2/Users: everyone
-PATCH /scim/v2/Users/([^/]+): everyone
-POST /api/bugzilla/products: project-admin admin
-POST /api/channels/(\d+)/test: admin
-POST /api/channels: admin
-POST /api/deliveries/(\d+)/redeliver: admin
-POST /api/invite/accept: everyone
-POST /api/invite/join: signed in
-POST /api/invite: everyone
-POST /api/jobs/(\d+)/cancel [other project]: admin
-POST /api/jobs/(\d+)/cancel: project-admin admin
-POST /api/jobs/(\d+)/priority [other project]: admin
-POST /api/jobs/(\d+)/priority: project-admin admin
-POST /api/jobs/(\d+)/retry [other project]: admin
-POST /api/jobs/(\d+)/retry: project-admin admin
-POST /api/jobs/(\d+)/run [other project]: admin
-POST /api/jobs/(\d+)/run: project-admin admin
-POST /api/login: everyone
-POST /api/logout: signed in
-POST /api/maintenance/cleanup: admin
-POST /api/me/filters: signed in
-POST /api/me/passkeys/begin: signed in
-POST /api/me/passkeys/finish: signed in
-POST /api/me/sessions/revoke-others: signed in
-POST /api/me/tokens: signed in
-POST /api/me/totp/disable: signed in
-POST /api/me/totp/enable: signed in
-POST /api/me/totp/recovery-codes: signed in
-POST /api/me/totp/setup: signed in
-POST /api/needinfo/close: admin
-POST /api/needinfo/drop: admin
-POST /api/needinfo/message: admin
-POST /api/needinfo/note: admin
-POST /api/needinfo/notes/delete: admin
-POST /api/needinfo/reassign: admin
-POST /api/needinfo/remind: admin
-POST /api/needinfo/snooze: admin
-POST /api/outbox/(\d+)/(approve|drop|requeue) [other project]: approver admin
-POST /api/outbox/(\d+)/(approve|drop|requeue): project-approver project-admin approver admin
-POST /api/outbox/(\d+)/assign [other project]: approver admin
-POST /api/outbox/(\d+)/assign: project-approver project-admin approver admin
-POST /api/outbox/(\d+)/duplicate [other project]: approver admin
-POST /api/outbox/(\d+)/duplicate: project-approver project-admin approver admin
-POST /api/outbox/(\d+)/findings [other project]: approver admin
-POST /api/outbox/(\d+)/findings: project-approver project-admin approver admin
-POST /api/outbox/bulk: project-approver project-admin approver admin
-POST /api/passkey/login/begin: everyone
-POST /api/passkey/login/finish: everyone
-POST /api/password: signed in
-POST /api/presets/import: admin
-POST /api/presets: admin
-POST /api/projects/(\d+)/backtest [other project]: admin
-POST /api/projects/(\d+)/backtest: project-admin admin
-POST /api/projects/(\d+)/enqueue [other project]: admin
-POST /api/projects/(\d+)/enqueue: project-admin admin
-POST /api/projects/(\d+)/erase [other project]: admin
-POST /api/projects/(\d+)/erase: project-admin admin
-POST /api/projects/(\d+)/invites [other project]: admin
-POST /api/projects/(\d+)/invites: project-admin admin
-POST /api/projects/(\d+)/poll [other project]: admin
-POST /api/projects/(\d+)/poll: project-admin admin
-POST /api/projects/(\d+)/redeliver-all [other project]: admin
-POST /api/projects/(\d+)/redeliver-all: project-admin admin
-POST /api/projects/(\d+)/redeliver-failed [other project]: admin
-POST /api/projects/(\d+)/redeliver-failed: project-admin admin
-POST /api/projects/(\d+)/redeliver-ignored [other project]: admin
-POST /api/projects/(\d+)/redeliver-ignored: project-admin admin
-POST /api/projects/(\d+)/redeliver-range [other project]: admin
-POST /api/projects/(\d+)/redeliver-range: project-admin admin
-POST /api/projects/(\d+)/redeliver-selected [other project]: admin
-POST /api/projects/(\d+)/redeliver-selected: project-admin admin
-POST /api/projects/(\d+)/sync [other project]: admin
-POST /api/projects/(\d+)/sync: project-admin admin
-POST /api/projects/(\d+)/test [other project]: admin
-POST /api/projects/(\d+)/test: project-admin admin
-POST /api/projects/(\d+)/webhook [other project]: admin
-POST /api/projects/(\d+)/webhook: project-admin admin
-POST /api/projects/import: admin
-POST /api/projects: admin
-POST /api/setup: everyone
-POST /api/teams: admin
-POST /api/users: admin
-POST /hooks/([a-z0-9-]+)/issues: everyone
-POST /hooks/([a-z0-9-]+)/mail: everyone
-POST /hooks/([a-z0-9-]+)/sarif: everyone
-POST /hooks/([a-z0-9-]+): everyone
-POST /integrations/slack: everyone
-POST /scim/v2/Users: everyone
-PUT /api/channels/(\d+): admin
-PUT /api/outbox/(\d+) [other project]: approver admin
-PUT /api/outbox/(\d+): project-approver project-admin approver admin
-PUT /api/presets/(\d+): admin
-PUT /api/projects/(\d+) [other project]: admin
-PUT /api/projects/(\d+)/members [other project]: admin
-PUT /api/projects/(\d+)/members: project-admin admin
-PUT /api/projects/(\d+): project-admin admin
-PUT /api/teams/(\d+)/members: admin
-PUT /api/teams/(\d+): admin
-PUT /api/users/(\d+): admin
-PUT /scim/v2/Users/([^/]+): everyone
+DELETE /api/channels/(\d+) -> admin
+DELETE /api/me/filters/(\d+) -> signed in
+DELETE /api/me/passkeys/(\d+) -> signed in
+DELETE /api/me/sessions/(\d+) -> signed in
+DELETE /api/me/tokens/(\d+) -> signed in
+DELETE /api/presets/(\d+) -> admin
+DELETE /api/projects/(\d+) -> admin
+DELETE /api/projects/(\d+) [other project] -> admin
+DELETE /api/projects/(\d+)/invites/(\d+) -> project-admin admin
+DELETE /api/projects/(\d+)/invites/(\d+) [other project] -> admin
+DELETE /api/projects/(\d+)/members/([^/]+) -> project-admin admin
+DELETE /api/projects/(\d+)/members/([^/]+) [other project] -> admin
+DELETE /api/teams/(\d+) -> admin
+DELETE /api/teams/(\d+)/members/([^/]+) -> admin
+DELETE /api/users/(\d+) -> admin
+DELETE /scim/v2/Users/([^/]+) -> everyone
+GET /api/audit -> admin
+GET /api/audit/export -> admin
+GET /api/audit/feed -> admin
+GET /api/channels -> admin
+GET /api/dashboard -> signed in
+GET /api/deliveries -> signed in
+GET /api/events -> signed in
+GET /api/jobs -> signed in
+GET /api/jobs/(\d+) -> project-viewer project-approver project-admin viewer approver admin
+GET /api/jobs/(\d+) [other project] -> viewer approver admin
+GET /api/me/filters -> signed in
+GET /api/me/passkeys -> signed in
+GET /api/me/sessions -> signed in
+GET /api/me/tokens -> signed in
+GET /api/me/totp -> signed in
+GET /api/needinfo -> signed in
+GET /api/needinfo/export -> admin
+GET /api/needinfo/notes -> admin
+GET /api/needinfo/notes/export -> admin
+GET /api/oidc/callback -> everyone
+GET /api/oidc/login -> everyone
+GET /api/openapi.json -> everyone
+GET /api/outbox -> signed in
+GET /api/outbox/(\d+) -> project-viewer project-approver project-admin viewer approver admin
+GET /api/outbox/(\d+) [other project] -> viewer approver admin
+GET /api/outbox/(\d+)/compare -> project-viewer project-approver project-admin viewer approver admin
+GET /api/outbox/(\d+)/compare [other project] -> viewer approver admin
+GET /api/outbox/(\d+)/diff -> project-viewer project-approver project-admin viewer approver admin
+GET /api/outbox/(\d+)/diff [other project] -> viewer approver admin
+GET /api/policy/defaults -> viewer approver admin
+GET /api/presets -> signed in
+GET /api/presets/export -> viewer approver admin
+GET /api/projects -> signed in
+GET /api/projects/(\d+) -> project-viewer project-approver project-admin viewer approver admin
+GET /api/projects/(\d+) [other project] -> viewer approver admin
+GET /api/projects/(\d+)/export -> project-viewer project-approver project-admin viewer approver admin
+GET /api/projects/(\d+)/export [other project] -> viewer approver admin
+GET /api/projects/(\d+)/invites -> project-admin admin
+GET /api/projects/(\d+)/invites [other project] -> admin
+GET /api/projects/(\d+)/members -> project-viewer project-approver project-admin viewer approver admin
+GET /api/projects/(\d+)/members [other project] -> viewer approver admin
+GET /api/projects/(\d+)/memory -> project-viewer project-approver project-admin viewer approver admin
+GET /api/projects/(\d+)/memory [other project] -> viewer approver admin
+GET /api/projects/(\d+)/release-notes -> project-viewer project-approver project-admin viewer approver admin
+GET /api/projects/(\d+)/release-notes [other project] -> viewer approver admin
+GET /api/projects/(\d+)/threshold -> project-viewer project-approver project-admin viewer approver admin
+GET /api/projects/(\d+)/threshold [other project] -> viewer approver admin
+GET /api/projects/(\d+)/usage -> project-viewer project-approver project-admin viewer approver admin
+GET /api/projects/(\d+)/usage [other project] -> viewer approver admin
+GET /api/session -> everyone
+GET /api/stats/feedback -> signed in
+GET /api/stats/process -> signed in
+GET /api/stats/trends -> signed in
+GET /api/stream -> signed in
+GET /api/teams -> signed in
+GET /api/users -> signed in
+GET /api/workflow -> signed in
+GET /healthz -> everyone
+GET /metrics -> everyone
+GET /scim/v2/ServiceProviderConfig -> everyone
+GET /scim/v2/Users -> everyone
+GET /scim/v2/Users/([^/]+) -> everyone
+PATCH /scim/v2/Users/([^/]+) -> everyone
+POST /api/bugzilla/products -> project-admin admin
+POST /api/channels -> admin
+POST /api/channels/(\d+)/test -> admin
+POST /api/deliveries/(\d+)/redeliver -> admin
+POST /api/invite -> everyone
+POST /api/invite/accept -> everyone
+POST /api/invite/join -> signed in
+POST /api/jobs/(\d+)/cancel -> project-admin admin
+POST /api/jobs/(\d+)/cancel [other project] -> admin
+POST /api/jobs/(\d+)/priority -> project-admin admin
+POST /api/jobs/(\d+)/priority [other project] -> admin
+POST /api/jobs/(\d+)/retry -> project-admin admin
+POST /api/jobs/(\d+)/retry [other project] -> admin
+POST /api/jobs/(\d+)/run -> project-admin admin
+POST /api/jobs/(\d+)/run [other project] -> admin
+POST /api/login -> everyone
+POST /api/logout -> signed in
+POST /api/maintenance/cleanup -> admin
+POST /api/me/filters -> signed in
+POST /api/me/passkeys/begin -> signed in
+POST /api/me/passkeys/finish -> signed in
+POST /api/me/sessions/revoke-others -> signed in
+POST /api/me/tokens -> signed in
+POST /api/me/totp/disable -> signed in
+POST /api/me/totp/enable -> signed in
+POST /api/me/totp/recovery-codes -> signed in
+POST /api/me/totp/setup -> signed in
+POST /api/needinfo/close -> admin
+POST /api/needinfo/drop -> admin
+POST /api/needinfo/message -> admin
+POST /api/needinfo/note -> admin
+POST /api/needinfo/notes/delete -> admin
+POST /api/needinfo/reassign -> admin
+POST /api/needinfo/remind -> admin
+POST /api/needinfo/snooze -> admin
+POST /api/outbox/(\d+)/(approve|drop|requeue) -> project-approver project-admin approver admin
+POST /api/outbox/(\d+)/(approve|drop|requeue) [other project] -> approver admin
+POST /api/outbox/(\d+)/assign -> project-approver project-admin approver admin
+POST /api/outbox/(\d+)/assign [other project] -> approver admin
+POST /api/outbox/(\d+)/duplicate -> project-approver project-admin approver admin
+POST /api/outbox/(\d+)/duplicate [other project] -> approver admin
+POST /api/outbox/(\d+)/findings -> project-approver project-admin approver admin
+POST /api/outbox/(\d+)/findings [other project] -> approver admin
+POST /api/outbox/bulk -> project-approver project-admin approver admin
+POST /api/passkey/login/begin -> everyone
+POST /api/passkey/login/finish -> everyone
+POST /api/password -> signed in
+POST /api/presets -> admin
+POST /api/presets/import -> admin
+POST /api/projects -> admin
+POST /api/projects/(\d+)/backtest -> project-admin admin
+POST /api/projects/(\d+)/backtest [other project] -> admin
+POST /api/projects/(\d+)/enqueue -> project-admin admin
+POST /api/projects/(\d+)/enqueue [other project] -> admin
+POST /api/projects/(\d+)/erase -> project-admin admin
+POST /api/projects/(\d+)/erase [other project] -> admin
+POST /api/projects/(\d+)/invites -> project-admin admin
+POST /api/projects/(\d+)/invites [other project] -> admin
+POST /api/projects/(\d+)/poll -> project-admin admin
+POST /api/projects/(\d+)/poll [other project] -> admin
+POST /api/projects/(\d+)/redeliver-all -> project-admin admin
+POST /api/projects/(\d+)/redeliver-all [other project] -> admin
+POST /api/projects/(\d+)/redeliver-failed -> project-admin admin
+POST /api/projects/(\d+)/redeliver-failed [other project] -> admin
+POST /api/projects/(\d+)/redeliver-ignored -> project-admin admin
+POST /api/projects/(\d+)/redeliver-ignored [other project] -> admin
+POST /api/projects/(\d+)/redeliver-range -> project-admin admin
+POST /api/projects/(\d+)/redeliver-range [other project] -> admin
+POST /api/projects/(\d+)/redeliver-selected -> project-admin admin
+POST /api/projects/(\d+)/redeliver-selected [other project] -> admin
+POST /api/projects/(\d+)/sync -> project-admin admin
+POST /api/projects/(\d+)/sync [other project] -> admin
+POST /api/projects/(\d+)/test -> project-admin admin
+POST /api/projects/(\d+)/test [other project] -> admin
+POST /api/projects/(\d+)/webhook -> project-admin admin
+POST /api/projects/(\d+)/webhook [other project] -> admin
+POST /api/projects/import -> admin
+POST /api/setup -> everyone
+POST /api/teams -> admin
+POST /api/users -> admin
+POST /hooks/([a-z0-9-]+) -> everyone
+POST /hooks/([a-z0-9-]+)/issues -> everyone
+POST /hooks/([a-z0-9-]+)/mail -> everyone
+POST /hooks/([a-z0-9-]+)/sarif -> everyone
+POST /integrations/slack -> everyone
+POST /scim/v2/Users -> everyone
+PUT /api/channels/(\d+) -> admin
+PUT /api/outbox/(\d+) -> project-approver project-admin approver admin
+PUT /api/outbox/(\d+) [other project] -> approver admin
+PUT /api/presets/(\d+) -> admin
+PUT /api/projects/(\d+) -> project-admin admin
+PUT /api/projects/(\d+) [other project] -> admin
+PUT /api/projects/(\d+)/members -> project-admin admin
+PUT /api/projects/(\d+)/members [other project] -> admin
+PUT /api/teams/(\d+) -> admin
+PUT /api/teams/(\d+)/members -> admin
+PUT /api/users/(\d+) -> admin
+PUT /scim/v2/Users/([^/]+) -> everyone
