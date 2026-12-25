@@ -26,9 +26,10 @@ from .api.account import Account
 from .api.members import Members
 from .api.projects import Projects
 from .api.outbox import Outbox
+from .api.jobs import Jobs
 from .http import ApiError, Handler, Request, Status, Text, csv_text, integer
 from .access import Route, can, is_admin, visible, visible_rows
-from . import accounts, jobs, mail, needinfo, outbox, sarif, typestate
+from . import accounts, mail, needinfo, outbox, sarif, typestate
 from .db import ACCOUNT_ROLES, WebDB, now_iso
 from . import scim
 from .ldapauth import LDAP
@@ -56,7 +57,7 @@ def _search(text: str, columns: tuple[str, ...]) -> tuple[list[str], list[Any]]:
     return ["(" + " OR ".join(f"{col} LIKE ? ESCAPE '\\'" for col in columns) + ")"], [like] * len(columns)
 
 
-AREAS = (Overview, Auth, Account, Members, Projects, Outbox)
+AREAS = (Overview, Auth, Account, Members, Projects, Outbox, Jobs)
 
 
 class App:
@@ -134,12 +135,6 @@ class App:
         r("POST", "/api/presets", lambda c: self.preset_save(c, None), role="admin")
         r("PUT", r"/api/presets/(\d+)", lambda c, pid: self.preset_save(c, int(pid)), role="admin")
         r("DELETE", r"/api/presets/(\d+)", self.preset_delete, role="admin")
-        r("GET", "/api/jobs", self.jobs_list, role="viewer", scope="filtered")
-        r("GET", r"/api/jobs/(\d+)", self.job_detail, role="viewer", scope="jobs")
-        r("POST", r"/api/jobs/(\d+)/retry", self.job_retry, role="admin", scope="jobs")
-        r("POST", r"/api/jobs/(\d+)/cancel", self.job_cancel, role="admin", scope="jobs")
-        r("POST", r"/api/jobs/(\d+)/priority", self.job_priority, role="admin", scope="jobs")
-        r("POST", r"/api/jobs/(\d+)/run", self.job_run, role="admin", scope="jobs")
         r("GET", "/api/events", self.events_list, role="viewer", scope="filtered")
         r("GET", "/api/deliveries", self.deliveries_list, role="viewer", scope="filtered")
         r("POST", r"/api/deliveries/(\d+)/redeliver", self.redeliver, role="admin")
@@ -328,57 +323,6 @@ class App:
         where, params = self._filters(c)
         return self._page("events", where, params, c,
                           "x.*, (SELECT slug FROM projects WHERE id = x.project_id) AS project_slug", "x.id DESC")
-
-    def jobs_list(self, c: Request) -> dict[str, Any]:
-        where, params = self._filters(c, search=("x.ref", "x.kind", "x.error"), status_groups={"active": ("queued", "running")})
-        page = self._page("jobs", where, params, c,
-                          "x.id, x.project_id, x.kind, x.ref, x.status, x.priority, x.attempts, x.error, x.created_at, x.started_at, "
-                          "x.finished_at, (SELECT slug FROM projects WHERE id = x.project_id) AS project_slug", "x.id DESC")
-        return page
-
-    def job_detail(self, c: Request, jid: str) -> dict[str, Any]:
-        job = self.db.one("SELECT j.*, (SELECT slug FROM projects WHERE id = j.project_id) AS project_slug "
-                          "FROM jobs j WHERE id=?", (int(jid),))
-        if not job:
-            raise ApiError(404, "no such job")
-        job["payload"] = json.loads(job.pop("payload_json"))
-        job["outbox"] = self.db.q("SELECT id, kind, status, verdict FROM outbox WHERE job_id=? ORDER BY id", (job["id"],))
-        job["logs"] = self.db.job_logs(job["id"])
-        return job
-
-    def _job(self, jid: str, state: type[jobs.S], refusal: str, act: Callable[[jobs.S], Any]) -> None:
-        try:
-            act(jobs.load(self.db, int(jid), state))
-        except (typestate.NotFound, typestate.WrongState):
-            raise ApiError(409, refusal) from None
-
-    def job_retry(self, c: Request, jid: str) -> dict[str, Any]:
-        self._job(jid, jobs.Retryable, "only failed or cancelled jobs can be retried", lambda j: j.retry())
-        self.db.audit(c.user["username"], "job_retry", jid)
-        return self.db.one("SELECT id, project_id, kind, ref, status, attempts, error, created_at, started_at, finished_at "
-                           "FROM jobs WHERE id=?", (int(jid),)) or {}
-
-    def job_cancel(self, c: Request, jid: str) -> dict[str, Any]:
-        # shortcut: a running job cannot be interrupted (handlers are synchronous); cancel it before it starts
-        self._job(jid, jobs.Queued, "only queued jobs can be cancelled", lambda j: j.cancel(c.user["username"]))
-        self.db.audit(c.user["username"], "job_cancel", jid)
-        return {"id": int(jid), "status": "cancelled"}
-
-    def job_run(self, c: Request, jid: str) -> dict[str, Any]:
-        if not self.worker:
-            raise ApiError(409, "no worker available")
-        if not self.worker.start_manual_job(int(jid)):
-            raise ApiError(409, "job is not ready or another manual job is running")
-        self.db.audit(c.user["username"], "job_run", jid)
-        return {"id": int(jid), "started": True}
-
-    def job_priority(self, c: Request, jid: str) -> dict[str, Any]:
-        prio = c.json().get("priority")
-        if isinstance(prio, bool) or not isinstance(prio, int) or not -100 <= prio <= 100:
-            raise ApiError(400, "priority must be an integer between -100 and 100")
-        self._job(jid, jobs.Queued, "only queued jobs can be reprioritised", lambda j: j.prioritise(prio))
-        self.db.audit(c.user["username"], "job_priority", f"{jid} priority={prio}")
-        return {"id": int(jid), "priority": prio}
 
     def audit_list(self, c: Request) -> dict[str, Any]:
         where, params = _search(c.query.get("q", ""), ("x.actor", "x.action", "x.detail"))
