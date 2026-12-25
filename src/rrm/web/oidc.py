@@ -1,7 +1,6 @@
 """OpenID Connect sign-in (authorization code flow with PKCE), standard library only.
 
-The ID token's signature is verified against the issuer's JWKS. # shortcut: only RS256 (the algorithm every
-OpenID provider must support) is accepted; tokens signed with anything else are refused. Add ES256 if an issuer needs it.
+The ID token's signature is verified against the issuer's JWKS (see jws.py for the algorithms).
 """
 from __future__ import annotations
 
@@ -17,11 +16,10 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from .. import urlguard
+from . import jws
 from .db import ACCOUNT_ROLES
 
 STATE_TTL = 600
-# DER prefix of a SHA-256 DigestInfo (RFC 8017 section 9.2)
-_SHA256_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
 
 
 class OIDCError(Exception):
@@ -30,23 +28,6 @@ class OIDCError(Exception):
 
 def _b64(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
-
-
-def _int(b64: str) -> int:
-    return int.from_bytes(base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)), "big")
-
-
-def verify_rs256(jwk: dict[str, Any], signing_input: bytes, signature: bytes) -> bool:
-    """RSASSA-PKCS1-v1_5 with SHA-256, checked with plain integer arithmetic."""
-    if jwk.get("kty") != "RSA":
-        return False
-    n, e = _int(jwk["n"]), _int(jwk["e"])
-    k = (n.bit_length() + 7) // 8
-    if len(signature) != k or int.from_bytes(signature, "big") >= n or n.bit_length() < 1024:
-        return False
-    em = pow(int.from_bytes(signature, "big"), e, n).to_bytes(k, "big")
-    tail = _SHA256_PREFIX + hashlib.sha256(signing_input).digest()
-    return secrets.compare_digest(em, b"\x00\x01" + b"\xff" * (k - len(tail) - 3) + b"\x00" + tail)
 
 
 def _fetch(url: str, data: dict[str, str] | None = None) -> dict[str, Any]:
@@ -89,20 +70,27 @@ class OIDC:
     def _verify(self, token: str) -> dict[str, Any]:
         try:
             head_b64, body_b64, sig_b64 = token.split(".")
-            header = json.loads(base64.urlsafe_b64decode(head_b64 + "=" * (-len(head_b64) % 4)))
-            claims = json.loads(base64.urlsafe_b64decode(body_b64 + "=" * (-len(body_b64) % 4)))
-            sig = base64.urlsafe_b64decode(sig_b64 + "=" * (-len(sig_b64) % 4))
+            header = json.loads(jws.b64decode(head_b64))
+            claims = json.loads(jws.b64decode(body_b64))
+            sig = jws.b64decode(sig_b64)
         except Exception:
             raise OIDCError("the issuer returned no usable id_token") from None
-        if header.get("alg") != "RS256":
-            raise OIDCError(f"id_token algorithm {header.get('alg')!r} is not supported (RS256 only)")
+        alg = header.get("alg")
+        if alg not in jws.ALGORITHMS:
+            raise OIDCError(f"id_token algorithm {alg!r} is not supported ({', '.join(jws.ALGORITHMS)})")
+        problem = "id_token signature is invalid"
         for refresh in (False, True):  # a rotated key shows up as an unknown kid: refetch once
             if self._keys is None or refresh:
                 self._keys = self.fetch(self.meta()["jwks_uri"]).get("keys", [])
-            keys = [k for k in self._keys if k.get("kid") == header.get("kid") or not header.get("kid")]
-            if any(verify_rs256(k, f"{head_b64}.{body_b64}".encode(), sig) for k in keys):
-                return claims
-        raise OIDCError("id_token signature is invalid")
+            for key in self._keys:
+                if header.get("kid") and key.get("kid") != header["kid"]:
+                    continue
+                try:
+                    if jws.verify(alg, key, f"{head_b64}.{body_b64}".encode(), sig):
+                        return claims
+                except jws.CannotCheck as exc:
+                    problem = str(exc)
+        raise OIDCError(problem)
 
     def role_for(self, claims: dict[str, Any]) -> str:
         groups = claims.get(self.role_claim) if self.role_claim else None
