@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import RRMConfig
-from ..forges import BitbucketForgeAdapter, ForgeAdapter, ForgeUnsupported, bitbucket_issues_gone, create_forge_adapter, format_review_markdown
+from ..forges import ForgeAdapter, ForgeUnsupported, create_forge_adapter, format_review_markdown
 from ..llm import create_llm_client
 import json
 from ..ingestors.submission_parser import extract_diff_files
@@ -99,30 +99,6 @@ def project_llm(project: dict[str, Any], model: str = ""):
     llm = project["llm"]
     return create_llm_client(llm["provider"], model=model or llm["model"], api_key=llm["api_key"], base_url=llm["base_url"],
                              private=not llm.get("guarded"))
-
-
-def fetch_issue_item(adapter: ForgeAdapter, project: dict[str, Any], ref: str, classifier: TopicClassifier) -> ForumItem:
-    """Fetch one issue over REST and normalise it (used for manually enqueued triage jobs)."""
-    if project["forge"] == "bugzilla":
-        return adapter.fetch_issue(ref, classifier)  # type: ignore[attr-defined]
-    fetch = adapter._json if project["forge"] != "bitbucket" else bitbucket_issues_gone(adapter._json)  # type: ignore[attr-defined]
-    raw = fetch(adapter._issue_api(ref), adapter._api_headers())  # type: ignore[attr-defined]
-    if project["forge"] == "bitbucket":
-        return BitbucketForgeAdapter.issue_item(raw, classifier)
-    if project["forge"] == "gitlab":
-        labels = [str(l) for l in raw.get("labels") or []]
-        author, body, url, number = (raw.get("author") or {}).get("username", ""), raw.get("description") or "", raw.get("web_url", ""), raw.get("iid")
-        state = "closed" if raw.get("state") == "closed" else "open"
-    else:
-        labels = [str(l["name"]) for l in raw.get("labels") or [] if isinstance(l, dict)]
-        author, body, url, number = (raw.get("user") or {}).get("login", ""), raw.get("body") or "", raw.get("html_url", ""), raw.get("number")
-        state = str(raw.get("state") or "open").lower()
-    issue = {
-        "external_id": str(number or ref), "title": str(raw.get("title") or ""), "author": str(author), "status": state,
-        "created_at": str(raw.get("created_at") or ""), "updated_at": str(raw.get("updated_at") or ""),
-        "url": str(url), "body": str(body), "labels": labels,
-    }
-    return issue_to_forum_item(project["forge"], issue, classifier.classify(text=f"{issue['title']}\n{body}", labels=labels))
 
 
 class _JobLogHandler(logging.Handler):
@@ -871,7 +847,7 @@ class Worker:
         if issue:
             topics = classifier.classify(text=f"{issue['title']}\n{issue['body']}", labels=issue["labels"])
             return issue_to_forum_item(issue_view(project)["forge"], issue, topics)
-        return fetch_issue_item(issue_adapter(project), issue_view(project), job["ref"], classifier)
+        return issue_adapter(project).fetch_issue(job["ref"], classifier)
 
     @staticmethod
     def _history_labels(bundle: StoreBundle, item: Any) -> list[str]:
