@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlparse
 from rrm.forges import create_forge_adapter
 from rrm.ingestors import parse_diff_submission
 from rrm.topics import TopicClassifier
-from rrm.web import jobs
+from rrm.web import accounts, jobs
 from rrm.web.db import WebDB
 from rrm.web.server import App, make_server
 from rrm.web.worker import Worker
@@ -151,7 +151,7 @@ class Harness:
         return resp.status, json.loads(resp.read() or b"{}")
 
     def login(self) -> None:
-        self.db.create_user("admin", self.password)
+        accounts.create(self.db, "admin", self.password)
         assert self.req("POST", "/api/login", {"username": "admin", "password": self.password})[0] == 200
 
     def hook(self, project: dict[str, Any], event: str, payload: dict[str, Any], delivery: str, *, secret: str | None = None):
@@ -189,7 +189,7 @@ def pr_payload(number: int = 7, action: str = "opened") -> dict[str, Any]:
 
 
 def login_as(web: Harness, name: str, role: str) -> None:
-    web.db.create_user(name, web.password, role)
+    accounts.create(web.db, name, web.password, role)
     web.cookie = ""
     assert web.req("POST", "/api/login", {"username": name, "password": web.password})[0] == 200
 

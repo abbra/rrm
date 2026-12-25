@@ -20,6 +20,7 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / "tests")]
 
 from test_browser import CDP, CHROME, launch_chrome  # noqa: E402
 
+from rrm.web import accounts  # noqa: E402
 from rrm.web.db import WebDB  # noqa: E402
 from rrm.web.secretbox import load_box  # noqa: E402
 from rrm.web.server import App, make_server  # noqa: E402
@@ -87,7 +88,7 @@ def main() -> None:
         subprocess.run([*seed, "--more"], env=env)  # exits 1 with a message when it worked
         db = WebDB(data / "web.db", load_box(data))
         password = secrets.token_urlsafe(16)
-        db.create_user("anna", password)
+        accounts.create(db, "anna", password)
         server = make_server(App(db, data, worker=Worker(db, data)), "127.0.0.1", 0)  # the worker is not started: no job runs
         threading.Thread(target=server.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{server.server_address[1]}"

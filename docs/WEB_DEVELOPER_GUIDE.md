@@ -49,7 +49,7 @@ The *outbox* is what the UI calls the review queue. Nothing reaches a forge with
 | Intake | `intake.py`, `webhooks.py`, `mail.py`, `sarif.py`, `replies.py` |
 | Processing | `worker.py`, `triage.py`, `policy.py`, `budget.py`, `incremental.py`, `consensus.py`, `repoctx.py`, `hygiene.py`, `inline.py`, `routing.py`, `releasenotes.py` |
 | Views over state | `workflow.py`, `needinfo.py`, `metrics.py` |
-| Sign-in | `oidc.py`, `ldapauth.py`, `scim.py`, `totp.py`, `webauthn.py`, `github_app.py` (forge credentials) |
+| Accounts and sign-in | `accounts.py`, `oidc.py`, `ldapauth.py`, `scim.py`, `totp.py`, `webauthn.py`, `github_app.py` (forge credentials) |
 | Outgoing | `notify.py` |
 | Evaluation | `tuning.py`, `backtest.py`, `evaluate.py`, `evalreview.py` |
 | Command line | `client.py`, `provision.py` |

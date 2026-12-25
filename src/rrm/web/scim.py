@@ -8,9 +8,9 @@ Provisioned accounts have no usable password and are adopted at the first OIDC/L
 from __future__ import annotations
 
 import re
-import secrets
 from typing import Any
 
+from . import accounts
 from .db import ACCOUNT_ROLES, WebDB
 
 USER = "urn:ietf:params:scim:schemas:core:2.0:User"
@@ -88,36 +88,33 @@ class Users:
             raise ScimError(400, "userName must be 1-64 characters", "invalidValue")
         role = _role(body, self.default_role)
         try:
-            uid = self.db.create_user(name, secrets.token_urlsafe(32), role)
-        except ValueError:
-            raise ScimError(409, f"user {name!r} already exists", "uniqueness") from None
-        self.db.x("UPDATE users SET provisioned = 1, external_id = ?, active = ? WHERE id = ?",
-                  (str(body.get("externalId", ""))[:128], int(_active(body.get("active", True))), uid))
+            uid = accounts.provision(self.db, name, role, active=_active(body.get("active", True)), external_id=str(body.get("externalId", "")))
+        except accounts.NameTaken as exc:
+            raise ScimError(409, str(exc), "uniqueness") from None
         self.db.audit("scim", "scim_user_created", f"{name} ({role})")
         return render(self._get(str(uid)), base)
 
     def _apply(self, u: dict[str, Any], *, name: str | None, role: str | None, active: bool | None, external: str | None) -> None:
-        if name is not None and name != u["username"]:
-            if self.db.one("SELECT id FROM users WHERE username = ? AND id != ?", (name, u["id"])):
-                raise ScimError(409, f"user {name!r} already exists", "uniqueness")
-            self.db.x("UPDATE users SET username = ? WHERE id = ?", (name, u["id"]))
+        """All changes of one request, or none of them."""
         try:
-            if role is not None and role != u["role"]:
-                self.db.set_role(u["id"], role)
-            if active is not None and active != bool(u["active"]):
-                self.set_active(u, active)
+            with self.db.tx():
+                account: accounts.Account = accounts.load(self.db, u["id"])
+                if name is not None and name != u["username"]:
+                    account = account.rename(name)
+                if role is not None and role != u["role"]:
+                    account = account.set_role(role)
+                if external is not None:
+                    account = account.set_external_id(external)
+                if active is True and isinstance(account, accounts.Deactivated):
+                    account.activate()
+                    self.db.audit("scim", "scim_user_activated", u["username"])
+                elif active is False and isinstance(account, accounts.Active):
+                    account.deactivate()
+                    self.db.audit("scim", "scim_user_deactivated", u["username"])
+        except accounts.NameTaken as exc:
+            raise ScimError(409, str(exc), "uniqueness") from None
         except ValueError as exc:
             raise ScimError(400, str(exc), "mutability") from None
-        if external is not None:
-            self.db.x("UPDATE users SET external_id = ? WHERE id = ?", (external[:128], u["id"]))
-
-    def set_active(self, u: dict[str, Any], active: bool) -> None:
-        if not active and self.db._last_admin(u["id"]):
-            raise ValueError("cannot deactivate the last admin")
-        self.db.x("UPDATE users SET active = ? WHERE id = ?", (int(active), u["id"]))
-        if not active:  # takes effect immediately: sessions go, API tokens stop matching in token_user
-            self.db.x("DELETE FROM sessions WHERE user_id = ?", (u["id"],))
-        self.db.audit("scim", "scim_user_activated" if active else "scim_user_deactivated", u["username"])
 
     def replace(self, uid: str, body: dict[str, Any], base: str) -> dict[str, Any]:
         u = self._get(uid)
@@ -152,7 +149,7 @@ class Users:
     def delete(self, uid: str) -> None:
         u = self._get(uid)
         try:
-            self.db.delete_user(u["id"])
+            accounts.load(self.db, u["id"]).delete()
         except ValueError as exc:
             raise ScimError(400, str(exc), "mutability") from None
         self.db.audit("scim", "scim_user_deleted", u["username"])

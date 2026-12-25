@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from .. import urlguard
 from ..storage.sync import StoreBundle
-from . import jobs, mail, needinfo, openapi, outbox, releasenotes, sarif, typestate, workflow
+from . import accounts, jobs, mail, needinfo, openapi, outbox, releasenotes, sarif, typestate, workflow
 from ..forges import BugzillaForgeAdapter, ForgeUnsupported, format_review_markdown
 from ..models import ReviewFinding, ReviewRecord
 from ..topics import TopicClassifier
@@ -477,7 +477,7 @@ class App:
             raise ApiError(400, "single sign-on failed; start again from the sign-in page")
         try:
             claims = self.oidc.claims(c.query["code"], rec, redirect_uri)  # type: ignore[union-attr]
-            user = self.db.sso_user(f"{self.oidc.issuer}|{claims['sub']}", OIDC.username(claims), self.oidc.role_for(claims),  # type: ignore[union-attr]
+            user = accounts.sso(self.db, f"{self.oidc.issuer}|{claims['sub']}", OIDC.username(claims), self.oidc.role_for(claims),  # type: ignore[union-attr]
                                     sync_role=bool(self.oidc.role_claim))  # type: ignore[union-attr]
         except (OIDCError, ValueError) as exc:
             self.db.audit("-", "login_failed", f"{c.ip} (single sign-on: {exc})")
@@ -493,7 +493,7 @@ class App:
             if not self.setup_token or not hmac.compare_digest(str(b.get("token", "")), self.setup_token):
                 raise ApiError(403, "invalid or expired setup token")
             try:
-                uid = self.db.create_user(str(b.get("username", "")), str(b.get("password", "")))
+                uid = accounts.create(self.db, str(b.get("username", "")), str(b.get("password", "")))
             except ValueError as exc:
                 raise ApiError(400, str(exc)) from None
             self.setup_token = ""
@@ -518,7 +518,7 @@ class App:
             code = str(b.get("code", ""))
             if not code:
                 return {"totp_required": True}  # password was right; ask for the second factor
-            if not self.db.totp_check(user, code):
+            if not accounts.On(self.db, user).check(code):
                 for k in keys:
                     self._fail(k)
                 self.db.audit(user["username"], "login_failed", f"{c.ip} (bad 2FA code)")
@@ -533,7 +533,7 @@ class App:
             return None
         try:
             dn, groups = self.ldap.authenticate(username, password)  # type: ignore[union-attr]
-            return self.db.sso_user(f"ldap|{dn.lower()}", username.strip().lower()[:64], self.ldap.role_for(groups), sync_role=bool(self.ldap.role_map))  # type: ignore[union-attr]
+            return accounts.sso(self.db, f"ldap|{dn.lower()}", username.strip().lower()[:64], self.ldap.role_for(groups), sync_role=bool(self.ldap.role_map))  # type: ignore[union-attr]
         except LDAPDenied:
             return None
         except (LDAPError, ValueError) as exc:
@@ -655,37 +655,41 @@ class App:
 
     def totp_status(self, c: "Request") -> dict[str, Any]:
         self._session_only(c)
-        return {"enabled": bool(c.user["totp_secret"]), "recovery_left": self.db.recovery_left(c.user["id"])}
+        return {"enabled": bool(c.user["totp_secret"]), "recovery_left": accounts.two_factor(self.db, c.user).recovery_left()}
 
     def totp_setup(self, c: "Request") -> dict[str, Any]:
         self._session_only(c)
-        if c.user["totp_secret"]:
+        factor = accounts.two_factor(self.db, c.user)
+        if not isinstance(factor, accounts.Off):
             raise ApiError(409, "two-factor authentication is already enabled")
-        secret = totp.new_secret()
-        self.db.totp_begin(c.user["id"], secret)
+        _, secret = factor.begin()
         return {"secret": secret, "uri": totp.uri(secret, c.user["username"])}
 
     def totp_enable(self, c: "Request") -> dict[str, Any]:
         self._session_only(c)
-        if not self.db.totp_finish(c.user["id"], str(c.json().get("code", ""))):
+        factor = accounts.two_factor(self.db, c.user)
+        codes = factor.finish(str(c.json().get("code", ""))) if isinstance(factor, accounts.Enrolling) else None
+        if not codes:
             raise ApiError(400, "code does not match; check the authenticator and the clock")
         self.db.audit(c.user["username"], "totp_enable")
-        return {"ok": True, "recovery_codes": self.db.new_recovery_codes(c.user["id"])}  # shown once
+        return {"ok": True, "recovery_codes": codes}  # shown once
 
     def totp_recovery(self, c: "Request") -> dict[str, Any]:
         self._session_only(c)
-        if not c.user["totp_secret"]:
+        factor = accounts.two_factor(self.db, c.user)
+        if not isinstance(factor, accounts.On):
             raise ApiError(409, "two-factor authentication is not enabled")
         if not self.db.check_login(c.user["username"], str(c.json().get("password", ""))):
             raise ApiError(403, "password is wrong")
+        codes = factor.new_recovery_codes()
         self.db.audit(c.user["username"], "recovery_codes_regenerated")
-        return {"recovery_codes": self.db.new_recovery_codes(c.user["id"])}
+        return {"recovery_codes": codes}
 
     def totp_disable(self, c: "Request") -> dict[str, Any]:
         self._session_only(c)
         if not self.db.check_login(c.user["username"], str(c.json().get("password", ""))):
             raise ApiError(403, "password is wrong")
-        self.db.totp_disable(c.user["id"])
+        accounts.two_factor(self.db, c.user).disable()
         self.db.audit(c.user["username"], "totp_disable")
         return {"ok": True}
 
@@ -734,7 +738,7 @@ class App:
     def user_create(self, c: "Request") -> dict[str, Any]:
         b = c.json()
         try:
-            uid = self.db.create_user(str(b.get("username", "")), str(b.get("password", "")), str(b.get("role", "")))
+            uid = accounts.create(self.db, str(b.get("username", "")), str(b.get("password", "")), str(b.get("role", "")))
         except ValueError as exc:
             raise ApiError(400, str(exc)) from None
         self.db.audit(c.user["username"], "user_create", f"{b['username']} ({b['role']})")
@@ -745,7 +749,7 @@ class App:
         if int(uid) == c.user["id"]:
             raise ApiError(400, "you cannot change your own role")
         try:
-            self.db.set_role(int(uid), role)
+            accounts.load(self.db, int(uid)).set_role(role)
         except ValueError as exc:
             raise ApiError(400, str(exc)) from None
         self.db.audit(c.user["username"], "user_role", f"#{uid} -> {role}")
@@ -755,7 +759,7 @@ class App:
         if int(uid) == c.user["id"]:
             raise ApiError(400, "you cannot delete your own account")
         try:
-            self.db.delete_user(int(uid))
+            accounts.load(self.db, int(uid)).delete()
         except ValueError as exc:
             raise ApiError(400, str(exc)) from None
         self.db.audit(c.user["username"], "user_delete", uid)
@@ -766,7 +770,7 @@ class App:
         if not self.db.check_login(c.user["username"], str(b.get("current", ""))):
             raise ApiError(403, "current password is wrong")
         try:
-            self.db.set_password(c.user["id"], str(b.get("new", "")))
+            accounts.load(self.db, c.user["id"], accounts.Active).set_password(str(b.get("new", "")))
         except ValueError as exc:
             raise ApiError(400, str(exc)) from None
         self.db.audit(c.user["username"], "password_change")
@@ -1586,14 +1590,14 @@ class App:
         return {"items": self.db.members(p["id"])}
 
     def invite_list(self, c: "Request", pid: str) -> dict[str, Any]:
-        return {"items": self.db.invites(self._project(pid)["id"]), "roles": list(ROLES)}
+        return {"items": accounts.invites(self.db, self._project(pid)["id"]), "roles": list(ROLES)}
 
     def invite_create(self, c: "Request", pid: str) -> dict[str, Any]:
         """{"role", "max_uses"?: 1, "days"?: 7}: a sign-up invitation for this project. The token is shown once."""
         p, b = self._project(pid), c.json()
         role, uses, days = b.get("role"), b.get("max_uses", 1), b.get("days", 7)
         try:
-            token = self.db.create_invite(p["id"], c.user["id"], role, uses, days)
+            token = accounts.create_invite(self.db, p["id"], c.user["id"], role, uses, days)
         except ValueError as exc:
             raise ApiError(400, str(exc)) from None
         self.db.audit(c.user["username"], "invite_create", f"{p['slug']} {role} uses={uses} days={days}")
@@ -1601,46 +1605,41 @@ class App:
 
     def invite_revoke(self, c: "Request", pid: str, iid: str) -> dict[str, Any]:
         p = self._project(pid)
-        if not self.db.revoke_invite(p["id"], int(iid)):
+        if not accounts.revoke_invite(self.db, p["id"], int(iid)):
             raise ApiError(404, "no such invitation")
         self.db.audit(c.user["username"], "invite_revoke", f"{p['slug']} #{iid}")
         return self.invite_list(c, pid)
 
-    def _invite(self, c: "Request") -> dict[str, Any]:
-        invite = self.db.invite(str(c.json().get("token", "")))
-        if not invite:
-            raise ApiError(404, "this invitation is invalid, expired or already used")
-        return invite
+    def _audit_invite(self, c: "Request", who: str, action: str, invite: dict[str, Any]) -> None:
+        slug = self._project(str(invite["project_id"]))["slug"]
+        self.db.audit(who, action, f"{slug} {invite['role']} #{invite['id']} from {invite['creator']} ({c.ip})")
 
     def invite_info(self, c: "Request") -> dict[str, Any]:
         """{"token"}: the project and role an invitation gives. The token travels in the body, so it stays out of access logs."""
-        invite = self._invite(c)
+        invite = accounts.find_invite(self.db, str(c.json().get("token", ""))).row
         return {"project": invite["project"], "role": invite["role"]}
 
     def invite_accept(self, c: "Request") -> dict[str, Any]:
         """{"token", "username", "password"}: create the account, give it the project role and sign it in."""
-        invite, b = self._invite(c), c.json()
+        b = c.json()
+        invite = accounts.find_invite(self.db, str(b.get("token", "")))
         name = str(b.get("username", "")).strip()
         try:
-            uid = self.db.accept_invite(invite, name, str(b.get("password", "")))
-        except LookupError:
-            raise ApiError(404, "this invitation is invalid, expired or already used") from None
+            uid = invite.accept(name, str(b.get("password", "")))
         except ValueError as exc:
             raise ApiError(400, str(exc)) from None
-        self.db.audit(name, "invite_accept", f"{self._project(str(invite['project_id']))['slug']} {invite['role']} #{invite['id']} from {invite['creator']} ({c.ip})")
+        self._audit_invite(c, name, "invite_accept", invite.row)
         return self._login_response(c, {"id": uid, "username": name})
 
     def invite_join(self, c: "Request") -> dict[str, Any]:
         """{"token"}: give the signed-in account the invitation's project role."""
         self._session_only(c)
-        invite = self._invite(c)
+        invite = accounts.find_invite(self.db, str(c.json().get("token", "")))
         try:
-            self.db.join_invite(invite, c.user)
-        except LookupError:
-            raise ApiError(404, "this invitation is invalid, expired or already used") from None
+            invite.join(c.user["id"])
         except ValueError as exc:
             raise ApiError(409, str(exc)) from None
-        self.db.audit(c.user["username"], "invite_join", f"{self._project(str(invite['project_id']))['slug']} {invite['role']} #{invite['id']} from {invite['creator']} ({c.ip})")
+        self._audit_invite(c, c.user["username"], "invite_join", invite.row)
         return {"ok": True}
 
     def scoped_ok(self, c: "Request", need: str) -> bool:

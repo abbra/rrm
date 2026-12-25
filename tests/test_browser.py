@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 
 from helpers import BAD_DIFF, FakeIdP, Harness, MockForge, login_as, make_project, pr_payload
-from rrm.web import jobs
+from rrm.web import accounts, jobs
 from rrm.web.policy import DEFAULT_POLICY
 
 CHROME = next((p for p in map(shutil.which, ("google-chrome", "chromium", "chromium-browser")) if p), None)
@@ -209,9 +209,9 @@ def test_queue_rereview_enqueues_pr_and_issue_for_project_admins(web: Harness, c
     p = make_project(web)
     pr = web.db.add_outbox(p["id"], None, "pr_review", "7", title="Pull request", body="Review")
     issue = web.db.add_outbox(p["id"], None, "issue_triage", "22", title="Issue", body="Triage")
-    web.db.create_user("scoped", web.password, "viewer")
+    accounts.create(web.db, "scoped", web.password, "viewer")
     assert web.req("PUT", f"/api/projects/{p['id']}/members", {"username": "scoped", "role": "admin"})[0] == 200
-    web.db.create_user("viewer", web.password, "viewer")
+    accounts.create(web.db, "viewer", web.password, "viewer")
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
 
@@ -566,7 +566,7 @@ def test_needinfo_management_is_separate_and_preserves_filters(web: Harness, chr
     chrome.wait_for("document.querySelector('main h1')?.textContent === 'Needinfo'")
     assert not chrome.eval("location.hash.includes('manage=1')")
 
-    web.db.create_user("viewer", web.password, "viewer")
+    accounts.create(web.db, "viewer", web.password, "viewer")
     web.cookie = ""
     assert web.req("POST", "/api/login", {"username": "viewer", "password": web.password})[0] == 200
     name, value = web.cookie.split("=", 1)
@@ -594,7 +594,7 @@ def test_account_is_separate_from_user_administration(web: Harness, chrome: CDP)
     assert not chrome.eval("document.querySelector('main').innerText.includes('Add user')")
     assert chrome.eval("document.querySelector('#account').getAttribute('aria-current')") == "page"
 
-    web.db.create_user("viewer", web.password, "viewer")
+    accounts.create(web.db, "viewer", web.password, "viewer")
     web.cookie = ""
     assert web.req("POST", "/api/login", {"username": "viewer", "password": web.password})[0] == 200
     name, value = web.cookie.split("=", 1)
@@ -684,7 +684,7 @@ def test_cancelled_settings_navigation_preserves_forward_history(web: Harness, c
 
 
 def test_users_and_teams_have_separate_views(web: Harness, chrome: CDP) -> None:
-    web.db.create_user("viewer", web.password, "viewer")
+    accounts.create(web.db, "viewer", web.password, "viewer")
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
     name, value = web.cookie.split("=", 1)
@@ -767,7 +767,7 @@ def test_add_user_and_channel_wizards(web: Harness, chrome: CDP) -> None:
 def test_notification_channels_separate_status_and_management(web: Harness, chrome: CDP) -> None:
     status, channel = web.req("POST", "/api/channels", {"name": "ops", "kind": "slack", "target": "https://example.invalid/h", "events": ["job_failed"]})
     assert status == 200
-    web.db.create_user("viewer", web.password, "viewer")
+    accounts.create(web.db, "viewer", web.password, "viewer")
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
     name, value = web.cookie.split("=", 1)
@@ -819,7 +819,7 @@ def test_project_list_separates_browsing_from_management(web: Harness, chrome: C
     assert chrome.eval("document.querySelector('main a[href=\"#/projects/presets\"]') !== null")
     assert chrome.eval(f"document.querySelector('main a[href=\"#/projects/{p['id']}/settings\"]') !== null")
 
-    web.db.create_user("viewer", web.password, "viewer")
+    accounts.create(web.db, "viewer", web.password, "viewer")
     web.cookie = ""
     assert web.req("POST", "/api/login", {"username": "viewer", "password": web.password})[0] == 200
     name, value = web.cookie.split("=", 1)
@@ -833,7 +833,7 @@ def test_project_list_separates_browsing_from_management(web: Harness, chrome: C
 def test_project_controls_follow_project_roles(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     other = web.req("POST", "/api/projects", {"slug": "other", "name": "Other", "forge": "github", "repo": "acme/other"})[1]
-    web.db.create_user("scoped", web.password, "viewer")
+    accounts.create(web.db, "scoped", web.password, "viewer")
     assert web.req("PUT", f"/api/projects/{p['id']}/members", {"username": "scoped", "role": "admin"})[0] == 200
     web.app.setup_token = ""
     web.cookie = ""
@@ -1133,9 +1133,9 @@ def test_jobs_management_is_separate_and_project_scoped(web: Harness, chrome: CD
     other_job = jobs.enqueue(web.db, other["id"], "review_pr", "2")
     delivery = web.db.log_delivery(p["id"], "d1", "pull_request", "queued", 200, "", "", 2, payload=b"{}")
     other_delivery = web.db.log_delivery(other["id"], "d2", "pull_request", "queued", 200, "", "", 2, payload=b"{}")
-    web.db.create_user("scoped", web.password, "viewer")
+    accounts.create(web.db, "scoped", web.password, "viewer")
     assert web.req("PUT", f"/api/projects/{p['id']}/members", {"username": "scoped", "role": "admin"})[0] == 200
-    web.db.create_user("viewer", web.password, "viewer")
+    accounts.create(web.db, "viewer", web.password, "viewer")
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
     name, value = web.cookie.split("=", 1)
@@ -1211,7 +1211,7 @@ def test_retention_cleanup_is_separate_from_audit_browsing(web: Harness, chrome:
     web.db.x("INSERT INTO events(project_id, delivery_id, kind, status, received_at) VALUES (?,?,?,?,?)",
              (p["id"], "old", "issue", "queued", "2001-01-01T00:00:00+00:00"))
     web.db.audit("admin", "needle", "example")
-    web.db.create_user("viewer", web.password, "viewer")
+    accounts.create(web.db, "viewer", web.password, "viewer")
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
     name, value = web.cookie.split("=", 1)

@@ -358,23 +358,9 @@ class WebDB:
     def audit(self, actor: str, action: str, detail: str = "") -> None:
         self.x("INSERT INTO audit(at, actor, action, detail) VALUES (?,?,?,?)", (now_iso(), actor, action, detail))
 
-    # ---- users & sessions --------------------------------------------------------
+    # ---- users & sessions (changes of an account: accounts.py) ----------------------
     def user_count(self) -> int:
         return self.q("SELECT COUNT(*) AS n FROM users")[0]["n"]
-
-    def create_user(self, username: str, password: str, role: str = "admin") -> int:
-        username = username.strip()
-        if role not in ACCOUNT_ROLES:
-            raise ValueError(f"role must be one of {', '.join(ACCOUNT_ROLES)}")
-        if not username or len(username) > 64:
-            raise ValueError("username must be 1-64 characters")
-        if len(password) < 8:
-            raise ValueError("password must be at least 8 characters")
-        try:
-            return self.x("INSERT INTO users(username, pw_hash, created_at, role) VALUES (?,?,?,?)",
-                          (username, hash_password(password), now_iso(), role)).lastrowid
-        except sqlite3.IntegrityError:
-            raise ValueError(f"user {username!r} already exists") from None
 
     def oidc_put(self, rec: dict[str, str], ttl: float) -> None:
         self.x("DELETE FROM oidc_states WHERE expires < ?", (time.time(),))
@@ -402,56 +388,11 @@ class WebDB:
     def passkey_delete(self, user_id: int, passkey_id: int) -> bool:
         return bool(self.x("DELETE FROM passkeys WHERE id = ? AND user_id = ?", (passkey_id, user_id)).rowcount)
 
-    def sso_user(self, subject: str, username: str, role: str, sync_role: bool = False) -> dict[str, Any]:
-        """The account linked to this issuer|subject, created on first sign-in. A local account is never taken over.
-        With `sync_role` the issuer's group mapping decides the role at every sign-in."""
-        u = self.one("SELECT * FROM users WHERE sso = ?", (subject,))
-        if not u:  # an account that SCIM provisioned ahead of the first sign-in
-            u = self.one("SELECT * FROM users WHERE username = ? AND provisioned = 1 AND sso = ''", (username,))
-            if u:
-                self.x("UPDATE users SET sso = ? WHERE id = ?", (subject, u["id"]))
-        if u:
-            if not u["active"]:
-                raise ValueError("this account is deactivated")
-            if sync_role and u["role"] != role:
-                self.x("UPDATE users SET role = ? WHERE id = ?", (role, u["id"]))
-                u = self.one("SELECT * FROM users WHERE id = ?", (u["id"],))
-            return u
-        if self.one("SELECT id FROM users WHERE username = ?", (username,)):
-            raise ValueError(f"a local user named {username!r} already exists; ask an administrator")
-        uid = self.create_user(username, secrets.token_urlsafe(32), role)  # password login is unusable
-        self.x("UPDATE users SET sso = ? WHERE id = ?", (subject, uid))
-        return self.one("SELECT * FROM users WHERE id = ?", (uid,))  # type: ignore[return-value]
-
     def check_login(self, username: str, password: str) -> dict[str, Any] | None:
         row = self.one("SELECT * FROM users WHERE username = ?", (username.strip(),))
         # Verify against a dummy hash for unknown users so timing does not reveal existence.
         ok = verify_password(password, row["pw_hash"] if row else "scrypt$00$00")
         return row if row and ok and row["active"] else None
-
-    def set_password(self, user_id: int, password: str) -> None:
-        if len(password) < 8:
-            raise ValueError("password must be at least 8 characters")
-        self.x("UPDATE users SET pw_hash = ? WHERE id = ?", (hash_password(password), user_id))
-        self.x("DELETE FROM sessions WHERE user_id = ?", (user_id,))
-
-    def _last_admin(self, user_id: int) -> bool:
-        u = self.one("SELECT role FROM users WHERE id = ?", (user_id,))
-        return bool(u) and u["role"] == "admin" and self.q("SELECT COUNT(*) n FROM users WHERE role='admin'")[0]["n"] <= 1
-
-    def delete_user(self, user_id: int) -> None:
-        if self.user_count() <= 1:
-            raise ValueError("cannot delete the last user")
-        if self._last_admin(user_id):
-            raise ValueError("cannot delete the last admin")
-        self.x("DELETE FROM users WHERE id = ?", (user_id,))
-
-    def set_role(self, user_id: int, role: str) -> None:
-        if role not in ACCOUNT_ROLES:
-            raise ValueError(f"role must be one of {', '.join(ACCOUNT_ROLES)}")
-        if role != "admin" and self._last_admin(user_id):
-            raise ValueError("cannot demote the last admin")
-        self.x("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
 
     def new_session(self, user_id: int, ip: str = "", agent: str = "") -> str:
         token = secrets.token_urlsafe(32)
@@ -503,68 +444,6 @@ class WebDB:
 
     def record_channel_result(self, channel_id: int, error: str) -> None:
         self.x("UPDATE channels SET last_at = ?, last_error = ? WHERE id = ?", (now_iso(), error, channel_id))
-
-    # ---- two-factor ----------------------------------------------------------------
-    def totp_secret(self, user: dict[str, Any]) -> str:
-        return self._open(user["totp_secret"])
-
-    def totp_begin(self, user_id: int, secret: str) -> None:
-        self.x("UPDATE users SET totp_pending = ? WHERE id = ?", (self._seal(secret), user_id))
-
-    def totp_finish(self, user_id: int, code: str) -> bool:
-        """Activate the pending secret if `code` proves the authenticator has it."""
-        from . import totp  # noqa: PLC0415
-
-        u = self.one("SELECT totp_pending FROM users WHERE id = ?", (user_id,))
-        if not u or not u["totp_pending"]:
-            return False
-        secret = self._open(u["totp_pending"])
-        step = totp.verify(secret, code)
-        if step is None:
-            return False
-        self.x("UPDATE users SET totp_secret = ?, totp_pending = '', totp_last = ? WHERE id = ?",
-               (self._seal(secret), step, user_id))
-        return True
-
-    RECOVERY_CODES = 10
-
-    @staticmethod
-    def _recovery_hash(code: str) -> str:
-        return _token_hash(code.strip().lower().replace("-", "").replace(" ", ""))  # high entropy, so a plain hash is enough
-
-    def new_recovery_codes(self, user_id: int) -> list[str]:
-        """Replace the user's single-use recovery codes; the plain codes are returned once and never stored."""
-        codes = [f"{secrets.token_hex(3)}-{secrets.token_hex(3)}" for _ in range(self.RECOVERY_CODES)]
-        with self.tx():
-            self.conn.execute("DELETE FROM recovery_codes WHERE user_id = ?", (user_id,))
-            self.conn.executemany("INSERT INTO recovery_codes(code_hash, user_id) VALUES (?,?)",
-                                  [(self._recovery_hash(c), user_id) for c in codes])
-        return codes
-
-    def recovery_left(self, user_id: int) -> int:
-        return self.one("SELECT COUNT(*) n FROM recovery_codes WHERE user_id = ?", (user_id,))["n"]
-
-    def use_recovery_code(self, user_id: int, code: str) -> bool:
-        return self.x("DELETE FROM recovery_codes WHERE user_id = ? AND code_hash = ?",
-                      (user_id, self._recovery_hash(code))).rowcount > 0
-
-    def totp_check(self, user: dict[str, Any], code: str) -> bool:
-        """Verify a login code and burn its time step so it cannot be replayed."""
-        from . import totp  # noqa: PLC0415
-
-        if not re.fullmatch(r"\s*\d{3}\s?\d{3}\s*", code):  # not shaped like an authenticator code: try a recovery code
-            return self.use_recovery_code(user["id"], code)
-        with self.tx():
-            last = self.one("SELECT totp_last FROM users WHERE id = ?", (user["id"],))["totp_last"]
-            step = totp.verify(self.totp_secret(user), code, last)
-            if step is None:
-                return False
-            self.x("UPDATE users SET totp_last = ? WHERE id = ?", (step, user["id"]))
-            return True
-
-    def totp_disable(self, user_id: int) -> None:
-        self.x("DELETE FROM recovery_codes WHERE user_id = ?", (user_id,))
-        self.x("UPDATE users SET totp_secret = '', totp_pending = '', totp_last = 0 WHERE id = ?", (user_id,))
 
     # ---- API tokens ----------------------------------------------------------------
     def create_api_token(self, user_id: int, name: str) -> tuple[int, str]:
@@ -986,71 +865,6 @@ class WebDB:
     def remove_member(self, project_id: int, username: str) -> bool:
         return bool(self.x("DELETE FROM project_members WHERE project_id=? AND user_id=(SELECT id FROM users WHERE username=?)",
                            (project_id, username)).rowcount)
-
-    # ---- invites -----------------------------------------------------------------------
-    def create_invite(self, project_id: int, created_by: int, role: str, max_uses: int, days: int) -> str:
-        """The token of a new sign-up invitation; only its hash is stored."""
-        if role not in ROLES:
-            raise ValueError(f"role must be one of {', '.join(ROLES)}")
-        for name, v, top in (("max_uses", max_uses, 1000), ("days", days, 90)):
-            if not isinstance(v, int) or isinstance(v, bool) or not 1 <= v <= top:
-                raise ValueError(f"{name} must be a whole number from 1 to {top}")
-        token = secrets.token_urlsafe(32)
-        self.x("DELETE FROM invites WHERE uses >= max_uses OR expires_at <= ?", (now_iso(),))
-        expires = (datetime.now(timezone.utc) + timedelta(days=days)).replace(microsecond=0).isoformat()
-        self.x("INSERT INTO invites(token_hash, project_id, created_by, role, max_uses, created_at, expires_at) VALUES (?,?,?,?,?,?,?)",
-               (_token_hash(token), project_id, created_by, role, max_uses, now_iso(), expires))
-        return token
-
-    def _invites(self, where: str, value: Any) -> list[dict[str, Any]]:
-        """Invitations that still work: unexpired, uses left, and their creator still administers the project."""
-        rows = self.q("SELECT i.id, i.project_id, i.role, i.max_uses, i.uses, i.created_at, i.expires_at, i.created_by, u.username AS creator, "
-                      "u.role AS creator_role, p.name AS project FROM invites i JOIN users u ON u.id = i.created_by JOIN projects p ON p.id = i.project_id "
-                      f"WHERE {where} = ? AND i.uses < i.max_uses AND i.expires_at > ? AND u.active = 1 ORDER BY i.id", (value, now_iso()))
-        return [r for r in rows if "admin" in (r["creator_role"], self.member_roles(r["created_by"]).get(r["project_id"]))]
-
-    def invites(self, project_id: int) -> list[dict[str, Any]]:
-        return [{k: r[k] for k in ("id", "role", "max_uses", "uses", "created_at", "expires_at", "creator")} for r in self._invites("i.project_id", project_id)]
-
-    def invite(self, token: str) -> dict[str, Any] | None:
-        return next(iter(self._invites("i.token_hash", _token_hash(token))), None)
-
-    def revoke_invite(self, project_id: int, invite_id: int) -> bool:
-        return bool(self.x("DELETE FROM invites WHERE id = ? AND project_id = ?", (invite_id, project_id)).rowcount)
-
-    def _use_invite(self, invite: dict[str, Any]) -> None:
-        """Count one use inside the caller's transaction."""
-        if not self.conn.execute("UPDATE invites SET uses = uses + 1 WHERE id = ? AND uses < max_uses AND expires_at > ?",
-                                 (invite["id"], now_iso())).rowcount:
-            raise LookupError("invitation used up")
-
-    def join_invite(self, invite: dict[str, Any], user: dict[str, Any]) -> None:
-        """Give an existing account the invitation's project role. An invitation that would add nothing is not used up."""
-        with self.tx():
-            have = max((user["role"], self.member_roles(user["id"]).get(invite["project_id"], "member")), key=ACCOUNT_ROLES.index)
-            if ACCOUNT_ROLES.index(have) >= ACCOUNT_ROLES.index(invite["role"]):
-                raise ValueError("you already have this access to the project")
-            self._use_invite(invite)
-            self.conn.execute("INSERT INTO project_members(project_id, user_id, role) VALUES (?,?,?) "
-                              "ON CONFLICT(project_id, user_id) DO UPDATE SET role=excluded.role", (invite["project_id"], user["id"], invite["role"]))
-
-    def accept_invite(self, invite: dict[str, Any], username: str, password: str) -> int:
-        """Create a member account with the invitation's project role. Use count, account and role are saved together or not at all."""
-        username = username.strip()
-        # Chosen by an outsider and shown next to approvals and in the audit log: no look-alikes and no names rrm itself uses there.
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}", username) or username.lower() in ("system", "worker", "webhook", "scim"):
-            raise ValueError("username must be 1-64 letters, digits or . _ @ + -, start with a letter or digit, and not be a reserved name")
-        if len(password) < 8:
-            raise ValueError("password must be at least 8 characters")
-        pw_hash = hash_password(password)
-        with self.tx():
-            self._use_invite(invite)
-            if self.conn.execute("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (username,)).fetchone():
-                raise ValueError(f"user {username!r} already exists")
-            uid = self.conn.execute("INSERT INTO users(username, pw_hash, created_at, role) VALUES (?,?,?,'member')",
-                                    (username, pw_hash, now_iso())).lastrowid
-            self.conn.execute("INSERT INTO project_members(project_id, user_id, role) VALUES (?,?,?)", (invite["project_id"], uid, invite["role"]))
-        return uid  # type: ignore[return-value]
 
     # ---- LLM usage ---------------------------------------------------------------------
     def usage_add(self, project_id: int, tokens_in: int, tokens_out: int, model: str = "") -> None:

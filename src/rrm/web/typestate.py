@@ -34,6 +34,10 @@ class Stored:
     def id(self) -> int:
         return self.row["id"]
 
+    @staticmethod
+    def _state(row: Row) -> str:
+        return row["status"]
+
     def _read(self) -> Row | None:
         return self.db.one(f"SELECT * FROM {self.table} WHERE id=?", (self.id,))
 
@@ -44,8 +48,9 @@ class Stored:
             row = self._read()
             if not row:
                 raise NotFound(f"{self.what} not found")
-            if row["status"] not in (self.status, *also):
-                raise WrongState(f"{self.what} is {row['status']}, no longer {self.status}")
+            state = self._state(row)
+            if state not in (self.status, *also):
+                raise WrongState(f"{self.what} is {state}, no longer {self.status}")
             yield row
 
     def _write(self, **columns: Any) -> Row:
