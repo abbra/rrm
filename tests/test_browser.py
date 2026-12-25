@@ -89,6 +89,11 @@ class CDP:
             time.sleep(0.1)
         raise AssertionError(f"timed out waiting for {js}")
 
+    def reload(self) -> None:
+        """Reload and wait until the old page is gone, so that later waits cannot match it."""
+        self.eval("window.beforeReload = true; location.reload()")
+        self.wait_for("!window.beforeReload")
+
 
 def answer(chrome: CDP, label: str) -> None:
     """Press a button in the open in-app dialog and wait until the dialog is gone."""
@@ -141,7 +146,7 @@ def test_every_page_renders_without_script_errors(web: Harness, chrome: CDP) -> 
     assert chrome.call("Network.setCookie", name=name, value=value, url=web.base)["success"], web.cookie
     for route in ("dashboard", "workflow", "queue", "projects", "jobs", "users", "account", "audit", "channels", f"jobs/{item['id']}"):
         chrome.call("Page.navigate", url=f"{web.base}/#/{route}")
-        chrome.eval("location.reload()")
+        chrome.reload()
         chrome.wait_for("document.querySelector('main h1') !== null && !document.querySelector('main').textContent.includes('Loading…')")
         assert "Error" not in chrome.eval("document.querySelector('main').innerText.slice(0, 200)"), route
     # Open a review from Overview, then follow the evidence and edit its draft.
@@ -209,7 +214,7 @@ def test_queue_rereview_enqueues_pr_and_issue_for_project_admins(web: Harness, c
 
     def open_item(item: int) -> None:
         chrome.call("Page.navigate", url=f"{web.base}/#/queue?item={item}")
-        chrome.eval("location.reload()")
+        chrome.reload()
         chrome.wait_for(f"location.hash.includes('item={item}') && document.querySelector('.review') !== null")
 
     def login_as(user: str) -> None:
@@ -247,7 +252,7 @@ def test_new_project_wizard_places_issues_and_pull_requests_on_different_forges(
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/projects/new")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('form.wizard') !== null")
     step = "document.querySelector('.wizard-step:not([hidden])')"
     nxt = "document.querySelector('form.wizard button[type=submit]').click()"
@@ -282,7 +287,7 @@ def test_new_project_wizard_reveals_steps_and_creates_the_project(web: Harness, 
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/projects/new")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('form.wizard') !== null")
     step = "document.querySelector('.wizard-step:not([hidden])')"
     visible = lambda sel: f"[...{step}.querySelectorAll({json.dumps(sel)})].some((e) => !e.closest('[hidden]'))"  # noqa: E731
@@ -317,7 +322,7 @@ def test_new_project_wizard_saves_its_lens_and_price_fields_in_the_policy(web: H
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/projects/new")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('form.wizard') !== null")
     next_ = lambda: chrome.eval("document.querySelector('form.wizard button[type=submit]').click()")  # noqa: E731
     set_ = lambda sel, v: chrome.eval(f"(() => {{ const e = {sel}; e.value = {json.dumps(v)}; "  # noqa: E731
@@ -356,7 +361,7 @@ def test_wizard_starts_from_a_preset_and_saves_one(web: Harness, chrome: CDP) ->
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/projects/new")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('form.wizard') !== null")
     next_ = lambda: chrome.eval("document.querySelector('form.wizard button[type=submit]').click()")  # noqa: E731
     set_ = lambda sel, v: chrome.eval(f"(() => {{ const e = {sel}; e.value = {json.dumps(v)}; "  # noqa: E731
@@ -401,7 +406,7 @@ def test_project_admin_cannot_edit_a_preset_address(web: Harness, chrome: CDP) -
     url = "document.querySelector('form.settings input[placeholder=\\'provider default\\']')"
     pick = lambda sel, v: chrome.eval(f"(() => {{ const e = {sel}; e.value = {json.dumps(v)}; e.dispatchEvent(new Event('change', {{bubbles: true}})); }})()")  # noqa: E731
     chrome.call("Page.navigate", url=f"{web.base}/#/projects/{p['id']}/settings")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for(f"{url} !== null")
     assert not chrome.eval(f"{url}.readOnly")
     pick("document.querySelector('.preset-bar select')", "Internal")
@@ -409,7 +414,7 @@ def test_project_admin_cannot_edit_a_preset_address(web: Harness, chrome: CDP) -
     chrome.eval("document.querySelector('form.settings').requestSubmit()")
     chrome.wait_for("[...document.querySelectorAll('.toast')].some((e) => e.textContent.includes('Project saved'))")
     assert web.db.get_project(p["id"])["llm"]["base_url"] == "http://10.0.0.5:11434"
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for(f"{url} !== null && {url}.readOnly")  # still locked when opened again
     provider = "[...document.querySelectorAll('form.settings select')].find((s) => [...s.options].some((o) => o.value === 'anthropic'))"
     pick(provider, "anthropic")
@@ -423,7 +428,7 @@ def test_presets_are_renamed_and_edited_on_the_projects_page(web: Harness, chrom
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/projects/presets")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("[...document.querySelectorAll('button')].some((b) => b.textContent === 'Edit')")
     chrome.eval("[...document.querySelectorAll('button')].find((b) => b.textContent === 'Edit').click()")
     chrome.wait_for("document.querySelector('.panel h3') && document.querySelector('.panel h3').textContent === 'Edit preset Careful'")
@@ -453,7 +458,7 @@ def test_bugzilla_wizard_has_a_needinfo_step_that_other_forges_skip(web: Harness
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/projects/new")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('form.wizard') !== null")
     steps = lambda: chrome.eval("[...document.querySelectorAll('.stepper li')].map((l) => l.innerText).join()")  # noqa: E731
     fill = lambda sel, v: chrome.eval(f"(() => {{ const e = document.querySelector({json.dumps(sel)}); e.value = {json.dumps(v)}; "  # noqa: E731
@@ -514,7 +519,7 @@ def test_needinfo_review_opens_its_actionable_followup(web: Harness, chrome: CDP
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/needinfo")
-    chrome.eval("location.reload()")
+    chrome.reload()
     for title, followup, status in followups:
         row = f"[...document.querySelectorAll('main tr')].find(r => r.textContent.includes('{title}'))"
         chrome.wait_for(f"!!{row}?.querySelector('a[href*=\"item=\"]')")
@@ -536,7 +541,7 @@ def test_needinfo_management_is_separate_and_preserves_filters(web: Harness, chr
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/needinfo?stage=waiting")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('main').innerText.includes('Crash')")
     assert not chrome.eval("document.querySelector('main').innerText.includes('Select all')")
     chrome.eval("[...document.querySelectorAll('main a')].find(a => a.textContent === 'Manage needinfo').click()")
@@ -563,7 +568,7 @@ def test_needinfo_management_is_separate_and_preserves_filters(web: Harness, chr
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/needinfo?manage=1")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('main').innerText.includes('Crash')")
     assert not chrome.eval("document.querySelector('main input[type=checkbox]')")
     assert not chrome.eval("document.querySelector('main').innerText.includes('Manage needinfo')")
@@ -575,7 +580,7 @@ def test_account_is_separate_from_user_administration(web: Harness, chrome: CDP)
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/users")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('main h1')?.textContent === 'Users & teams'")
     assert not chrome.eval("document.querySelector('main').innerText.includes('Change password')")
     chrome.eval("document.querySelector('#account').click()")
@@ -591,7 +596,7 @@ def test_account_is_separate_from_user_administration(web: Harness, chrome: CDP)
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/account")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('main h1')?.textContent === 'Account'")
     assert chrome.eval("document.querySelector('#nav [data-r=users]').hidden")
     assert chrome.eval("document.querySelector('main').innerText.includes('API tokens')")
@@ -606,7 +611,7 @@ def test_project_settings_protect_unsaved_changes(web: Harness, chrome: CDP) -> 
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/projects/{p['id']}/settings")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('form.settings') !== null")
     field = "document.querySelector('form.settings input[type=text]')"
     status = "document.querySelector('.savebar [role=status]').textContent"
@@ -656,7 +661,7 @@ def test_cancelled_settings_navigation_preserves_forward_history(web: Harness, c
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/projects/{p['id']}/settings")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('form.settings') !== null")
     if not chrome.eval("Number.isInteger(window.navigation?.currentEntry?.index)"):
         pytest.skip("browser does not expose navigation entry indices")
@@ -681,7 +686,7 @@ def test_users_and_teams_have_separate_views(web: Harness, chrome: CDP) -> None:
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/users")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for(tab_is("Users"))
     assert chrome.eval("document.querySelector('main').innerText.includes('viewer')")
     assert not chrome.eval("document.querySelector('main').innerText.includes('Add team…')")
@@ -698,7 +703,7 @@ def test_users_and_teams_have_separate_views(web: Harness, chrome: CDP) -> None:
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/users/teams")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('main h1')?.textContent === 'Account'")
     assert not chrome.eval("document.querySelector('main').innerText.includes('Add team…')")
 
@@ -713,7 +718,7 @@ def test_add_user_and_channel_wizards(web: Harness, chrome: CDP) -> None:  # noq
 
     def open_panel(route: str, label: str) -> None:
         chrome.call("Page.navigate", url=f"{web.base}/#/{route}")
-        chrome.eval("location.reload()")
+        chrome.reload()
         chrome.wait_for(f"[...document.querySelectorAll('.page-head button')].some((b) => b.textContent.startsWith('{label}'))")
         chrome.eval(f"[...document.querySelectorAll('.page-head button')].find((b) => b.textContent.startsWith('{label}')).click()")
         chrome.wait_for("document.querySelector('.panel.add form.wizard') !== null")
@@ -764,7 +769,7 @@ def test_notification_channels_separate_status_and_management(web: Harness, chro
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/channels")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('main').innerText.includes('ops')")
     assert not chrome.eval("[...document.querySelectorAll('main button')].some(b => ['Test', 'Delete', 'Add channel…'].includes(b.textContent))")
     chrome.eval("document.querySelector('main a[href=\"#/channels/manage\"]').click()")
@@ -787,7 +792,7 @@ def test_notification_channels_separate_status_and_management(web: Harness, chro
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/channels/manage")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('main').innerText.includes('Failed to load:')")
     assert not chrome.eval("document.querySelector('.panel.add')")
 
@@ -799,7 +804,7 @@ def test_project_list_separates_browsing_from_management(web: Harness, chrome: C
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/projects")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('main a[href=\"#/projects/manage\"]') !== null")
     assert chrome.eval(f"document.querySelector('main a[href=\"#/projects/{p['id']}\"]') !== null")
     assert not chrome.eval("document.querySelector('main').innerText.includes('Import project')")
@@ -816,7 +821,7 @@ def test_project_list_separates_browsing_from_management(web: Harness, chrome: C
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/projects")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for(f"document.querySelector('main a[href=\"#/projects/{p['id']}\"]') !== null")
     assert not chrome.eval("document.querySelector('main a[href=\"#/projects/manage\"]')")
 
@@ -835,7 +840,7 @@ def test_project_controls_follow_project_roles(web: Harness, chrome: CDP) -> Non
 
     def visit(path: str, ready: str) -> None:
         chrome.call("Page.navigate", url=f"{web.base}/#/{path}")
-        chrome.eval("location.reload()")
+        chrome.reload()
         chrome.wait_for(ready)
 
     visit(f"projects/{other['id']}", "document.querySelector('main h1')?.textContent === 'Other'")
@@ -863,7 +868,7 @@ def test_project_use_and_settings_are_separate(web: Harness, chrome: CDP) -> Non
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/projects/{p['id']}")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('main a[href$=\"/settings\"]') !== null")
     assert chrome.eval("document.querySelector('main').innerText.includes('Look for new work')")
     assert not chrome.eval("document.querySelector('main').innerText.includes('Delete project')")
@@ -886,7 +891,7 @@ def test_deleting_a_project_needs_its_name(web: Harness, chrome: CDP) -> None:  
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/projects/{p['id']}/administration")
-    chrome.eval("location.reload()")
+    chrome.reload()
     button = "[...document.querySelectorAll('.danger-zone button')].find(b => b.textContent === 'Delete project')"
     chrome.wait_for(f"!!{button}")
     chrome.eval(f"(() => {{ const b = {button}; b.focus(); b.click(); }})()")
@@ -921,7 +926,7 @@ def test_team_and_project_edit_wizards(web: Harness, chrome: CDP) -> None:  # no
 
     def go(route: str, ready: str) -> None:
         chrome.call("Page.navigate", url=f"{web.base}/#/{route}")
-        chrome.eval("location.reload()")
+        chrome.reload()
         chrome.wait_for(ready)
 
     def set_(sel: str, v: str, ev: str = "input") -> None:
@@ -985,7 +990,7 @@ def test_overview_analytics_links_match_job_and_published_counts(web: Harness, c
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/dashboard")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('.analytics') !== null")
     chrome.eval("document.querySelector('.analytics').open = true")
     chrome.wait_for("document.querySelector('.analytics a[href=\"#/jobs?status=active\"]') !== null")
@@ -1032,7 +1037,7 @@ def test_workflow_recent_links_match_project_and_time_counts(web: Harness, chrom
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/workflow")
-    chrome.eval("location.reload()")
+    chrome.reload()
     section = f"document.querySelector('a[href=\"#/projects/{p['id']}\"]').closest('section')"
     chrome.wait_for(f"{section}?.querySelector('.s-done') !== null")
     assert chrome.eval(f"{section}.querySelector('.s-done .num').textContent") == "2"
@@ -1071,7 +1076,7 @@ def test_workflow_publishing_link_matches_project_and_status_count(web: Harness,
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/workflow")
-    chrome.eval("location.reload()")
+    chrome.reload()
     section = f"document.querySelector('a[href=\"#/projects/{p['id']}\"]').closest('section')"
     chrome.wait_for(f"{section}?.querySelector('.s-publish') !== null")
     assert chrome.eval(f"{section}.querySelector('.s-publish .num').textContent") == "2"
@@ -1099,7 +1104,7 @@ def test_workflow_job_links_match_project_and_status_counts(web: Harness, chrome
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/workflow")
-    chrome.eval("location.reload()")
+    chrome.reload()
     section = f"document.querySelector('a[href=\"#/projects/{p['id']}\"]').closest('section')"
     chrome.wait_for(f"{section}?.querySelector('.s-analysing') !== null")
     assert chrome.eval(f"{section}.querySelector('.s-analysing .num').textContent") == "2"
@@ -1132,7 +1137,7 @@ def test_jobs_management_is_separate_and_project_scoped(web: Harness, chrome: CD
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/jobs?status=queued")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for(f"document.querySelector('a[href=\"#/job/{job}\"]') !== null")
     assert not chrome.eval("[...document.querySelectorAll('main button')].some(b => b.textContent === 'Run next')")
     chrome.eval("[...document.querySelectorAll('main a')].find(a => a.textContent === 'Manage jobs & deliveries').click()")
@@ -1152,7 +1157,7 @@ def test_jobs_management_is_separate_and_project_scoped(web: Harness, chrome: CD
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/jobs?manage=1")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for(f"document.querySelector('a[href=\"#/job/{job}\"]') !== null")
     assert chrome.eval(f"document.querySelector('a[href=\"#/job/{job}\"]').closest('tr').innerText.includes('Run next')")
     assert not chrome.eval(f"document.querySelector('a[href=\"#/job/{other_job}\"]').closest('tr').innerText.includes('Run next')")
@@ -1171,7 +1176,7 @@ def test_jobs_management_is_separate_and_project_scoped(web: Harness, chrome: CD
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/jobs?tab=deliveries&manage=1")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('main').innerText.includes('d1')")
     assert not chrome.eval("document.querySelector('main input[type=checkbox]')")
     assert not chrome.eval("document.querySelector('main').innerText.includes('Manage jobs & deliveries')")
@@ -1186,7 +1191,7 @@ def test_run_now_executes_only_the_selected_job_without_background_workers(web: 
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/jobs?manage=1")
-    chrome.eval("location.reload()")
+    chrome.reload()
     row = f"document.querySelector('a[href=\"#/job/{selected}\"]')?.closest('tr')"
     chrome.wait_for(f"{row} && [...{row}.querySelectorAll('button')].some(b => b.textContent === 'Run now')")
     chrome.eval(f"[...{row}.querySelectorAll('button')].find(b => b.textContent === 'Run now').click()")
@@ -1208,7 +1213,7 @@ def test_retention_cleanup_is_separate_from_audit_browsing(web: Harness, chrome:
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/audit?q=needle")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('main').innerText.includes('needle')")
     assert not chrome.eval("[...document.querySelectorAll('main button')].some(b => b.textContent === 'Run cleanup now')")
     assert chrome.eval("document.querySelector('main a[download]').getAttribute('href').includes('q=needle')")
@@ -1232,7 +1237,7 @@ def test_retention_cleanup_is_separate_from_audit_browsing(web: Harness, chrome:
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/audit/maintenance")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('main').innerText.includes('Only administrators can run cleanup.')")
     assert not chrome.eval("[...document.querySelectorAll('main button')].some(b => b.textContent === 'Run cleanup now')")
 
@@ -1254,14 +1259,14 @@ def test_tables_fit_a_phone(web: Harness, chrome: CDP) -> None:  # noqa: F811
     chrome.eval("document.querySelector('.review .back').click()")
     assert chrome.eval("document.querySelector('.inbox').offsetWidth > 0 && document.querySelector('.reader').offsetWidth === 0")
     chrome.call("Page.navigate", url=f"{web.base}/#/users")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('.stack td[data-label]') !== null")
     # every Delete button lies inside the viewport, with no sideways scrolling of the table or the page
     assert chrome.eval("[...document.querySelectorAll('.stack button')].filter((b) => b.textContent === 'Delete').every((b) => b.getBoundingClientRect().right <= innerWidth)")
     assert chrome.eval("document.documentElement.scrollWidth <= innerWidth")
     for route in ("projects", "audit", "channels", "dashboard", "jobs?tab=deliveries"):  # tables of other pages stack as well and never widen the page
         chrome.call("Page.navigate", url=f"{web.base}/#/{route}")
-        chrome.eval("location.reload()")
+        chrome.reload()
         chrome.wait_for("document.querySelector('main h1') !== null && !document.querySelector('main').textContent.includes('Loading…')")
         assert chrome.eval("document.documentElement.scrollWidth <= innerWidth"), route
         assert chrome.eval("[...document.querySelectorAll('.table-wrap')].every((t) => t.classList.contains('stack'))"), route
@@ -1280,7 +1285,7 @@ def test_bugzilla_product_picker_replaces_an_invalid_product(web: Harness, chrom
         server.responses["GET", "/rest.cgi/product"] = {"products": [{"name": product}]}
         p = web.req("POST", "/api/projects", {"slug": "bz", "forge": "bugzilla", "repo": "samba-bugzilla", "host": server.url})[1]
         chrome.call("Page.navigate", url=f"{web.base}/#/projects/{p['id']}/settings")
-        chrome.eval("location.reload()")
+        chrome.reload()
         chrome.wait_for("document.querySelector('form.settings') !== null")
         chrome.eval("[...document.querySelectorAll('.settings button')].find(b => b.textContent.includes('load products')).click()")
         chrome.wait_for("document.querySelector('main').innerText.includes('was not found')")
@@ -1304,11 +1309,11 @@ def test_settings_show_the_needinfo_section_for_bugzilla_projects(web: Harness, 
     gh = web.req("POST", "/api/projects", {"slug": "gh", "name": "GH", "forge": "github", "repo": "o/r"})[1]
     steps = "[...document.querySelectorAll('.sections li:not([hidden])')].map((l) => l.innerText).join()"
     chrome.call("Page.navigate", url=f"{web.base}/#/projects/{gh['id']}/settings")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('form.settings') !== null")
     assert "Needinfo" not in chrome.eval(steps)
     chrome.call("Page.navigate", url=f"{web.base}/#/projects/{bz['id']}/settings")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('form.settings') !== null")
     assert chrome.eval(steps) == "Project,Pull requests,Behaviour,Needinfo,Model,Webhook"
     assert chrome.eval("document.querySelector('main').innerText.includes('Bugzilla API key')")
@@ -1330,7 +1335,7 @@ def test_wizard_asks_for_escalation_quorum_and_stale_reminders(web: Harness, chr
     name, value = web.cookie.split("=", 1)
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     chrome.call("Page.navigate", url=f"{web.base}/#/projects/new")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('form.wizard') !== null")
     submit = "document.querySelector('form.wizard button[type=submit]').click()"
     fill = lambda sel, v: chrome.eval(f"(() => {{ const e = document.querySelector({json.dumps(sel)}); e.value = {json.dumps(v)}; "  # noqa: E731
@@ -1369,7 +1374,7 @@ def test_needinfo_dashboard_has_project_reporter_and_state_filters(web: Harness,
     chrome.call("Network.setCookie", name=name, value=value, url=web.base)
     web.req("POST", "/api/projects", {"slug": "bz", "name": "BZ", "forge": "bugzilla", "repo": "Fedora", "host": "https://bugzilla.example.org"})
     chrome.call("Page.navigate", url=f"{web.base}/#/needinfo?who=zed")
-    chrome.eval("location.reload()")
+    chrome.reload()
     chrome.wait_for("document.querySelector('.filters') !== null")
     assert chrome.eval("[...document.querySelectorAll('.filters label')].map((l) => l.firstChild.textContent).join()") == "Project,State,Reporter"
     assert chrome.eval("document.querySelector('.filters input[type=search]').value") == "zed"
