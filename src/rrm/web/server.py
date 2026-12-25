@@ -31,7 +31,7 @@ from ..models import ReviewFinding, ReviewRecord
 from ..topics import TopicClassifier
 from . import totp, webauthn
 from .budget import cost as budget_cost, priced as budget_priced
-from .db import ACCOUNT_ROLES, OUTBOX_STATUSES, ROLES, WebDB, host_guarded, now_iso, same_forge, validate_bugzilla_host
+from .db import ACCOUNT_ROLES, OUTBOX_STATUSES, ROLES, WebDB, now_iso
 from . import scim
 from .ldapauth import LDAP, LDAPDenied, LDAPError
 from .oidc import OIDC, OIDCError, STATE_TTL
@@ -43,6 +43,7 @@ from .notify import EVENTS, KINDS, validate_target
 from .erase import erase_in_memory, erase_in_web
 from .backtest import backtest
 from .policy import DEFAULT_POLICY, normalize_policy, normalize_preset
+from .projects import host_guarded, same_forge, validate_bugzilla_host
 from .triage import TriageResult, triage_comment
 from .tuning import tune
 from .worker import Worker, issue_adapter, issue_view, project_adapter, project_config

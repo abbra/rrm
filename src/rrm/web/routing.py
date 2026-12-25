@@ -8,10 +8,9 @@ from types import SimpleNamespace as NS
 
 from ..models import Submission
 from ..storage.sync import StoreBundle
+from .projects import FORGES
 from .triage import similarity
 
-# A forge login is the best handle to @-mention; fall back to the display name the contributor was stored under.
-_LOGIN_ALIASES = ("github", "gitlab", "forgejo", "bitbucket", "bugzilla", "gerrit", "azure")
 
 
 def suggest_reviewers(bundle: StoreBundle, sub: Submission, *, exclude: list[str], limit: int) -> list[dict[str, object]]:
@@ -25,7 +24,8 @@ def suggest_reviewers(bundle: StoreBundle, sub: Submission, *, exclude: list[str
     ranked = []
     for prof in bundle.contributors.list_contributors():
         shared = sorted(topics & set(prof.expertise_topics))
-        handle = next((v for t, v in prof.aliases if t in _LOGIN_ALIASES), prof.display_name)
+        # a forge login is the best handle to @-mention
+        handle = next((v for t, v in prof.aliases if t in FORGES), prof.display_name)
         if shared and not {handle.lower(), prof.display_name.lower()} & skip:
             ranked.append((len(shared), prof.total_submissions, handle, shared))
     ranked.sort(key=lambda r: (-r[0], -r[1], r[2]))
