@@ -13,7 +13,7 @@ from ... import urlguard
 from ...forges import BugzillaForgeAdapter, ForgeUnsupported
 from ...storage.sync import StoreBundle
 from ...topics import TopicClassifier
-from .. import jobs, releasenotes
+from .. import connect, jobs, releasenotes
 from ..access import can, is_admin, visible_rows, visible_teams
 from ..backtest import backtest
 from ..budget import cost as budget_cost
@@ -23,7 +23,6 @@ from ..http import ApiError, Request, Text, integer
 from ..policy import DEFAULT_POLICY, normalize_policy
 from ..projects import host_guarded, same_forge, validate_bugzilla_host
 from ..tuning import tune
-from ..worker import issue_adapter, issue_view, project_adapter, project_config
 from .base import Area
 
 
@@ -191,10 +190,10 @@ class Projects(Area):
 
     def project_test(self, c: Request, pid: str) -> dict[str, Any]:
         p = self.project(pid)
-        tv = issue_view(p)
+        tv = connect.issue_view(p)
         try:
             if p["forge"] in ("gerrit", "azure") and not p["tracker"]:  # review-only forges: check the change/PR listing instead
-                n = len(project_adapter(p).list_open_prs(1))
+                n = len(connect.project_adapter(p).list_open_prs(1))
                 return {"ok": True, "message": f"Connected to {p['forge']}:{p['repo']} ({n} sample open review fetched)"}
             if tv["forge"] == "bugzilla":
                 bz = BugzillaForgeAdapter(host=tv["host"], repo=tv["repo"], token=tv["token"], use_cli=False)
@@ -203,7 +202,7 @@ class Projects(Area):
                     return {"ok": False, "message": f"Bugzilla product '{tv['repo']}' is not available. Choose a product from the server."}
                 items = bz.fetch_issues(TopicClassifier(), state="open", limit=1)
             else:
-                items = issue_adapter(p).fetch_issues(TopicClassifier(), state="open", limit=1)
+                items = connect.issue_adapter(p).fetch_issues(TopicClassifier(), state="open", limit=1)
         except ApiError as exc:
             return {"ok": False, "message": exc.message}
         except ForgeUnsupported as exc:  # reachable and authenticated; only the issue API is gone
@@ -220,11 +219,11 @@ class Projects(Area):
         if not self.app.public_url:
             raise ApiError(400, "start the server with --public-url so the forge knows where to deliver")
         tracker = bool(c.query.get("tracker")) and bool(p["tracker"])  # ?tracker=1: the issue forge's hook of a split project
-        v = issue_view(p) if tracker else p
+        v = connect.issue_view(p) if tracker else p
         if not (v["token"] or v["llm"].get("github_app")):
             raise ApiError(400, "the project has no forge token or GitHub App")
         try:
-            res = project_adapter(v).register_webhook(f"{self.app.public_url}/hooks/{p['slug']}{'/issues' if tracker else ''}", p["webhook_secret"])
+            res = connect.project_adapter(v).register_webhook(f"{self.app.public_url}/hooks/{p['slug']}{'/issues' if tracker else ''}", p["webhook_secret"])
         except Exception as exc:  # report forge/permission problems to the admin verbatim
             raise ApiError(502, f"{type(exc).__name__}: {exc}") from None
         self.db.audit(c.user["username"], "webhook_register", f"{p['slug']} {'created' if res['created'] else 'updated'}")
@@ -254,7 +253,7 @@ class Projects(Area):
         ident = str(b.get("identifier", "")).strip()
         if len(ident) < 3:
             raise ApiError(400, "identifier must be at least 3 characters")
-        with StoreBundle(project_config(self.app.root, p)) as bundle:
+        with StoreBundle(connect.project_config(self.app.root, p)) as bundle:
             memory = erase_in_memory(bundle, ident, bool(b.get("delete_content")))
         web = erase_in_web(self.db, p["id"], ident)
         self.db.audit(c.user["username"], "contributor_erase",
@@ -336,7 +335,7 @@ class Projects(Area):
 
     def project_memory(self, c: Request, pid: str) -> dict[str, Any]:
         p = self.project(pid)
-        with StoreBundle(project_config(self.app.root, p)) as bundle:
+        with StoreBundle(connect.project_config(self.app.root, p)) as bundle:
             issues = bundle.forums.search(c.query.get("q", ""), limit=integer(c.query.get("limit"), 50, 1, 200))
             return {"stats": bundle.summary_stats(),
                     "issues": [{"id": i.external_id, "title": i.title, "status": i.status, "author": i.author,

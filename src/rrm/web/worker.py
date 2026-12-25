@@ -12,9 +12,7 @@ import urllib.error
 from pathlib import Path
 from typing import Any
 
-from ..config import RRMConfig
-from ..forges import ForgeAdapter, ForgeUnsupported, create_forge_adapter, format_review_markdown
-from ..llm import create_llm_client
+from ..forges import ForgeUnsupported, format_review_markdown
 import json
 from ..ingestors.submission_parser import extract_diff_files
 from ..models import ForumItem, ReviewFinding, Submission
@@ -23,7 +21,7 @@ from ..reviewer import ReviewEngine
 from ..skills import ScriptRun, load_skills
 from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
-from . import backup, consensus, jobs, outbox, repoctx, replies, sarif
+from . import backup, connect, consensus, jobs, outbox, repoctx, replies, sarif
 from . import needinfo as needinfo_mod
 
 from .db import WebDB, now_iso
@@ -35,7 +33,6 @@ from .. import injection
 from .policy import dismissed_patterns, effective_verdict, filter_findings, matches_any, path_guidelines, pr_labels, should_auto_publish
 from . import budget
 from .budget import BudgetExceeded
-from .github_app import installation_token
 from .typestate import NotFound, WrongState
 from .triage import issue_to_forum_item, looks_like_spam, priority_label, triage_comment, triage_issue
 from . import hygiene, incremental, mail, trace
@@ -62,43 +59,7 @@ class JobSkipped(Exception):
     """Job finished without producing output; the message is kept as a note."""
 
 
-def project_config(root: Path, project: dict[str, Any]) -> RRMConfig:
-    cfg = RRMConfig.load(root / "projects" / project["slug"])
-    cfg.project_id = project["slug"]
-    if not cfg.config_path.exists():
-        cfg.origin_id = f"web-{project['slug']}"
-        cfg.save()
-    return cfg
-
-
 _FINDING_FIELDS = {f.name for f in dataclasses.fields(ReviewFinding)}
-
-
-def project_adapter(project: dict[str, Any]) -> ForgeAdapter:
-    # shortcut: REST only (use_cli=False) so the server never depends on gh/glab/fj login state.
-    token = installation_token(project) if project["llm"].get("github_app") else project["token"]
-    adapter = create_forge_adapter(project["forge"], repo=project["repo"], host=project["host"], token=token, use_cli=False)
-    adapter.private = False if project["host_guarded"] else None
-    return adapter
-
-
-def issue_view(project: dict[str, Any]) -> dict[str, Any]:
-    """The project as seen by its issue tracker: itself, or (split projects) a copy pointing at the tracker's forge."""
-    tr = project.get("tracker")
-    if not tr:
-        return project
-    return {**project, "forge": tr["forge"], "repo": tr["repo"], "host": tr["host"], "token": tr["token"], "host_guarded": bool(tr.get("guarded")),
-            "llm": {**project["llm"], "github_app": None}}  # an installation token belongs to the PR forge
-
-
-def issue_adapter(project: dict[str, Any]) -> ForgeAdapter:
-    return project_adapter(issue_view(project))
-
-
-def project_llm(project: dict[str, Any], model: str = ""):
-    llm = project["llm"]
-    return create_llm_client(llm["provider"], model=model or llm["model"], api_key=llm["api_key"], base_url=llm["base_url"],
-                             private=not llm.get("guarded"))
 
 
 class _JobLogHandler(logging.Handler):
@@ -235,7 +196,7 @@ class Worker:
         The first automatic poll of a project only records what is already open (no jobs), so enabling polling never floods the queue.
         A manual poll ("Poll now") also queues already-open issues, at most `poll_batch` of them.
         A PR is re-reviewed when its head commit changes; one a webhook already handled is baselined, not reviewed twice."""
-        policy, adapter, pid = project["policy"], project_adapter(project), project["id"]
+        policy, adapter, pid = project["policy"], connect.project_adapter(project), project["id"]
         first = not self.db.one("SELECT 1 FROM events WHERE project_id=? AND delivery_id LIKE 'poll:%'", (pid,))
         made = 0
 
@@ -264,13 +225,13 @@ class Worker:
                                   title=pr["title"], author=pr["author"].lower(), labels=pr["labels"], draft=pr["draft"], raw_event="poll")
                 feed(ev, first or (handled and not polled))
         if policy["triage_issues"]:
-            bz = issue_view(project)["forge"] == "bugzilla"
+            bz = connect.issue_view(project)["forge"] == "bugzilla"
             kw = {"statuses": policy["triage_statuses"], "assignees": policy["triage_assignees"]} if bz else {}
             # Choosing statuses or assignees, or polling by hand, asks for the existing issues to be triaged, so they are not baselined.
             baseline = first and not manual and not any(kw.values())
             # shortcut: only the newest 200 matching issues are looked at per poll; narrow the filter if the backlog is larger.
             limit, batch = (200 if any(kw.values()) else 100), policy["poll_batch"]
-            for it in issue_adapter(project).fetch_issues(TopicClassifier(project_config(self.root, project).topic_rules), state="open", limit=limit, **kw):
+            for it in connect.issue_adapter(project).fetch_issues(TopicClassifier(connect.project_config(self.root, project).topic_rules), state="open", limit=limit, **kw):
                 if self.db.one("SELECT 1 FROM events WHERE project_id=? AND kind='issue' AND ref=?", (pid, it.external_id)):
                     continue
                 if not baseline and batch <= 0:
@@ -395,10 +356,10 @@ class Worker:
     def _nudge_project(self, project: dict[str, Any], days: int) -> int:
         policy = project["policy"]
         cutoff = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - days * 86400))
-        with StoreBundle(project_config(self.root, project)) as bundle:
+        with StoreBundle(connect.project_config(self.root, project)) as bundle:
             rows = bundle.forums.conn.execute(
                 "SELECT external_id, title, url FROM forum_items WHERE source_kind = ? AND status = 'open' "
-                "AND updated_at < ? ORDER BY updated_at LIMIT 50", (f"{issue_view(project)['forge']}_issue", cutoff)).fetchall()
+                "AND updated_at < ? ORDER BY updated_at LIMIT 50", (f"{connect.issue_view(project)['forge']}_issue", cutoff)).fetchall()
         made = 0
         for r in rows:
             ref = str(r["external_id"])
@@ -423,10 +384,10 @@ class Worker:
                 continue
             cutoff = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - days * 86400))
             try:
-                with StoreBundle(project_config(self.root, project)) as bundle:
+                with StoreBundle(connect.project_config(self.root, project)) as bundle:
                     rows = bundle.forums.conn.execute(
                         "SELECT external_id, title, url FROM forum_items WHERE source_kind = ? AND status = 'open' "
-                        "AND updated_at < ? ORDER BY updated_at LIMIT 50", (f"{issue_view(project)['forge']}_issue", cutoff)).fetchall()
+                        "AND updated_at < ? ORDER BY updated_at LIMIT 50", (f"{connect.issue_view(project)['forge']}_issue", cutoff)).fetchall()
                 for r in rows:
                     ref = str(r["external_id"])
                     nudged = self.db.one("SELECT 1 FROM outbox WHERE project_id=? AND kind='issue_triage' AND verdict='stale' "
@@ -499,7 +460,7 @@ class Worker:
         for r in needinfo_mod.open_requests(self.db, project, ref):
             if r["who"] == who:
                 return False
-            issue_adapter(project).reassign_info(ref, r["who"], who)
+            connect.issue_adapter(project).reassign_info(ref, r["who"], who)
             detail = json.loads(r["detail_json"] or "{}")
             outbox.load(self.db, r["id"], outbox.Published).annotate(needinfo=who, reassigned_from=[*detail.get("reassigned_from", []), r["who"]])
             self.db.audit(actor, "needinfo_reassign", f"{project['slug']} #{ref} {r['who']} -> {who}")
@@ -618,7 +579,7 @@ class Worker:
 
     # ---- jobs -----------------------------------------------------------------------
     def _llm(self, project: dict[str, Any], model: str = "") -> TimedLLM:
-        return TimedLLM(project_llm(project, model), self.timings, project["slug"], (self.db, project))
+        return TimedLLM(connect.project_llm(project, model), self.timings, project["slug"], (self.db, project))
 
     def _run_job(self, run: jobs.Running) -> None:
         job = run.row
@@ -687,7 +648,7 @@ class Worker:
         policy = project["policy"]
         if self._superseded(job):
             raise JobSkipped("superseded by a newer push")
-        cfg = project_config(self.root, project)
+        cfg = connect.project_config(self.root, project)
         classifier = TopicClassifier(cfg.topic_rules)
         mail_in = job["payload"].get("mail")
         if mail_in:
@@ -698,7 +659,7 @@ class Worker:
                                     diff_text=mail_in["diff"], description=mail_in["description"], files_changed=files,
                                     topics=classifier.classify(paths=files, text=text, labels=[]))
         else:
-            submission = project_adapter(project).fetch_submission(job["ref"], classifier)
+            submission = connect.project_adapter(project).fetch_submission(job["ref"], classifier)
         log.info("fetched PR %s: %r, %d files, %d diff bytes", job["ref"], submission.title,
                  len(submission.files_changed), len(submission.diff_text))
         if len(submission.diff_text.encode()) > policy["max_diff_bytes"]:
@@ -732,7 +693,7 @@ class Worker:
             guidelines = (guidelines + "\n\n" if guidelines else "") + scoped
         if policy["ci_context"] and not mail_in:
             try:
-                ci = project_adapter(project).fetch_ci(job["ref"])
+                ci = connect.project_adapter(project).fetch_ci(job["ref"])
             except (NotImplementedError, ForgeUnsupported):
                 pass
             except Exception as exc:  # CI is extra context; a flaky status API must not fail the review
@@ -740,7 +701,7 @@ class Worker:
             failing = [c["name"] for c in ci if c["state"] == "failure"]
             if failing:
                 guidelines = (guidelines + "\n\n" if guidelines else "") + "These CI checks fail on this PR: " + ", ".join(failing) + ". Take that into account."
-        context = repoctx.build(project_adapter(project), job["ref"], files, policy["repo_context_bytes"]) if policy["repo_context"] and not mail_in else ""
+        context = repoctx.build(connect.project_adapter(project), job["ref"], files, policy["repo_context_bytes"]) if policy["repo_context"] and not mail_in else ""
         lenses = resolve_lenses(policy["lenses"], load_skills(list(self.skills_dirs)), policy["lens_preflight"]) if policy["lenses"] else None
         run = ScriptRun(self.skills_cwd, {"TABA_REVIEW_MODE": "pull-request", "TABA_DIFF_BASE": submission.base_ref, "TABA_DIFF_HEAD": submission.head_ref,
                                           "RRM_PROJECT": project["slug"], "RRM_FORGE": project["forge"], "RRM_REF": str(job["ref"])},
@@ -786,7 +747,7 @@ class Worker:
         elif len(submission.files_changed) < len(files):
             summary = f"Incremental review of {len(submission.files_changed)} changed file(s). {summary}"
         record = dataclasses.replace(record, verdict=verdict, findings=kept, summary=summary)
-        problems = ((hygiene.check_diff(full_diff) if mail_in else hygiene.run(project_adapter(project), job["ref"], full_diff, policy))
+        problems = ((hygiene.check_diff(full_diff) if mail_in else hygiene.run(connect.project_adapter(project), job["ref"], full_diff, policy))
                     if policy["patch_hygiene"] else [])
         tripwires = injection.scan(submission.title, submission.description, injection.added_lines(submission.diff_text))
         notes = (memory_note(issues, related) + reviewers_note(suggested) + hygiene.note(problems) + hygiene.ci_note(ci) + hygiene.linked_note(link_problems)
@@ -803,7 +764,7 @@ class Worker:
         return ""
 
     def _ingest_issue(self, project: dict[str, Any], job: dict[str, Any]) -> str:
-        cfg = project_config(self.root, project)
+        cfg = connect.project_config(self.root, project)
         item = self._issue_from_job(project, job, TopicClassifier(cfg.topic_rules))
         with StoreBundle(cfg) as bundle:
             bundle.forums.upsert_many([item])
@@ -832,7 +793,7 @@ class Worker:
         """Remove the needinfo flag we set once the reporter has commented or the bug is closed."""
         if not project["policy"]["needinfo_flag"]:
             return ""
-        adapter, cleared = issue_adapter(project), []
+        adapter, cleared = connect.issue_adapter(project), []
         for r in needinfo_mod.open_requests(self.db, project, item.external_id):
             if item.status != "closed" and not adapter.info_answered(item.external_id, r["who"], r["published_at"]):
                 continue
@@ -846,8 +807,8 @@ class Worker:
         issue = job["payload"].get("issue")
         if issue:
             topics = classifier.classify(text=f"{issue['title']}\n{issue['body']}", labels=issue["labels"])
-            return issue_to_forum_item(issue_view(project)["forge"], issue, topics)
-        return issue_adapter(project).fetch_issue(job["ref"], classifier)
+            return issue_to_forum_item(connect.issue_view(project)["forge"], issue, topics)
+        return connect.issue_adapter(project).fetch_issue(job["ref"], classifier)
 
     @staticmethod
     def _history_labels(bundle: StoreBundle, item: Any) -> list[str]:
@@ -865,7 +826,7 @@ class Worker:
             if not other or other["id"] == project["id"]:
                 continue
             try:
-                with StoreBundle(project_config(self.root, self.db.get_project(other["id"]))) as b:
+                with StoreBundle(connect.project_config(self.root, self.db.get_project(other["id"]))) as b:
                     found = b.fanout_search("forums", f"{item.title} {item.body[:500]}", limit=10)
             except Exception as exc:  # another project's store must not stop this triage
                 log.warning("cross-project search in %s failed: %s", slug, exc)
@@ -875,7 +836,7 @@ class Worker:
 
     def _triage_issue(self, project: dict[str, Any], job: dict[str, Any]) -> str:
         policy = project["policy"]
-        cfg = project_config(self.root, project)
+        cfg = connect.project_config(self.root, project)
         item = self._issue_from_job(project, job, TopicClassifier(cfg.topic_rules))
         if item.status == "closed":
             raise JobSkipped("issue already closed")
@@ -910,7 +871,7 @@ class Worker:
             body = triage_comment(res, "") + pr_note
             if res.missing_info and policy["needs_info_label"]:
                 labels.append(policy["needs_info_label"])
-            needinfo = bool(res.missing_info and policy["needinfo_flag"] and issue_view(project)["forge"] == "bugzilla" and item.author)
+            needinfo = bool(res.missing_info and policy["needinfo_flag"] and connect.issue_view(project)["forge"] == "bugzilla" and item.author)
         elif labels or pr_note:
             body = pr_note.strip()
         else:
@@ -936,7 +897,7 @@ class Worker:
             raise JobSkipped("no published review of this PR to attach the reply to")
         detail = json.loads(last["detail_json"] or "{}")
         ids = [f["finding_id"] for f in detail.get("findings", []) if f["finding_id"] not in detail.get("dismissed", [])]
-        with StoreBundle(project_config(self.root, project)) as bundle:
+        with StoreBundle(connect.project_config(self.root, project)) as bundle:
             for fid in ids:
                 bundle.reviews.set_finding_status(fid, outcome)
         self.db.audit("webhook", f"reply_{outcome}", f"{project['slug']} #{job['ref']} {len(ids)} findings")
@@ -946,8 +907,8 @@ class Worker:
         return f"queued {self.poll_project(project, manual=True)} for review"
 
     def _sync_issues(self, project: dict[str, Any], job: dict[str, Any]) -> str:
-        cfg = project_config(self.root, project)
-        items = issue_adapter(project).fetch_issues(TopicClassifier(cfg.topic_rules), state="all", limit=200)
+        cfg = connect.project_config(self.root, project)
+        items = connect.issue_adapter(project).fetch_issues(TopicClassifier(cfg.topic_rules), state="all", limit=200)
         with StoreBundle(cfg) as bundle:
             n = bundle.forums.upsert_many(items)
         return f"synced {n} issues into memory only; use Poll now to queue open ones for review"
@@ -971,7 +932,7 @@ class Worker:
                     result["mail"] = {"to": [m["from"], *project["policy"]["mail_reply_cc"]]}
                     done.append("mail")
             else:
-                adapter = project_adapter(project) if item["kind"] == "pr_review" else issue_adapter(project)
+                adapter = connect.project_adapter(project) if item["kind"] == "pr_review" else connect.issue_adapter(project)
                 ref = item["target_ref"]
                 if item["kind"] == "pr_review":
                     if "review" not in done:

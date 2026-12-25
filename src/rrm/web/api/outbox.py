@@ -8,12 +8,11 @@ from typing import Any, Callable
 from ...forges import format_review_markdown
 from ...models import ReviewFinding, ReviewRecord
 from ...storage.sync import StoreBundle
-from .. import outbox, typestate
+from .. import connect, outbox, typestate
 from ..access import can, visible_rows
 from ..db import OUTBOX_STATUSES
 from ..http import ApiError, Request, integer
 from ..triage import TriageResult, triage_comment
-from ..worker import project_config
 from .base import Area, matching
 
 
@@ -141,7 +140,7 @@ class Outbox(Area):
         review_id = (item.get("detail") or {}).get("review_id")
         if item["kind"] != "pr_review" or not review_id:
             raise ApiError(404, "this item has no stored diff")
-        with StoreBundle(project_config(self.app.root, self.db.get_project(item["project_id"]))) as bundle:  # type: ignore[arg-type]
+        with StoreBundle(connect.project_config(self.app.root, self.db.get_project(item["project_id"]))) as bundle:  # type: ignore[arg-type]
             row = bundle.reviews.conn.execute(
                 "SELECT s.diff_text FROM reviews r JOIN submissions s ON s.submission_id = r.submission_id WHERE r.review_id = ?",
                 (review_id,)).fetchone()
@@ -182,7 +181,7 @@ class Outbox(Area):
         item = item.revise(change, by_hand=False)
         project = self.db.get_project(item.row["project_id"])
         if project and not only_text:  # the memory learns which findings maintainers rejected
-            with StoreBundle(project_config(self.app.root, project)) as bundle:
+            with StoreBundle(connect.project_config(self.app.root, project)) as bundle:
                 bundle.reviews.set_finding_status(fid, "dismissed" if dismissed else "open")
         self.db.audit(c.user["username"], "finding_edit" if only_text else "finding_dismiss" if dismissed else "finding_restore", f"{oid} {fid}")
         out = self._outbox_public(item.row, with_detail=True)

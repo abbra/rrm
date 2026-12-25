@@ -21,13 +21,13 @@ import pytest
 
 from helpers import BAD_DIFF, FakeIdP, Harness, MockForge, end_job, issue_payload, login_as, make_project, pr_payload
 from rrm.topics import TopicClassifier
-from rrm.web import accounts, jobs, worker as worker_mod
+from rrm.web import accounts, connect, jobs
 from rrm.web.db import WebDB, now_iso
 from rrm.web.policy import normalize_policy
 from rrm.web.server import App, make_server
 from rrm.web.worker import Worker
 
-_REAL_PROJECT_ADAPTER = worker_mod.project_adapter  # the Harness replaces it with a fake
+_REAL_PROJECT_ADAPTER = connect.project_adapter  # the Harness replaces it with a fake
 
 
 def test_auth_and_csrf_guards(tmp_path: Path) -> None:
@@ -974,7 +974,7 @@ def test_maintainer_corrects_duplicate_decision(web: Harness) -> None:
 
 def test_labels_from_author_history_only_when_issue_has_no_topic(web: Harness) -> None:
     from rrm.storage.sync import StoreBundle
-    from rrm.web.worker import project_config
+    from rrm.web.connect import project_config
 
     p = make_project(web, labels_from_history=True)
     with StoreBundle(project_config(web.worker.root, web.db.get_project(p["id"]))) as b:
@@ -990,7 +990,7 @@ def test_labels_from_author_history_only_when_issue_has_no_topic(web: Harness) -
 
 def test_stale_issues_get_one_nudge_per_idle_period(web: Harness) -> None:
     from rrm.storage.sync import StoreBundle
-    from rrm.web.worker import project_config
+    from rrm.web.connect import project_config
 
     p = make_project(web, stale_days=30)
     web.hook(p, "issues", issue_payload(1, "Old unloved issue", "nobody cares", "2026-01-01T10:00:00+00:00"), "i1")
@@ -1966,7 +1966,7 @@ def test_project_settings_export_has_no_credentials_and_imports_back(web: Harnes
 
 def test_erasing_a_person_removes_them_from_memory_and_stored_webhooks(web: Harness) -> None:
     from rrm.storage.sync import StoreBundle
-    from rrm.web.worker import project_config
+    from rrm.web.connect import project_config
 
     p = make_project(web)
     web.hook(p, "pull_request", pr_payload(1), "d1")
@@ -2020,14 +2020,14 @@ def test_register_webhook_needs_public_url_and_token_then_reports_the_forge_resu
             calls.append((url, secret))
             return {"forge": "github", "id": 9, "created": True}
 
-    monkeypatch.setattr("rrm.web.api.projects.project_adapter", lambda proj: Forge())
+    monkeypatch.setattr("rrm.web.connect.project_adapter", lambda proj: Forge())
     s, out = web.req("POST", f"/api/projects/{p['id']}/webhook")
     assert s == 200 and out["created"] is True
     assert calls == [("https://rrm.example/hooks/demo", p["webhook_secret"])] or calls[0][0].endswith(f"/hooks/{p['slug']}")
 
     def boom(proj):
         raise PermissionError("Resource not accessible")
-    monkeypatch.setattr("rrm.web.api.projects.project_adapter", boom)
+    monkeypatch.setattr("rrm.web.connect.project_adapter", boom)
     s, out = web.req("POST", f"/api/projects/{p['id']}/webhook")
     assert s == 502 and "Resource not accessible" in out["error"]
 
@@ -2470,7 +2470,7 @@ def test_ci_context_lists_failing_checks_in_the_review_and_prompt(web: Harness) 
 def test_linked_issue_check_flags_closed_unrelated_and_missing_links(web: Harness) -> None:
     from rrm.models import ForumItem
     from rrm.storage.sync import StoreBundle
-    from rrm.web.worker import project_config
+    from rrm.web.connect import project_config
     p = make_project(web, check_linked_issues=True, require_linked_issue=True)
     with StoreBundle(project_config(web.worker.root, web.db.get_project(p["id"]))) as b:
         b.forums.upsert_many([
@@ -2574,7 +2574,7 @@ def test_published_review_requests_the_suggested_reviewers(web: Harness) -> None
 
 def test_nudged_issues_are_proposed_for_closing_once_idle_long_enough(web: Harness) -> None:
     from rrm.storage.sync import StoreBundle
-    from rrm.web.worker import project_config
+    from rrm.web.connect import project_config
 
     p = make_project(web, stale_days=30, stale_close_days=14)
     for n in (1, 2):
@@ -3211,7 +3211,7 @@ def test_suggested_changes_rule_is_added_to_the_prompt_only_when_enabled(web: Ha
 
 
 def test_second_model_keeps_only_agreed_findings_takes_the_milder_verdict_and_holds_disagreements(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    from rrm.web import worker as wk
+    from rrm.web import connect as wk
     from rrm.web.consensus import confirm
     from types import SimpleNamespace as NS
 
@@ -3349,7 +3349,7 @@ def test_author_reply_marks_the_published_reviews_findings_in_the_memory(web: Ha
 
 def _finding_statuses(web: Harness, p: dict[str, Any], fids: list[str]) -> set[str]:
     from rrm.storage.sync import StoreBundle
-    from rrm.web.worker import project_config
+    from rrm.web.connect import project_config
     with StoreBundle(project_config(web.app.root, web.db.get_project(p["id"]))) as b:
         return {b.reviews.conn.execute("SELECT status FROM findings WHERE finding_id=?", (f,)).fetchone()[0] for f in fids}
 
@@ -3722,7 +3722,7 @@ def test_bugzilla_project_validation_and_webhook(web: Harness) -> None:
 
 def test_bugzilla_bug_is_triaged_over_rest_and_published_as_a_comment(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
 
-    monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
+    monkeypatch.setattr(connect, "project_adapter", _REAL_PROJECT_ADAPTER)
 
     mock = MockForge()
     try:
@@ -3776,7 +3776,7 @@ def test_moving_the_project_home_to_the_tracker_slot_keeps_its_token_and_only_fo
 
 def test_split_project_reads_issues_from_the_tracker_and_keeps_prs_on_the_pr_forge(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
 
-    monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
+    monkeypatch.setattr(connect, "project_adapter", _REAL_PROJECT_ADAPTER)
     mock = MockForge()
     try:
         bug = {"id": 12, "summary": "Crash on start", "status": "NEW", "resolution": "", "creator": "bob@example.org", "keywords": [],
@@ -3817,7 +3817,7 @@ def test_split_project_reads_issues_from_the_tracker_and_keeps_prs_on_the_pr_for
 
 def test_bugzilla_needinfo_flag_is_set_on_the_reporter_once(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
 
-    monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
+    monkeypatch.setattr(connect, "project_adapter", _REAL_PROJECT_ADAPTER)
     mock = MockForge()
     try:
         bug = {"id": 5, "summary": "Crash when saving", "status": "NEW", "resolution": "", "creator": "bob@example.org", "keywords": [],
@@ -3846,7 +3846,7 @@ def test_bugzilla_needinfo_flag_is_set_on_the_reporter_once(web: Harness, monkey
 
 def test_bugzilla_needinfo_is_cleared_when_the_reporter_answers_or_the_bug_closes(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
 
-    monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
+    monkeypatch.setattr(connect, "project_adapter", _REAL_PROJECT_ADAPTER)
     mock = MockForge()
     try:
         bug = {"id": 5, "summary": "Crash when saving", "status": "NEW", "resolution": "", "creator": "bob@example.org", "keywords": [],
@@ -3886,7 +3886,7 @@ def test_bugzilla_needinfo_is_cleared_when_the_reporter_answers_or_the_bug_close
 
 def test_bugzilla_needinfo_is_cleared_when_the_bug_is_closed_and_found_by_polling(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
 
-    monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
+    monkeypatch.setattr(connect, "project_adapter", _REAL_PROJECT_ADAPTER)
     mock = MockForge()
     try:
         bug = {"id": 5, "summary": "Crash when saving", "status": "NEW", "resolution": "", "creator": "bob@example.org", "keywords": [],
@@ -3915,7 +3915,7 @@ def test_bugzilla_unanswered_needinfo_gets_a_reminder_then_an_incomplete_close(w
     from datetime import datetime, timedelta, timezone
 
 
-    monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
+    monkeypatch.setattr(connect, "project_adapter", _REAL_PROJECT_ADAPTER)
     mock = MockForge()
     try:
         bug = {"id": 5, "summary": "Crash when saving", "status": "NEW", "resolution": "", "creator": "bob@example.org", "keywords": [],
@@ -4019,7 +4019,7 @@ def test_bugzilla_unanswered_needinfo_gets_a_reminder_then_an_incomplete_close(w
 
 def test_queued_stale_nudges_are_dropped_when_the_issue_becomes_active_or_closes(web: Harness) -> None:
     from rrm.storage.sync import StoreBundle
-    from rrm.web.worker import project_config
+    from rrm.web.connect import project_config
 
     p = make_project(web, stale_days=30)
     for n in (1, 2, 3):
@@ -4094,7 +4094,7 @@ def test_queued_needinfo_reminders_are_dropped_once_there_is_nothing_left_to_wai
 
 def test_admin_can_send_needinfo_reminders_now_for_selected_requests(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
 
-    monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
+    monkeypatch.setattr(connect, "project_adapter", _REAL_PROJECT_ADAPTER)
     mock = MockForge()
     try:
         bug = {"id": 5, "summary": "Crash when saving", "status": "NEW", "resolution": "", "creator": "bob@example.org", "keywords": [],
@@ -4141,7 +4141,7 @@ def test_admin_can_drop_pending_needinfo_reminders_and_close_proposals(web: Harn
 
 def test_admin_can_send_needinfo_close_proposals_now_for_selected_requests(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
 
-    monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
+    monkeypatch.setattr(connect, "project_adapter", _REAL_PROJECT_ADAPTER)
     mock = MockForge()
     try:
         bug = {"id": 5, "summary": "Crash when saving", "status": "NEW", "resolution": "", "creator": "bob@example.org", "keywords": [],
@@ -4182,7 +4182,7 @@ def test_admin_can_send_needinfo_close_proposals_now_for_selected_requests(web: 
 
 def test_admin_can_reassign_needinfo_requests_to_another_person(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
 
-    monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
+    monkeypatch.setattr(connect, "project_adapter", _REAL_PROJECT_ADAPTER)
     mock = MockForge()
     try:
         bug = {"id": 5, "summary": "Crash when saving", "status": "NEW", "resolution": "", "creator": "bob@example.org", "keywords": [],
@@ -4221,7 +4221,7 @@ def test_admin_can_reassign_needinfo_requests_to_another_person(web: Harness, mo
 
 def test_admin_can_set_the_needinfo_reminder_message_of_selected_requests(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
 
-    monkeypatch.setattr(worker_mod, "project_adapter", _REAL_PROJECT_ADAPTER)
+    monkeypatch.setattr(connect, "project_adapter", _REAL_PROJECT_ADAPTER)
     mock = MockForge()
     try:
         bug = {"id": 5, "summary": "Crash when saving", "status": "NEW", "resolution": "", "creator": "bob@example.org", "keywords": [],
@@ -4255,7 +4255,7 @@ def test_admin_can_set_the_needinfo_reminder_message_of_selected_requests(web: H
 
 
 def test_lens_policy_is_validated_and_a_review_runs_once_per_lens(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    from rrm.web import worker as wk
+    from rrm.web import connect as wk
     from rrm.web.policy import normalize_policy
 
     for bad in ({"lenses": ["Bad Name"]}, {"lenses": [f"l{i}" for i in range(13)]}, {"lens_preflight": ["no-colon"]}, {"lenses": ["security"], "lens_preflight": ["other: x.sh"]}):
@@ -4284,7 +4284,7 @@ def test_lens_policy_is_validated_and_a_review_runs_once_per_lens(web: Harness, 
 
 
 def test_lens_models_are_validated_and_requested_per_lens(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    from rrm.web import worker as wk
+    from rrm.web import connect as wk
     from rrm.web.policy import normalize_policy
 
     for bad in ({"lenses": ["tests"], "lens_models": ["security: m"]}, {"lens_models": ["tests: m"]}, {"lenses": ["tests"], "lens_models": ["tests"]},
@@ -4429,7 +4429,7 @@ def test_project_admin_cannot_send_server_credentials_elsewhere(web: Harness) ->
 
 def test_project_admin_uses_private_addresses_only_from_presets(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
     from rrm import urlguard
-    from rrm.web.worker import project_llm
+    from rrm.web.connect import project_llm
 
     p = make_project(web)
     own, inside = f"/api/projects/{p['id']}", "http://10.0.0.5:8000/v1"
@@ -4479,7 +4479,7 @@ def test_project_admin_uses_private_addresses_only_from_presets(web: Harness, mo
 
 @pytest.mark.parametrize("forge, repo", [("github", "a/b"), ("gitlab", "a/b"), ("forgejo", "a/b"), ("bitbucket", "a/b"), ("bugzilla", "P"), ("gerrit", "a/b"), ("azure", "a/b/c")])
 def test_forge_address_from_a_project_admin_stays_public(web: Harness, forge: str, repo: str) -> None:
-    from rrm.web.worker import issue_view
+    from rrm.web.connect import issue_view
 
     hits: list[str] = []
 
