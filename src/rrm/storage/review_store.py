@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from ..models import ReviewFinding, ReviewRecord, Submission
+from ..models import FINDING_STATUSES, ReviewFinding, ReviewRecord, Submission
 from .base import SQLiteBaseStore, sanitize_fts_query, utc_now_iso
 
 
@@ -254,6 +254,8 @@ class ReviewStore(SQLiteBaseStore):
         self.conn.commit()
 
     def set_finding_status(self, finding_id: str, status: str) -> None:
+        if status not in FINDING_STATUSES:
+            raise ValueError(f"unknown finding status: {status}")
         self.conn.execute("UPDATE findings SET status = ? WHERE finding_id = ?", (status, finding_id))
         self.conn.commit()
 

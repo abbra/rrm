@@ -6,7 +6,7 @@ import json
 import re
 from typing import Any
 
-from ..models import ContributorNote, ContributorProfile, ReviewFinding
+from ..models import NOTE_STATUSES, ContributorNote, ContributorProfile, ReviewFinding
 from .base import SQLiteBaseStore, utc_now_iso
 
 SEVERITY_RANK = {"info": 1, "low": 2, "medium": 3, "high": 4, "critical": 5}
@@ -338,6 +338,8 @@ class ContributorStore(SQLiteBaseStore):
         return cid
 
     def set_note_status(self, contributor_id: str, pattern_key: str, status: str) -> bool:
+        if status not in NOTE_STATUSES:
+            raise ValueError(f"unknown note status: {status}")
         cur = self.conn.execute(
             "UPDATE contributor_notes SET status = ?, updated_at = ? "
             "WHERE contributor_id = ? AND pattern_key = ?",
