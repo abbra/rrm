@@ -53,7 +53,7 @@ The *outbox* is what the UI calls the review queue. Nothing reaches a forge with
 | Outgoing | `publish.py` (approved items), `notify.py` |
 | Evaluation | `tuning.py`, `backtest.py`, `evaluate.py`, `evalreview.py` |
 | Command line | `client.py`, `provision.py` |
-| UI | `static/index.html`, `static/app.js`, `static/style.css`, `static/i18n.js` |
+| UI | `static/`: `app.js` (frame and routes), one module per page (`overview.js`, `queue.js`, `projects.js`, `newproject.js`, `project.js`, `needinfo.js`, `jobs.js`, `users.js`, `account.js`, `channels.js`, `audit.js`), and what they share: `ui.js` (DOM and tables), `forms.js` (wizards), `policy.js` (policy fields), `connect.js` (forge fields), `auth.js`, `live.js`, `api.js`, `state.js`, `i18n.js`, `style.css` |
 
 ## Develop
 
@@ -91,9 +91,10 @@ CI (`.github/workflows/test.yml`) runs the suite on Python 3.11–3.13, the synt
 
 ### Change the UI
 
-- No build step and no dependencies: plain ES2020 in `static/app.js`.
+- No build step and no dependencies: plain ES2020 modules in `static/`. A new page is a module of its own plus a line in `ROUTES` (`app.js`).
 - All data is attacker-controlled. Build DOM only with `h()`, never from HTML strings. No inline styles or scripts; the CSP forbids them.
-- A static file is served only if it is listed in `STATIC_FILES` (`http.py`).
+- Every `.js` and `.css` file in `static/` is served to anyone, without signing in.
+- Modules import in one direction: pages import helpers, and `app.js` imports pages. What a page needs from `app.js` goes through `shell` (`state.js`).
 - Reuse `pageHead`, `table`, `dialog`, `emptyState`, `wizard` and `settingsForm`.
 - Hiding a control is not authorization. The server must refuse the request.
 - Keep existing URLs working.
@@ -111,7 +112,7 @@ Catalogues are in `static/i18n.js`, as `[English, translation]` pairs. A missing
 
 ### Add a policy key or workflow
 
-A policy key needs a line in `FIELDS` (`policy.py`: its default and what it accepts), a field in `app.js` (`POLICY_SECTIONS` or `MODEL_FIELDS`), translations, and a line in the [policy reference](#policy-reference). New workflows must meet the checklist in [WORKFLOWS.md](WORKFLOWS.md).
+A policy key needs a line in `FIELDS` (`policy.py`: its default and what it accepts), a field in `static/policy.js` (`POLICY_SECTIONS` or `MODEL_FIELDS`), translations, and a line in the [policy reference](#policy-reference). New workflows must meet the checklist in [WORKFLOWS.md](WORKFLOWS.md).
 
 ## Run a server
 

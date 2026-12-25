@@ -36,12 +36,13 @@ Each row names where it lives. Tick all that apply; state in the commit message 
 ### 1. Policy
 - [ ] Keys in `FIELDS` (`src/rrm/web/policy.py`), each with its default and check, and a comment on the unit and the meaning of `0` or empty. Default is **off**.
 - [ ] A rule that involves two keys goes at the end of `normalize_policy`.
-- [ ] Field entries in `app.js` (`POLICY_SECTIONS`); the browser reads the defaults from the server. Fields are `[key, type, label, help]`; help says the unit and what `0` does.
+- [ ] Field entries in `static/policy.js` (`POLICY_SECTIONS`); the browser reads the defaults from the server. Fields are `[key, type, label, help]`; help says the unit and what `0` does.
 - [ ] Old rows keep working: `db._project_row` merges `DEFAULT_POLICY` under stored policies. New tables and columns are a step appended to `STEPS` in `schema.py`.
 
 ### 2. Backend
 - [ ] Adapter methods on `ForgeAdapter` with an unsupported default, implemented per forge that supports it (`src/rrm/forges.py`).
-- [ ] Worker logic in `worker.py`; shared lookups in a module of their own (for example `needinfo.py`), never behind a private worker method that the server also needs.
+- [ ] The work in a module of its own that takes `db` and the project (for example `followups.py`); a new kind of job is a function that takes a `JobRun`, with a line in `HANDLERS` (`worker.py`). The server calls the same functions, never a worker method.
+- [ ] A state of its own is a class with only the steps that are legal in it (`typestate.py`, as in `needinfo.py`); nothing else writes the status.
 - [ ] Scheduled scans hang off `_maybe_cleanup`, run on the maintenance lease, and are idempotent.
 - [ ] Split projects (`tracker`): use `issue_view` / `issue_adapter` for issue-side work.
 - [ ] Audit entries for every automatic state change (`db.audit`), notification events where a person should know.
@@ -53,9 +54,9 @@ Each row names where it lives. Tick all that apply; state in the commit message 
 - [ ] Bounded responses (cap, with a `total`).
 
 ### 4. Web UI
-- [ ] **New-project wizard** (`projectWizard`): a step only if the workflow needs more than one answer; otherwise a field in an existing step. A step that does not apply to the chosen forge uses `skip()`. Defaults must be safe and are written into the created policy only when the step applies.
-- [ ] **Edit wizard** (`viewProject`): the same options, same wording, in free mode. Each option lives in exactly one place; never duplicate it in the policy sections.
-- [ ] **Dashboard view**: when the workflow has states of its own beyond the queue (waiting, reminded), a route in `ROUTES`, a sidebar link in `index.html`, a table via `table()` (so it stacks on phones) with project, item, who, age and **state**, linking to the queue for items that need action. Empty state sentence included.
+- [ ] **New-project wizard** (`projectWizard` in `newproject.js`): a step only if the workflow needs more than one answer; otherwise a field in an existing step. A step that does not apply to the chosen forge uses `skip()`. Defaults must be safe and are written into the created policy only when the step applies.
+- [ ] **Edit wizard** (`viewProject` in `project.js`): the same options, same wording, in free mode. Each option lives in exactly one place; never duplicate it in the policy sections.
+- [ ] **Dashboard view**: when the workflow has states of its own beyond the queue (waiting, reminded), a module of its own with a route in `ROUTES` (`app.js`), a sidebar link in `index.html`, a table via `table()` (so it stacks on phones) with project, item, who, age and **state**, linking to the queue for items that need action. Empty state sentence included.
 - [ ] A workflow whose only states are queue states (a pending, approved or dropped item: stale nudges, escalation, approval quorum) needs no page of its own: the Workflow page and the queue list must show them (a badge for quorum progress, "escalated", "overdue"), and the audit log must record each automatic step.
 - [ ] No inline styles, no `innerHTML` with data; new classes in `style.css`.
 - [ ] The **Workflow page** (`workflow.py`) shows the new queue states in its stage counts and "Needs you" list. A new `verdict` that needs a human must appear there.
