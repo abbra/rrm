@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 from ..storage.sync import StoreBundle
+from . import outbox
 
 MASK = "erased"
 
@@ -60,8 +61,7 @@ def erase_in_web(db: Any, project_id: int, identifier: str) -> dict[str, int]:
             n["deliveries"] += db.x("DELETE FROM deliveries WHERE id=?", (row["id"],)).rowcount
     for row in db.q("SELECT id, target_title, body, detail_json FROM outbox WHERE project_id=?", (project_id,)):
         if ident in (row["target_title"] + row["body"] + row["detail_json"]).lower():
-            db.x("UPDATE outbox SET target_title=?, body=?, detail_json=? WHERE id=?",
-                 (red(row["target_title"]), red(row["body"]), red(row["detail_json"]), row["id"]))
+            outbox.redact(db, row["id"], red)
             n["outbox"] += 1
     for row in db.q("SELECT id, payload_json FROM jobs WHERE project_id=?", (project_id,)):
         if ident in row["payload_json"].lower():

@@ -23,7 +23,7 @@ from ..reviewer import ReviewEngine
 from ..skills import ScriptRun, load_skills
 from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
-from . import backup, consensus, repoctx, replies, sarif
+from . import backup, consensus, outbox, repoctx, replies, sarif
 from . import needinfo as needinfo_mod
 
 from .db import MAX_ATTEMPTS, WebDB, now_iso
@@ -52,10 +52,9 @@ def _utc(ts: str) -> datetime:
     return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
 
-def _remind_text(project: dict[str, Any], request: dict[str, Any], days: int) -> str:
+def _remind_text(project: dict[str, Any], message: str, days: int) -> str:
     """The reminder text of one needinfo request: its own message when an admin set one, else the project's."""
-    msg = json.loads(request["detail_json"] or "{}").get("remind_message") or project["policy"]["needinfo_remind_message"]
-    return msg.replace("{days}", str(days))
+    return (message or project["policy"]["needinfo_remind_message"]).replace("{days}", str(days))
 
 
 class JobSkipped(Exception):
@@ -366,7 +365,10 @@ class Worker:
                 for r in self.db.q("SELECT id, target_ref, target_title, target_url, assignee FROM outbox WHERE project_id=? AND status='pending' "
                                    "AND created_at < ? AND json_extract(detail_json, '$.escalated') IS NULL LIMIT 100", (project["id"], cutoff)):
                     who = self._least_loaded([u for u in to if u != r["assignee"]] or to)
-                    self.db.x("UPDATE outbox SET assignee=?, detail_json = json_set(detail_json, '$.escalated', ?) WHERE id=?", (who, now_iso(), r["id"]))
+                    try:
+                        outbox.load(self.db, r["id"], outbox.Pending).escalate(who)
+                    except (outbox.NotFound, outbox.WrongState):
+                        continue  # decided meanwhile
                     self.db.audit("worker", "escalated", f"{project['slug']} #{r['target_ref']} -> {who or 'nobody'}")
                     self.notifier.emit("escalated", project, f"[{project['slug']}] escalated to {who or 'nobody (no active user)'}",
                                        f"{r['target_title'] or r['target_ref']}\nPending more than {hours} h; was assigned to {r['assignee'] or 'nobody'}\n{r['target_url']}",
@@ -387,7 +389,10 @@ class Worker:
             try:
                 for r in self.db.q("SELECT id, kind, target_ref, target_title, target_url, created_at FROM outbox WHERE project_id=? AND status='pending' "
                                    "AND created_at < ? AND json_extract(detail_json, '$.sla_alerted') IS NULL LIMIT 100", (project["id"], cutoff)):
-                    self.db.x("UPDATE outbox SET detail_json = json_set(detail_json, '$.sla_alerted', ?) WHERE id=?", (now_iso(), r["id"]))
+                    try:
+                        outbox.load(self.db, r["id"], outbox.Pending).sla_alerted()
+                    except (outbox.NotFound, outbox.WrongState):
+                        continue  # decided meanwhile
                     self.db.audit("worker", "sla_breach", f"{project['slug']} #{r['target_ref']}")
                     self.notifier.emit("sla_breach", project, f"[{project['slug']}] waiting more than {hours} h for a decision",
                                        f"{r['target_title'] or r['target_ref']}\nQueued since {r['created_at']}\n{r['target_url']}",
@@ -477,7 +482,7 @@ class Worker:
     def _queue_reminder(self, project: dict[str, Any], r: dict[str, Any], meta: dict[str, Any], actor: str) -> int:
         days = int((datetime.now(timezone.utc) - datetime.fromisoformat(r["published_at"])).total_seconds() / 86400)
         oid = self.db.add_outbox(project["id"], None, "issue_triage", r["target_ref"], title=meta["target_title"], url=meta["target_url"], verdict="needinfo_reminder",
-                                 body=_remind_text(project, r, days), detail={"request": r["id"], "summary": f"No answer to the needinfo request for {days} days"})
+                                 body=_remind_text(project, json.loads(r["detail_json"] or "{}").get("remind_message", ""), days), detail={"request": r["id"], "summary": f"No answer to the needinfo request for {days} days"})
         self.db.audit(actor, "needinfo_reminder", f"{project['slug']} #{r['target_ref']}")
         return oid
 
@@ -492,12 +497,8 @@ class Worker:
     def snooze(self, project: dict[str, Any], ref: str, days: int, actor: str) -> bool:
         """Hold back the automatic reminder and close of one open request for `days` days (0 lifts it)."""
         for r in needinfo_mod.open_requests(self.db, project, ref):
-            detail = json.loads(r["detail_json"] or "{}")
-            if days:
-                detail["snooze_until"] = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
-            else:
-                detail.pop("snooze_until", None)
-            self.db.x("UPDATE outbox SET detail_json=? WHERE id=?", (json.dumps(detail), r["id"]))
+            until = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat() if days else None
+            outbox.load(self.db, r["id"], outbox.Published).annotate(snooze_until=until)
             self.db.audit(actor, "needinfo_snooze", f"{project['slug']} #{ref} {days}d")
             return True
         return False
@@ -505,15 +506,13 @@ class Worker:
     def set_remind_message(self, project: dict[str, Any], ref: str, message: str, actor: str) -> bool:
         """Use `message` (empty: the project's) for the reminder of one open request, also in a reminder that is still pending."""
         for r in needinfo_mod.open_requests(self.db, project, ref):
-            detail = json.loads(r["detail_json"] or "{}")
-            if message:
-                detail["remind_message"] = message
-            else:
-                detail.pop("remind_message", None)
-            self.db.x("UPDATE outbox SET detail_json=? WHERE id=?", (json.dumps(detail), r["id"]))
             days = int((datetime.now(timezone.utc) - datetime.fromisoformat(r["published_at"])).total_seconds() / 86400)
-            self.db.x("UPDATE outbox SET body=?, edited=1 WHERE project_id=? AND kind='issue_triage' AND target_ref=? AND status='pending' AND verdict='needinfo_reminder' "
-                      "AND json_extract(detail_json, '$.request')=?", (_remind_text(project, {**r, "detail_json": json.dumps(detail)}, days), project["id"], ref, r["id"]))
+            text = _remind_text(project, message, days)
+            with self.db.tx():
+                outbox.load(self.db, r["id"], outbox.Published).annotate(remind_message=message or None)
+                for queued in self.db.q("SELECT id FROM outbox WHERE project_id=? AND kind='issue_triage' AND target_ref=? AND status='pending' "
+                                        "AND verdict='needinfo_reminder' AND json_extract(detail_json, '$.request')=?", (project["id"], ref, r["id"])):
+                    outbox.load(self.db, queued["id"], outbox.Pending).revise(lambda _: {"body": text})
             self.db.audit(actor, "needinfo_message", f"{project['slug']} #{ref}")
             return True
         return False
@@ -525,8 +524,7 @@ class Worker:
                 return False
             issue_adapter(project).reassign_info(ref, r["who"], who)
             detail = json.loads(r["detail_json"] or "{}")
-            detail["needinfo"], detail["reassigned_from"] = who, [*detail.get("reassigned_from", []), r["who"]]
-            self.db.x("UPDATE outbox SET detail_json=? WHERE id=?", (json.dumps(detail), r["id"]))
+            outbox.load(self.db, r["id"], outbox.Published).annotate(needinfo=who, reassigned_from=[*detail.get("reassigned_from", []), r["who"]])
             self.db.audit(actor, "needinfo_reassign", f"{project['slug']} #{ref} {r['who']} -> {who}")
             return True
         return False
@@ -631,7 +629,7 @@ class Worker:
 
     def run_once(self) -> bool:
         """Publish one approved item, else run one job. True when something was processed."""
-        item = self.db.claim_approved()
+        item = outbox.claim_next(self.db)
         if item:
             self._publish(item)
             return True
@@ -689,21 +687,23 @@ class Worker:
                confidence: float | None = None, body: str, title: str, url: str, labels: list[str] | None = None,
                close: bool = False, duplicate_of: str = "", detail: dict[str, Any], auto: bool) -> int:
         # A newer result replaces older undecided ones for the same target.
-        self.db.x("UPDATE outbox SET status='dropped', decided_by='system (superseded)', decided_at=? "
-                  "WHERE project_id=? AND kind=? AND target_ref=? AND status='pending'", (now_iso(), project["id"], kind, ref))
-        item_id = self.db.add_outbox(project["id"], job["id"], kind, ref, title=title, url=url, verdict=verdict,
-                                     confidence=confidence, body=body, labels=labels, close=close,
-                                     duplicate_of=duplicate_of, detail=detail)
-        if auto and not (close and project["policy"]["close_approvals_required"] > 1):
-            self.db.decide_outbox(item_id, "approved", "auto-policy", auto=True)
-        else:
-            who = self._least_loaded(project["policy"]["assign_to"])
+        auto = auto and not (close and project["policy"]["close_approvals_required"] > 1)
+        with self.db.tx():
+            outbox.supersede(self.db, project["id"], kind, ref)
+            item = outbox.add(self.db, project["id"], job["id"], kind, ref, title=title, url=url, verdict=verdict,
+                              confidence=confidence, body=body, labels=labels, close=close,
+                              duplicate_of=duplicate_of, detail=detail)
+            who = "" if auto else self._least_loaded(project["policy"]["assign_to"])
+            if auto:
+                item.approve_by_policy()
+            elif who:
+                item.assign(who)
+        if not auto:
             if who:
-                self.db.x("UPDATE outbox SET assignee=? WHERE id=?", (who, item_id))
                 title = f"{title or ref} (assigned to {who})"
             self.notifier.emit("outbox_pending", project, f"[{project['slug']}] {kind.replace('_', ' ')} waiting for approval",
-                               f"{title or ref}\nVerdict: {verdict or '-'}\n{url}", {"outbox_id": item_id, "ref": ref, "url": url})
-        return item_id
+                               f"{title or ref}\nVerdict: {verdict or '-'}\n{url}", {"outbox_id": item.id, "ref": ref, "url": url})
+        return item.id
 
     def _superseded(self, job: dict[str, Any]) -> bool:
         """A newer job for the same target is waiting, i.e. a push arrived while this one ran (or was retrying)."""
@@ -849,7 +849,10 @@ class Worker:
             else:
                 done = closed or not open_req
             if done:
-                self.db.x("UPDATE outbox SET status='dropped', decided_by='system (issue changed)', decided_at=? WHERE id=?", (now_iso(), r["id"]))
+                try:
+                    outbox.load(self.db, r["id"], outbox.Pending).drop("system (issue changed)")
+                except (outbox.NotFound, outbox.WrongState):
+                    continue  # decided meanwhile
                 self.db.audit("worker", "followup_retired", f"{project['slug']} #{item.external_id} ({r['verdict']})")
 
     def _release_needinfo(self, project: dict[str, Any], item: Any) -> str:
@@ -861,7 +864,7 @@ class Worker:
             if item.status != "closed" and not adapter.info_answered(item.external_id, r["who"], r["published_at"]):
                 continue
             adapter.clear_info(item.external_id, r["who"])
-            self.db.x("UPDATE outbox SET result_json=? WHERE id=?", (json.dumps({**r["result"], "needinfo_cleared": now_iso()}), r["id"]))
+            outbox.load(self.db, r["id"], outbox.Published).needinfo_cleared()
             self.db.audit("worker", "needinfo_cleared", f"{project['slug']} #{item.external_id} ({'closed' if item.status == 'closed' else 'answered'})")
             cleared.append(item.external_id)
         return f"cleared needinfo on {item.external_id}" if cleared else ""
@@ -977,7 +980,8 @@ class Worker:
         return f"synced {n} issues into memory only; use Poll now to queue open ones for review"
 
     # ---- publishing -----------------------------------------------------------------
-    def _publish(self, item: dict[str, Any]) -> None:
+    def _publish(self, claimed: outbox.Publishing) -> None:
+        item = claimed.row
         project = self.db.get_project(item["project_id"])
         result: dict[str, Any] = dict(item["result"] or {})
         done: list[str] = list(result.get("done", []))
@@ -1036,7 +1040,7 @@ class Worker:
                         result["close"] = adapter.close_issue(ref, duplicate_of=item["duplicate_of"], **res_kw)
                         done.append("close")
             result["done"] = done
-            self.db.finish_outbox(item["id"], result=result)
+            claimed.published(result)
             self.db.audit("worker", "publish", f"outbox {item['id']} -> {item['kind']} #{item['target_ref']}")
             if project:
                 self.notifier.emit("published", project, f"[{project['slug']}] published {item['kind'].replace('_', ' ')} #{item['target_ref']}",
@@ -1044,7 +1048,10 @@ class Worker:
         except Exception as exc:
             log.warning("publish of outbox %s failed: %s", item["id"], exc)
             result["done"] = done
-            self.db.finish_outbox(item["id"], result=result, error=f"{type(exc).__name__}: {exc}")
+            try:
+                claimed.failed(result, f"{type(exc).__name__}: {exc}")
+            except (outbox.NotFound, outbox.WrongState):
+                return  # deleted with its project, or finished by another instance
             if project:
                 self.notifier.emit("publish_failed", project, f"[{project['slug']}] publishing #{item['target_ref']} failed",
                                    f"{type(exc).__name__}: {exc}", {"outbox_id": item["id"], "ref": item["target_ref"]})

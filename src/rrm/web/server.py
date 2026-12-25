@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from .. import urlguard
 from ..storage.sync import StoreBundle
-from . import mail, needinfo, openapi, releasenotes, sarif, workflow
+from . import mail, needinfo, openapi, outbox, releasenotes, sarif, workflow
 from ..forges import BugzillaForgeAdapter, ForgeUnsupported, format_review_markdown
 from ..models import ReviewFinding, ReviewRecord
 from ..topics import TopicClassifier
@@ -1172,8 +1172,8 @@ class App:
                              "AND verdict IN ('needinfo_reminder','needinfo_close')", (i["project_id"], i["ref"]))
             for r in rows:
                 try:
-                    self.db.decide_outbox(r["id"], "dropped", c.user["username"])
-                except (LookupError, ValueError):
+                    outbox.load(self.db, r["id"], outbox.Pending).drop(c.user["username"])
+                except (outbox.NotFound, outbox.WrongState):
                     continue  # decided meanwhile
                 self.db.audit(c.user["username"], "outbox_drop", str(r["id"]))
                 dropped += 1
@@ -1756,11 +1756,10 @@ class App:
             out = self._outbox_public(r)
             if r["kind"] == "pr_review":
                 out["findings"] = len(r["detail"].get("findings", [])) - len(r["detail"].get("dismissed", []))
-            if r["status"] == "pending":  # quorum progress, so the list shows "1 of 2" without opening the item
+            if r["status"] == "pending" or r["status"] == "failed" and not r["decided_by"]:  # quorum progress, so the list shows "1 of 2" without opening the item
                 if r["project_id"] not in policies:
                     policies[r["project_id"]] = self.db.get_project(r["project_id"])["policy"]
-                pol = policies[r["project_id"]]
-                need = max(pol["approvals_required"], pol["close_approvals_required"] if r["close"] else 1)
+                need = outbox.votes_needed(r, policies[r["project_id"]])
                 if need > 1:
                     out["approvals"] = [len(r["detail"].get("approvals", [])), need]
             page["items"].append(out)
@@ -1804,127 +1803,111 @@ class App:
 
     def outbox_finding(self, c: "Request", oid: str) -> dict[str, Any]:
         """Dismiss (or restore) one finding of a pending review: it leaves the line comments and, if the text was not edited, the body."""
-        item, b = self._outbox(oid), c.json()
-        detail = dict(item["detail"] or {})
+        item, b = outbox.load(self.db, int(oid), outbox.Undecided), c.json()
         fid = str(b.get("finding_id", ""))
         message = str(b["message"]).strip() if "message" in b else None
         dismissed = bool(b["dismissed"]) if "dismissed" in b else message is None
-        if item["kind"] != "pr_review" or item["status"] not in ("pending", "failed"):
-            raise ApiError(409, "only pending or failed PR reviews have dismissible findings")
-        if fid not in {f["finding_id"] for f in detail.get("findings", [])}:
-            raise ApiError(404, "no such finding in this review")
-        if message is not None:
-            if not message or len(message) > 4000:
-                raise ApiError(400, "message must be 1-4000 characters")
-            old = next(f["message"] for f in detail["findings"] if f["finding_id"] == fid)
-            detail["findings"] = [{**f, "message": message} if f["finding_id"] == fid else f for f in detail["findings"]]
-            detail["inline"] = [{**i, "body": i["body"].replace(old, message, 1)} if i["finding_id"] == fid else i for i in detail.get("inline", [])]
-        gone = [x for x in detail.get("dismissed", []) if x != fid] + ([fid] if dismissed else [])
-        if "dismissed" not in b and message is not None:
-            gone = list(detail.get("dismissed", []))  # an edit alone leaves the dismissal state as it was
-        detail["dismissed"] = gone
-        regenerated = not item["edited"]
-        body = item["body"]
-        if regenerated:
-            kept = [ReviewFinding(**f) for f in detail["findings"] if f["finding_id"] not in gone]
-            body = format_review_markdown(ReviewRecord(
+        only_text = "dismissed" not in b and message is not None  # an edit alone leaves the dismissal state as it was
+        if item.row["kind"] != "pr_review":
+            raise ApiError(409, "only PR reviews have dismissible findings")
+        if message is not None and not 0 < len(message) <= 4000:
+            raise ApiError(400, "message must be 1-4000 characters")
+
+        def change(row: dict[str, Any]) -> dict[str, Any]:
+            detail = dict(row["detail"])
+            old = next((f["message"] for f in detail.get("findings", []) if f["finding_id"] == fid), None)
+            if old is None:
+                raise ApiError(404, "no such finding in this review")
+            if message is not None:
+                detail["findings"] = [{**f, "message": message} if f["finding_id"] == fid else f for f in detail["findings"]]
+                detail["inline"] = [{**i, "body": i["body"].replace(old, message, 1)} if i["finding_id"] == fid else i for i in detail.get("inline", [])]
+            if not only_text:
+                detail["dismissed"] = [x for x in detail.get("dismissed", []) if x != fid] + ([fid] if dismissed else [])
+            if row["edited"]:
+                return {"detail": detail}
+            kept = [ReviewFinding(**f) for f in detail["findings"] if f["finding_id"] not in detail.get("dismissed", [])]
+            return {"detail": detail, "body": format_review_markdown(ReviewRecord(
                 review_id=detail["review_id"], submission_id="", created_at="", model=detail.get("model", ""), mode=detail.get("mode", ""),
-                summary=detail.get("summary", ""), verdict=item["verdict"], findings=kept)) + detail.get("notes", "")
-        self.db.x("UPDATE outbox SET body = ?, detail_json = ? WHERE id = ?", (body, json.dumps(detail), item["id"]))
-        project = self.db.get_project(item["project_id"])
-        if project and ("dismissed" in b or message is None):  # the memory learns which findings maintainers rejected
+                summary=detail.get("summary", ""), verdict=row["verdict"], findings=kept)) + detail.get("notes", "")}
+
+        item = item.revise(change, by_hand=False)
+        project = self.db.get_project(item.row["project_id"])
+        if project and not only_text:  # the memory learns which findings maintainers rejected
             with StoreBundle(project_config(self.root, project)) as bundle:
                 bundle.reviews.set_finding_status(fid, "dismissed" if dismissed else "open")
-        self.db.audit(c.user["username"], "finding_edit" if "dismissed" not in b and message is not None else "finding_dismiss" if dismissed else "finding_restore", f"{oid} {fid}")
-        out = self._outbox_public(self._outbox(oid), with_detail=True)
-        out["body_regenerated"] = regenerated
+        self.db.audit(c.user["username"], "finding_edit" if only_text else "finding_dismiss" if dismissed else "finding_restore", f"{oid} {fid}")
+        out = self._outbox_public(item.row, with_detail=True)
+        out["body_regenerated"] = not item.row["edited"]
         return out
 
     def outbox_assign(self, c: "Request", oid: str) -> dict[str, Any]:
         """Give a pending item to a user (or to nobody with an empty name)."""
-        item, who = self._outbox(oid), str(c.json().get("assignee", "")).strip()
-        if item["status"] not in ("pending", "failed"):
-            raise ApiError(409, f"item is {item['status']} and can no longer be assigned")
+        item, who = outbox.load(self.db, int(oid), outbox.Undecided), str(c.json().get("assignee", "")).strip()
         if who and not self.db.one("SELECT 1 FROM users WHERE username=? AND active=1", (who,)):
             raise ApiError(404, "no such active user")
-        self.db.x("UPDATE outbox SET assignee=? WHERE id=?", (who, item["id"]))
+        item = item.assign(who)
         self.db.audit(c.user["username"], "outbox_assign", f"{oid} -> {who or 'nobody'}")
-        return self._outbox_public(self._outbox(oid))
+        return self._outbox_public(item.row)
 
     def outbox_edit(self, c: "Request", oid: str) -> dict[str, Any]:
-        item, b = self._outbox(oid), c.json()
-        if item["status"] not in ("pending", "failed"):
-            raise ApiError(409, f"item is {item['status']} and can no longer be edited")
-        body = str(b["body"]) if "body" in b else item["body"]
-        labels = b["labels"] if "labels" in b else item["labels"]
-        if not isinstance(labels, list) or not all(isinstance(x, str) for x in labels):
-            raise ApiError(400, "labels must be a list of strings")
-        close = bool(b["close"]) if "close" in b else item["close"]
-        if item["kind"] == "pr_review" and not body.strip():
-            raise ApiError(400, "review body cannot be empty")
-        labels = [x.strip() for x in labels if x.strip()]
-        changed = (body, labels, bool(close)) != (item["body"], item["labels"], bool(item["close"]))
-        if changed:  # approvals were given to the text as it was
-            self.db.x("UPDATE outbox SET detail_json = json_remove(detail_json, '$.approvals') WHERE id=?", (item["id"],))
-        self.db.x("UPDATE outbox SET body=?, labels_json=?, close=?, edited = edited OR ? WHERE id=?",
-                  (body, json.dumps(labels), int(close), int(changed), item["id"]))
+        b = c.json()
+
+        def change(row: dict[str, Any]) -> dict[str, Any]:
+            new = {"body": str(b["body"]) if "body" in b else row["body"], "labels": b.get("labels", row["labels"]), "close": bool(b.get("close", row["close"]))}
+            if not isinstance(new["labels"], list) or not all(isinstance(x, str) for x in new["labels"]):
+                raise ApiError(400, "labels must be a list of strings")
+            if row["kind"] == "pr_review" and not new["body"].strip():
+                raise ApiError(400, "review body cannot be empty")
+            return {**new, "labels": [x.strip() for x in new["labels"] if x.strip()]}
+
+        item = outbox.load(self.db, int(oid), outbox.Undecided).revise(change)
         self.db.audit(c.user["username"], "outbox_edit", oid)
-        return self._outbox_public(self._outbox(oid))
+        return self._outbox_public(item.row)
 
     def outbox_duplicate(self, c: "Request", oid: str) -> dict[str, Any]:
         """Correct a triage result: `duplicate_of` = one of the shown candidates, or "" for "not a duplicate"."""
-        item, b = self._outbox(oid), c.json()
-        if item["kind"] != "issue_triage" or item["status"] not in ("pending", "failed"):
-            raise ApiError(409, "only pending or failed issue triage items can be corrected")
-        dup = str(b.get("duplicate_of", "")).strip().lstrip("#")
-        detail, policy = dict(item["detail"] or {}), self._project(str(item["project_id"]))["policy"]
-        cands = detail.get("candidates") or []
-        if dup and dup not in {x["external_id"] for x in cands}:
-            raise ApiError(400, "duplicate_of must be one of the candidates")
-        res = TriageResult(duplicate_of=dup, confidence=1.0, is_duplicate=bool(dup), candidates=cands,
-                           summary=detail.get("summary", ""), technical_review=detail.get("technical_review", ""),
-                           missing_info=detail.get("missing_info", []),
-                           reasoning="Confirmed by a maintainer." if dup else "")
-        labels = [x for x in item["labels"] if x != policy["duplicate_label"]]
-        close = False
-        if dup:
-            body = triage_comment(res, next((x["title"] for x in cands if x["external_id"] == dup), ""))
-            if policy["duplicate_action"] in ("comment_label", "comment_close"):
-                labels.insert(0, policy["duplicate_label"])
-            close = policy["duplicate_action"] == "comment_close"
-        else:
-            body = triage_comment(res, "") if policy["comment_on_non_duplicates"] or res.technical_review or res.missing_info else ""
-        detail["manual"] = True
-        self.db.x("UPDATE outbox SET duplicate_of=?, verdict=?, body=?, labels_json=?, close=?, detail_json=?, edited=1 WHERE id=?",
-                  (dup, "duplicate" if dup else "ok", body, json.dumps(labels), int(close), json.dumps(detail), item["id"]))
+        item, b = outbox.load(self.db, int(oid), outbox.Undecided), c.json()
+        if item.row["kind"] != "issue_triage":
+            raise ApiError(409, "only issue triage items can be corrected")
+        dup, policy = str(b.get("duplicate_of", "")).strip().lstrip("#"), self._project(str(item.row["project_id"]))["policy"]
+
+        def change(row: dict[str, Any]) -> dict[str, Any]:
+            detail = row["detail"]
+            cands = detail.get("candidates") or []
+            if dup and dup not in {x["external_id"] for x in cands}:
+                raise ApiError(400, "duplicate_of must be one of the candidates")
+            res = TriageResult(duplicate_of=dup, confidence=1.0, is_duplicate=bool(dup), candidates=cands,
+                               summary=detail.get("summary", ""), technical_review=detail.get("technical_review", ""),
+                               missing_info=detail.get("missing_info", []),
+                               reasoning="Confirmed by a maintainer." if dup else "")
+            labels = [x for x in row["labels"] if x != policy["duplicate_label"]]
+            if dup:
+                body = triage_comment(res, next((x["title"] for x in cands if x["external_id"] == dup), ""))
+                if policy["duplicate_action"] in ("comment_label", "comment_close"):
+                    labels.insert(0, policy["duplicate_label"])
+            else:
+                body = triage_comment(res, "") if policy["comment_on_non_duplicates"] or res.technical_review or res.missing_info else ""
+            return {"duplicate_of": dup, "verdict": "duplicate" if dup else "ok", "body": body, "labels": labels,
+                    "close": bool(dup) and policy["duplicate_action"] == "comment_close", "detail": {**detail, "manual": True}}
+
+        item = item.revise(change)
         self.db.audit(c.user["username"], "outbox_duplicate", f"{oid} -> {dup or 'not a duplicate'}")
-        return self._outbox_public(self._outbox(oid), True)
+        return self._outbox_public(item.row, True)
 
     def _decide(self, c: "Request", oid: int, action: str) -> dict[str, Any]:
-        status = {"approve": "approved", "requeue": "approved", "drop": "dropped"}[action]
-        if action == "approve":
-            with self.db._lock:  # count the vote and decide atomically
-                item = self._outbox(str(oid))
-                policy = self.db.get_project(item["project_id"])["policy"]  # type: ignore[index]
-                need = max(policy["approvals_required"], policy["close_approvals_required"] if item["close"] else 1)
-                votes = list((item["detail"] or {}).get("approvals", []))
-                if item["status"] == "pending" and need > 1:
-                    if c.user["username"] in votes:
-                        raise ApiError(409, f"you already approved this item ({len(votes)} of {need} approvals)")
-                    votes.append(c.user["username"])
-                    if len(votes) < need:
-                        self.db.x("UPDATE outbox SET detail_json = json_set(detail_json, '$.approvals', json(?)) WHERE id=?", (json.dumps(votes), oid))
-                        self.db.audit(c.user["username"], "outbox_approve_vote", f"{oid} {len(votes)}/{need}")
-                        return self._outbox(str(oid))
-                    self.db.x("UPDATE outbox SET detail_json = json_set(detail_json, '$.approvals', json(?)) WHERE id=?", (json.dumps(votes), oid))
-        try:
-            item = self.db.decide_outbox(oid, status, c.user["username"])
-        except LookupError:
-            raise ApiError(404, "outbox item not found") from None
-        except ValueError as exc:
-            raise ApiError(409, str(exc)) from None
-        self.db.audit(c.user["username"], f"outbox_{action}", str(oid))
-        return item
+        actor = c.user["username"]
+        if action == "drop":
+            dropped = outbox.load(self.db, oid, outbox.Droppable).drop(actor)
+            self.db.audit(actor, "outbox_drop", str(oid))
+            return dropped.row
+        item = outbox.load(self.db, oid, outbox.Failed if action == "requeue" else outbox.Undecided)
+        policy = self._project(str(item.row["project_id"]))["policy"]
+        after = item.approve(actor, policy)
+        if isinstance(after, outbox.Approved):
+            self.db.audit(actor, f"outbox_{action}", str(oid))
+        else:
+            self.db.audit(actor, "outbox_approve_vote", f"{oid} {len(after.row['detail']['approvals'])}/{outbox.votes_needed(after.row, policy)}")
+        return after.row
 
     def outbox_decide(self, c: "Request", oid: str, action: str) -> dict[str, Any]:
         return self._outbox_public(self._decide(c, int(oid), action))
@@ -1944,16 +1927,13 @@ class App:
                 if row and not self._can(c, row["project_id"], "approver"):
                     continue
                 if action == "label":  # add labels to pending/failed items, keeping what is already there
-                    item = self._outbox(str(i))
-                    if item["status"] not in ("pending", "failed"):
-                        continue
-                    labels = item["labels"] + [x.strip() for x in add if x.strip() not in item["labels"]]
-                    self.db.x("UPDATE outbox SET labels_json=?, edited = 1 WHERE id=?", (json.dumps(labels), i))
+                    outbox.load(self.db, i, outbox.Undecided).revise(
+                        lambda item: {"labels": item["labels"] + [x.strip() for x in add if x.strip() not in item["labels"]]})
                     self.db.audit(c.user["username"], "outbox_label", str(i))
                 else:
                     self._decide(c, i, action)
                 done += 1
-            except ApiError:
+            except (ApiError, outbox.NotFound, outbox.WrongState):
                 continue  # already decided by someone else; report only what changed
         return {"updated": done}
 
@@ -2358,6 +2338,10 @@ class Handler(BaseHTTPRequestHandler):
             if allowed_methods:
                 raise ApiError(405, "method not allowed")
             raise ApiError(404, "not found")
+        except outbox.NotFound as exc:
+            self._json(404, {"error": str(exc)})
+        except outbox.WrongState as exc:
+            self._json(409, {"error": str(exc)})
         except ApiError as exc:
             if req.path.startswith("/scim/"):
                 self._send(exc.status, json.dumps(scim.error_body(exc.status, exc.message, exc.scim_type)).encode(), SCIM_TYPE)

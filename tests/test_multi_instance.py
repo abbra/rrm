@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from rrm.web import outbox
 from rrm.web.db import WebDB
 
 
@@ -22,9 +23,8 @@ def test_a_job_is_claimed_by_exactly_one_instance(tmp_path: Path) -> None:
 
 def test_an_approved_item_is_published_by_exactly_one_instance(tmp_path: Path) -> None:
     a, b, pid = pair(tmp_path)
-    oid = a.add_outbox(pid, None, "pr_review", "1", body="x")
-    a.x("UPDATE outbox SET status='approved' WHERE id=?", (oid,))
-    assert sum(g is not None for g in (a.claim_approved(), b.claim_approved())) == 1
+    outbox.add(a, pid, None, "pr_review", "1", body="x").approve_by_policy()
+    assert sum(g is not None for g in (outbox.claim_next(a), outbox.claim_next(b))) == 1
 
 
 def test_only_work_of_dead_instances_is_returned_to_the_queue(tmp_path: Path) -> None:
