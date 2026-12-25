@@ -283,7 +283,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--oidc-role-claim", default="", help="ID-token claim that lists the user's groups (e.g. groups); the role is then re-evaluated at every sign-in")
     p_ws.add_argument("--oidc-role-map", default="", help="group=role pairs, comma-separated (e.g. rrm-admins=admin,devs=approver); highest match wins")
     p_ws.add_argument("--scim-token", default="", help="Enable SCIM 2.0 user provisioning at /scim/v2 for this bearer token; also $RRM_SCIM_TOKEN")
-    p_ws.add_argument("--block-private-urls", action="store_true", help="Refuse outbound requests (forges, webhooks, OIDC) to loopback and private addresses; link-local is always refused")
+    p_ws.add_argument("--block-private-urls", action="store_true", help="Refuse outbound requests (forges, webhooks, OIDC) to loopback and private addresses, except model addresses set by a global admin; link-local is always refused")
     p_ws.add_argument("--scim-default-role", choices=("member", "viewer", "approver", "admin"), default="member")
     p_ws.add_argument("--ldap-url", default="", help="Enable LDAP sign-in (ldaps://host or ldap://host with --ldap-starttls)")
     p_ws.add_argument("--ldap-user-dn", default="", help="User DN template, e.g. uid={user},ou=people,dc=example,dc=org")

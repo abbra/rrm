@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from test_web import BAD_DIFF, Harness, make_project, pr_payload, web  # noqa: F401
+from test_web import BAD_DIFF, Harness, _login_as, make_project, pr_payload, web  # noqa: F401
 
 CHROME = next((p for p in map(shutil.which, ("google-chrome", "chromium", "chromium-browser")) if p), None)
 pytestmark = pytest.mark.skipif(CHROME is None, reason="no Chrome/Chromium installed")
@@ -387,6 +387,33 @@ def test_wizard_starts_from_a_preset_and_saves_one(web: Harness, chrome: CDP) ->
     assert pol["lens_synthesis"] is False and pol["synthesis_model"] == "small" and pol["llm_price_in"] == 3.0
     mine = next(p for p in web.db.list_presets() if p["name"] == "Mine")
     assert mine["llm"]["model"] == "llama3:8b" and mine["policy"]["lenses"] == ["security", "tests"] and "api_key" not in mine["llm"]
+
+
+def test_project_admin_cannot_edit_a_preset_address(web: Harness, chrome: CDP) -> None:  # noqa: F811
+    p = make_project(web)
+    web.app.setup_token = ""
+    web.db.save_preset({"name": "Internal", "llm": {"provider": "ollama", "model": "m", "base_url": "http://10.0.0.5:11434"}, "policy": {}})
+    _login_as(web, "lead", "viewer")
+    web.db.set_member(p["id"], "lead", "admin")
+    chrome.call("Runtime.enable")
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=web.base)
+    url = "document.querySelector('form.settings input[placeholder=\\'provider default\\']')"
+    pick = lambda sel, v: chrome.eval(f"(() => {{ const e = {sel}; e.value = {json.dumps(v)}; e.dispatchEvent(new Event('change', {{bubbles: true}})); }})()")  # noqa: E731
+    chrome.call("Page.navigate", url=f"{web.base}/#/projects/{p['id']}/settings")
+    chrome.eval("location.reload()")
+    chrome.wait_for(f"{url} !== null")
+    assert not chrome.eval(f"{url}.readOnly")
+    pick("document.querySelector('.preset-bar select')", "Internal")
+    assert chrome.eval(f"{url}.readOnly && {url}.value") == "http://10.0.0.5:11434"
+    chrome.eval("document.querySelector('form.settings').requestSubmit()")
+    chrome.wait_for("[...document.querySelectorAll('.toast')].some((e) => e.textContent.includes('Project saved'))")
+    assert web.db.get_project(p["id"])["llm"]["base_url"] == "http://10.0.0.5:11434"
+    chrome.eval("location.reload()")
+    chrome.wait_for(f"{url} !== null && {url}.readOnly")  # still locked when opened again
+    provider = "[...document.querySelectorAll('form.settings select')].find((s) => [...s.options].some((o) => o.value === 'anthropic'))"
+    pick(provider, "anthropic")
+    assert chrome.eval(f"!{url}.readOnly && {url}.value === ''")
 
 
 def test_presets_are_renamed_and_edited_on_the_projects_page(web: Harness, chrome: CDP) -> None:  # noqa: F811

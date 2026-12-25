@@ -4,10 +4,10 @@ import io
 import json
 import secrets
 import urllib.error
-import urllib.request
 
 import pytest
 
+from rrm import urlguard
 from rrm.llm.anthropic_client import AnthropicClient
 from rrm.llm.openai_client import OpenAIClient
 
@@ -34,11 +34,11 @@ def test_optional_api_key(monkeypatch, client, env, header, response, custom_url
         kwargs["api_key"] = explicit_key
     requests = []
 
-    def urlopen(req, timeout):
+    def urlopen(req, timeout, private):
         requests.append(req)
         return io.BytesIO(json.dumps(response).encode())
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(urlguard, "urlopen", urlopen)
     result = client(**kwargs).chat([{"role": "user", "content": "hello"}])
     assert result.content == "ok"
     assert len(requests) == 1
@@ -55,10 +55,10 @@ def test_unauthenticated_endpoint_error_propagates(monkeypatch, client, env):
     monkeypatch.delenv(env, raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
 
-    def reject(req, timeout):
+    def reject(req, timeout, private):
         raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)
 
-    monkeypatch.setattr(urllib.request, "urlopen", reject)
+    monkeypatch.setattr(urlguard, "urlopen", reject)
     with pytest.raises(urllib.error.HTTPError) as error:
         client().chat([{"role": "user", "content": "hello"}])
     assert error.value.code == 401

@@ -95,7 +95,8 @@ def issue_adapter(project: dict[str, Any]) -> ForgeAdapter:
 
 def project_llm(project: dict[str, Any], model: str = ""):
     llm = project["llm"]
-    return create_llm_client(llm["provider"], model=model or llm["model"], api_key=llm["api_key"], base_url=llm["base_url"])
+    return create_llm_client(llm["provider"], model=model or llm["model"], api_key=llm["api_key"], base_url=llm["base_url"],
+                             private=not llm.get("guarded"))
 
 
 def fetch_issue_item(adapter: ForgeAdapter, project: dict[str, Any], ref: str, classifier: TopicClassifier) -> ForumItem:

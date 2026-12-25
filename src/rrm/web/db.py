@@ -609,8 +609,9 @@ class WebDB:
             "jobs_queued": self.q("SELECT COUNT(*) n FROM jobs WHERE project_id=? AND status='queued'", (project_id,))[0]["n"],
         }
 
-    def save_project(self, data: dict[str, Any], project_id: int | None = None) -> int:
-        """Empty tokens keep the stored values only on the same forge and server."""
+    def save_project(self, data: dict[str, Any], project_id: int | None = None, *, restricted: bool = False) -> int:
+        """Empty tokens keep the stored values only on the same forge and server. `restricted`: saved by a project admin, who may
+        only point the model at a public address or at one from a preset."""
         existing = self.get_project(project_id) if project_id else None
         if project_id and not existing:
             raise LookupError("project not found")
@@ -685,6 +686,20 @@ class WebDB:
                 llm["github_app"] = app
         if llm["provider"] not in ("heuristic", "openai", "anthropic", "ollama"):
             raise ValueError("llm.provider must be heuristic|openai|anthropic|ollama")
+        def address(x: dict[str, Any]) -> tuple[str, str]:
+            return x["provider"], x["base_url"].rstrip("/")
+        if any(address(p["llm"]) == address(llm) for p in self.list_presets()):
+            llm["guarded"] = False
+        elif not existing or address(llm) != address(existing["llm"]):
+            old = existing["llm"] if existing else {}
+            if restricted and llm["base_url"] and old.get("base_url") and not old.get("guarded") and old["provider"] == llm["provider"]:
+                raise ValueError("the model address was set by a global admin and cannot be edited; choose a model preset or another provider")
+            if restricted and llm["base_url"] and llm["provider"] != "heuristic":
+                try:
+                    urlguard.check(llm["base_url"], private=False)
+                except ValueError as exc:
+                    raise ValueError(f"model address: {exc}. Choose a model preset, or ask a global admin to set it") from None
+            llm["guarded"] = restricted and bool(llm["base_url"])  # checked again at every request: DNS answers change
         policy = normalize_policy(data["policy"] if "policy" in data else (existing["policy"] if existing else None))
         token = str(data.get("token") or "") or (existing["refs"]["token"] if existing and same_forge(existing, forge, host)
                                                  else old_tracker["token"] if old_tracker and same_forge(old_tracker, forge, host) else "")

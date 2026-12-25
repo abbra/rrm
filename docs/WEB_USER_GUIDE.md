@@ -359,7 +359,7 @@ Under **Settings → Model**, choose the provider, model and key. A preset fills
 - **Second-opinion model**: keeps only findings that two models agree on. Doubles the cost.
 - **Prices**: enter the price per million tokens to see what the project spends and to limit it.
 
-If you administer only this project, changing the forge server or the model address also needs a token or key for the new one.
+If you administer only this project, changing the forge server or the model address also needs a token or key for the new one, unless the model address comes from a preset. New addresses must be public. An address set by a server administrator or a preset cannot be edited; choose another preset or provider instead.
 
 ## Look after a project
 
@@ -401,7 +401,7 @@ Use **Test** to check a channel. E-mail works only if the server has mail settin
 
 ### Model presets
 
-**Projects → Manage projects → Model presets** keeps reusable model setups. Presets never contain API keys. Export and import copy them between servers.
+**Projects → Manage projects → Model presets** keeps reusable model setups. Presets never contain API keys. A preset may use an address on your internal network: project administrators can then use that address, but not change it. Export and import copy them between servers.
 
 ### Import a project
 
