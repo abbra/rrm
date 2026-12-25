@@ -24,3 +24,8 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+[tool.ruff.lint]
+select = ["F", "C901"]  # undefined and unused names, functions with too many branches
+mccabe.max-complexity = 25
+per-file-ignores = { "tests/*" = ["C901"], "deploy/*" = ["C901"] }
