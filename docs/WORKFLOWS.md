@@ -36,7 +36,7 @@ Each row names where it lives. Tick all that apply; state in the commit message 
 ### 1. Policy
 - [ ] Keys in `DEFAULT_POLICY` (`src/rrm/web/policy.py`) with a comment on the unit and the meaning of `0` or empty. Default is **off**.
 - [ ] Validation: bool keys in `_BOOLS`, ranges in the numeric tuple, non-empty text keys in the message loop.
-- [ ] Defaults object and field entries in `app.js` (`DEFAULT_POLICY`, `POLICY_SECTIONS`). Fields are `[key, type, label, help]`; help says the unit and what `0` does.
+- [ ] Field entries in `app.js` (`POLICY_SECTIONS`); the browser reads the defaults from the server. Fields are `[key, type, label, help]`; help says the unit and what `0` does.
 - [ ] Old rows keep working: `db._project_row` merges `DEFAULT_POLICY` under stored policies. A migration is needed only for new columns.
 
 ### 2. Backend

@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from rrm.web.policy import DEFAULT_POLICY
 from test_web import BAD_DIFF, Harness, _login_as, make_project, pr_payload, web  # noqa: F401
 
 CHROME = next((p for p in map(shutil.which, ("google-chrome", "chromium", "chromium-browser")) if p), None)
@@ -349,7 +350,8 @@ def test_new_project_wizard_saves_its_lens_and_price_fields_in_the_policy(web: H
     pol = web.req("GET", f"/api/projects/{made['id']}")[1]["policy"]
     assert pol["lenses"] == ["security", "tests"] and pol["lens_models"] == ["security: big-model", "tests: small-model"]
     assert pol["synthesis_model"] == "small-model" and pol["llm_prices"] == ["big-model: 10 50", "small-model: 0.5 2"] and pol["llm_price_in"] == 3.0
-    assert pol["lens_synthesis"] is True and pol["publish"] == {"pr_review": "manual", "issue_triage": "manual"}  # the rest keeps the wizard's choices
+    asked = {"lenses", "lens_models", "synthesis_model", "llm_prices", "llm_price_in"}
+    assert {k: v for k, v in pol.items() if k not in asked} == {k: v for k, v in DEFAULT_POLICY.items() if k not in asked}  # as if created through the API
 
 
 def test_wizard_starts_from_a_preset_and_saves_one(web: Harness, chrome: CDP) -> None:  # noqa: F811
