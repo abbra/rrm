@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from rrm.config import RRMConfig
 from rrm.models import CommitRecord, ContributorNote, ForumItem, MailingListMessage
 from rrm.storage import StoreBundle, inspect_database, merge_database
@@ -187,3 +189,12 @@ def test_fanout_search_includes_shared_dbs(tmp_path: Path) -> None:
         assert bundle.git.search("kerberos") == []
         hits = bundle.fanout_search("git", "kerberos")
         assert [h.sha for h in hits] == ["remote1"]
+
+
+def test_statuses_are_limited_to_the_known_ones(tmp_path: Path) -> None:
+    with StoreBundle(RRMConfig.load(tmp_path)) as bundle:
+        for change in (lambda s: bundle.reviews.set_finding_status("f1", s), lambda s: bundle.contributors.set_note_status("c1", "p", s)):
+            with pytest.raises(ValueError, match="unknown .* status: done"):
+                change("done")
+        bundle.reviews.set_finding_status("f1", "wontfix")
+        assert bundle.contributors.set_note_status("c1", "p", "resolved") is False  # a known status, no such note

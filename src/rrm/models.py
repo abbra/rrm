@@ -5,6 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+FINDING_STATUSES = ("open", "acknowledged", "fixed", "wontfix", "dismissed")
+NOTE_STATUSES = ("active", "resolved")
+
 
 @dataclass
 class CommitRecord:
@@ -95,7 +98,7 @@ class ReviewFinding:
     message: str
     suggestion: str = ""
     evidence_refs: list[str] = field(default_factory=list)
-    status: str = "open"  # open | acknowledged | fixed | dismissed
+    status: str = "open"  # one of FINDING_STATUSES
     origin_id: str = ""
 
 
@@ -122,7 +125,7 @@ class ContributorNote:
     summary: str
     occurrences: int = 1
     severity: str = "medium"
-    status: str = "active"  # active | resolved
+    status: str = "active"  # one of NOTE_STATUSES
     first_seen: str = ""
     last_seen: str = ""
     topics: list[str] = field(default_factory=list)
