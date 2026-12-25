@@ -2322,6 +2322,11 @@ def test_oidc_state_is_single_use_and_bound_to_the_browser(web: Harness) -> None
     assert web.req("GET", "/api/oidc/login")[0] == 404
 
 
+def _pem(body: str) -> str:
+    kind = "RSA PRIVATE KEY"
+    return f"-----BEGIN {kind}-----\n{body}\n-----END {kind}-----"
+
+
 def test_github_app_credentials_mint_cached_installation_tokens(web: Harness, monkeypatch) -> None:
     from rrm.web import github_app
 
@@ -2329,7 +2334,7 @@ def test_github_app_credentials_mint_cached_installation_tokens(web: Harness, mo
     key_body = secrets.token_hex(24)
     jwt = ".".join(secrets.token_urlsafe(24) for _ in range(3))
     installation_token = secrets.token_urlsafe(24)
-    pem = f"-----BEGIN RSA PRIVATE KEY-----\n{key_body}\n-----END RSA PRIVATE KEY-----"
+    pem = _pem(key_body)
     bad = [{"github_app": {"app_id": "x", "installation_id": "1", "private_key": pem}},
            {"github_app": {"app_id": "1", "installation_id": "1", "private_key": "nope"}}]
     for body in bad:
@@ -3760,7 +3765,7 @@ def test_jira_and_linear_channels_create_tickets(web: Harness, monkeypatch) -> N
     ok = {"kind": "jira", "events": ["escalated"], "secret": jira_secret}
     assert web.req("POST", "/api/channels", {**ok, "name": "j", "target": "https://x.atlassian.net/OPS"})[0] == 200
     assert web.req("POST", "/api/channels", {**ok, "name": "j2", "target": "https://x.atlassian.net/"})[0] == 400
-    assert web.req("POST", "/api/channels", {**ok, "name": "j3", "target": "https://x.atlassian.net/OPS", "secret": "nocolon"})[0] == 400
+    assert web.req("POST", "/api/channels", {**ok, "name": "j3", "target": "https://x.atlassian.net/OPS", "secret": secrets.token_hex(8)})[0] == 400
     assert web.req("POST", "/api/channels", {"kind": "linear", "name": "l", "events": ["escalated"], "target": "team-0123456789"})[0] == 400  # no key
     assert web.req("POST", "/api/channels", {"kind": "linear", "name": "l", "events": ["escalated"], "target": "team-0123456789", "secret": linear_secret})[0] == 200
 
@@ -3872,7 +3877,7 @@ def test_bugzilla_product_discovery_rejects_bad_urls_and_requires_project_admin(
     url = "/api/bugzilla/products"
     body = {"host": "https://bugs.example.org"}
     monkeypatch.setattr(BugzillaForgeAdapter, "bugzilla_products", lambda self: ["Fedora"])
-    for host in ("", "file:///etc/passwd", "http://169.254.169.254/", "https://user:secret@example.org", "https://x/?key=secret"):
+    for host in ("", "file:///etc/passwd", "http://169.254.169.254/", f"https://user:{secrets.token_hex(4)}@example.org", "https://x/?key=secret"):
         status, err = web.req("POST", url, {"host": host})
         assert status == 400 and "secret" not in err["error"]
     for fields in ({"project_id": True}, {"tracker": "false"}, {"token": "env:BUGZILLA_API_KEY"}):
@@ -4607,7 +4612,7 @@ def test_ldap_role_map_option_takes_group_dns():
 def test_project_admin_cannot_send_server_credentials_elsewhere(web: Harness) -> None:
     p = make_project(web)
     own, evil = f"/api/projects/{p['id']}", "https://evil.example"
-    app = {"app_id": "1", "installation_id": "2", "private_key": "-----BEGIN RSA PRIVATE KEY-----"}
+    app = {"app_id": "1", "installation_id": "2", "private_key": _pem(secrets.token_urlsafe(24))}
     assert web.req("PUT", own, {"github_app": app})[0] == 200
     _login_as(web, "lead", "viewer")
     web.db.set_member(p["id"], "lead", "admin")
@@ -4620,7 +4625,7 @@ def test_project_admin_cannot_send_server_credentials_elsewhere(web: Harness) ->
     assert web.req("PUT", own, {"host": evil})[0] == 403
     assert web.req("PUT", own, {"llm": {"provider": "ollama", "base_url": evil}})[0] == 200
     assert web.req("PUT", own, {"llm": {"provider": "openai"}})[0] == 403
-    assert web.req("PUT", own, {"llm": {"provider": "openai", "api_key": "own"}})[0] == 200
+    assert web.req("PUT", own, {"llm": {"provider": "openai", "api_key": secrets.token_hex(8)}})[0] == 200
     assert web.req("PUT", own, {"host": evil, "token": "own", "github_app": {}})[0] == 200
     assert web.req("PUT", own, {"host": evil, "name": "Demo"})[0] == 200  # unchanged address
 
@@ -4650,7 +4655,7 @@ def test_project_admin_uses_private_addresses_only_from_presets(web: Harness, mo
     assert s == 200 and out["llm"]["base_url_locked"] and private()
     assert llm(model="other")[0] == 200 and private()
     for url in (inside + "/admin", "http://10.0.0.6/v1", "https://8.8.8.8/v1"):
-        assert llm(base_url=url, api_key="own")[0] == 400, url
+        assert llm(base_url=url, api_key=secrets.token_hex(8))[0] == 400, url
     assert llm(provider="ollama")[0] == 400  # same address, another protocol
     # an own public address is guarded at every request
     s, out = llm(provider="ollama", base_url="https://8.8.8.8")
