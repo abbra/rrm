@@ -11,6 +11,7 @@ from pathlib import Path
 
 from rrm.models import ReviewFinding, ReviewRecord, Submission
 from rrm.storage.sync import StoreBundle
+from rrm.web import jobs, outbox
 from rrm.web.db import WebDB
 from rrm.web.secretbox import load_box
 from rrm.web.worker import project_config
@@ -67,23 +68,25 @@ def history(pid: int) -> None:
             ("pr_review", "approve", "4", "auto"), ("pr_review", "request_changes", "5", "edited"),
             ("pr_review", "request_changes", "6", "dropped")]
     for kind, verdict, ref, how in plan:
-        oid = db.add_outbox(pid, None, kind, ref, title=f"Sample {kind.replace('_', ' ')} #{ref}", verdict=verdict,
-                            confidence=0.8, body=f"Sample {verdict} result for #{ref}.", detail={"summary": "seeded history"})
-        db.decide_outbox(oid, "dropped" if how == "dropped" else "approved", "bot" if how == "auto" else "demo", auto=how == "auto")
-        if how != "dropped":
-            db.finish_outbox(oid, result={"dry_run": True, "done": []})
+        item = outbox.add(db, pid, None, kind, ref, title=f"Sample {kind.replace('_', ' ')} #{ref}", verdict=verdict,
+                          confidence=0.8, body=f"Sample {verdict} result for #{ref}.", detail={"summary": "seeded history"})
+        if how == "dropped":
+            item.drop("demo")
+            continue
         if how == "edited":
-            db.x("UPDATE outbox SET edited = 1 WHERE id = ?", (oid,))
+            item.revise(lambda row: {"body": row["body"] + " Edited."})
+        approved = item.approve_by_policy() if how == "auto" else item.approve("demo", db.get_project(pid)["policy"])
+        approved.claim().published({"dry_run": True, "done": []})
 
 
 def more(pid: int) -> None:
     """Long lists: finished and failed jobs, events, deliveries of every outcome, audit lines and pending queue items."""
-    jobs = [("review_pr", "8", "done", ""), ("review_pr", "9", "done", ""), ("triage_issue", "44", "done", ""),
+    runs = [("review_pr", "8", "done", ""), ("review_pr", "9", "done", ""), ("triage_issue", "44", "done", ""),
             ("review_pr", "10", "failed", "LLM call failed: HTTP 503 from the provider after 3 attempts"),
             ("triage_issue", "45", "failed", "forge returned 404 for issues/45 (deleted?)"),
             ("review_pr", "11", "done", ""), ("triage_issue", "46", "queued", ""), ("review_pr", "12", "queued", "")]
-    for kind, ref, status, err in jobs:
-        jid = db.enqueue_job(pid, kind, ref, {"seeded": True})
+    for kind, ref, status, err in runs:
+        jid = jobs.enqueue(db, pid, kind, ref, {"seeded": True})
         db.x("UPDATE jobs SET status = ?, error = ?, attempts = ?, started_at = created_at, finished_at = CASE WHEN ? IN ('done','failed') THEN created_at ELSE '' END, run_after = ? WHERE id = ?",
              (status, err, 3 if status == "failed" else 1 if status == "done" else 0, status, "9999-01-01T00:00:00+00:00" if status == "queued" else "2000-01-01T00:00:00+00:00", jid))
         if status != "queued":

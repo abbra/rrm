@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlparse
 from rrm.forges import create_forge_adapter
 from rrm.ingestors import parse_diff_submission
 from rrm.topics import TopicClassifier
+from rrm.web import jobs
 from rrm.web.db import WebDB
 from rrm.web.server import App, make_server
 from rrm.web.worker import Worker
@@ -33,6 +34,17 @@ diff --git a/src/auth/session.py b/src/auth/session.py
 +    except:
 +        return None
 """
+
+
+def end_job(db: WebDB, job_id: int, error: str = "") -> None:
+    """Run a queued job to its end; with `error` it fails for good."""
+    db.x("UPDATE jobs SET attempts=? WHERE id=?", (jobs.MAX_ATTEMPTS - 1, job_id))
+    run = jobs.claim(db, job_id)
+    assert run
+    if error:
+        run.failed(error)
+    else:
+        run.done()
 
 
 class FakeAdapter:

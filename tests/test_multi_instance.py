@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from rrm.web import outbox
+from rrm.web import jobs, outbox
 from rrm.web.db import WebDB
 
 
@@ -15,8 +15,8 @@ def pair(tmp_path: Path) -> tuple[WebDB, WebDB, int]:
 
 def test_a_job_is_claimed_by_exactly_one_instance(tmp_path: Path) -> None:
     a, b, pid = pair(tmp_path)
-    a.enqueue_job(pid, "sync_issues")
-    got = [a.claim_job(), b.claim_job()]
+    jobs.enqueue(a, pid, "sync_issues")
+    got = [jobs.claim(a), jobs.claim(b)]
     assert sum(g is not None for g in got) == 1
     assert a.one("SELECT owner FROM jobs")["owner"] == (a.instance if got[0] else b.instance)
 
@@ -31,10 +31,10 @@ def test_only_work_of_dead_instances_is_returned_to_the_queue(tmp_path: Path) ->
     a, b, pid = pair(tmp_path)
     a.heartbeat()
     b.heartbeat()
-    a.enqueue_job(pid, "sync_issues")
-    assert a.claim_job()
-    b.enqueue_job(pid, "sync_issues")
-    assert b.claim_job()
+    jobs.enqueue(a, pid, "sync_issues")
+    assert jobs.claim(a)
+    jobs.enqueue(b, pid, "sync_issues")
+    assert jobs.claim(b)
     assert a.reap_orphans() == 0  # both alive: b's job is not stolen on a's startup
     b.x("UPDATE instances SET beat = beat - 100 WHERE id=?", (b.instance,))  # b stops beating
     assert a.reap_orphans() == 1
@@ -44,10 +44,10 @@ def test_only_work_of_dead_instances_is_returned_to_the_queue(tmp_path: Path) ->
 def test_clean_shutdown_releases_claims_immediately(tmp_path: Path) -> None:
     a, b, pid = pair(tmp_path)
     a.heartbeat()
-    a.enqueue_job(pid, "sync_issues")
-    assert a.claim_job()
+    jobs.enqueue(a, pid, "sync_issues")
+    assert jobs.claim(a)
     a.leave()
-    assert b.claim_job()
+    assert jobs.claim(b)
 
 
 def test_lease_goes_to_one_instance_until_it_expires(tmp_path: Path) -> None:
@@ -62,5 +62,5 @@ def test_live_updates_notice_another_instances_writes(tmp_path: Path) -> None:
     a, b, pid = pair(tmp_path)
     seen = a.wait_change(-1, 0)  # settle the baseline
     assert a.wait_change(seen, 0.01) == seen
-    b.enqueue_job(pid, "sync_issues")
+    jobs.enqueue(b, pid, "sync_issues")
     assert a.wait_change(seen, 0.01) > seen

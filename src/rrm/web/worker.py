@@ -23,10 +23,10 @@ from ..reviewer import ReviewEngine
 from ..skills import ScriptRun, load_skills
 from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
-from . import backup, consensus, outbox, repoctx, replies, sarif
+from . import backup, consensus, jobs, outbox, repoctx, replies, sarif
 from . import needinfo as needinfo_mod
 
-from .db import MAX_ATTEMPTS, WebDB, now_iso
+from .db import WebDB, now_iso
 from .metrics import TimedLLM, Timings
 from .notify import Notifier
 from .inline import inline_comments
@@ -36,6 +36,7 @@ from .policy import dismissed_patterns, effective_verdict, filter_findings, matc
 from . import budget
 from .budget import BudgetExceeded
 from .github_app import installation_token
+from .typestate import NotFound, WrongState
 from .triage import issue_to_forum_item, looks_like_spam, priority_label, triage_comment, triage_issue
 from . import hygiene, incremental, mail, trace
 from .intake import _process
@@ -230,7 +231,7 @@ class Worker:
             if self.db.one("SELECT 1 FROM jobs WHERE project_id=? AND kind='sync_issues' AND "
                            "(status IN ('queued','running') OR created_at > ?)", (project["id"], cutoff)):
                 continue
-            self.db.enqueue_job(project["id"], "sync_issues")
+            jobs.enqueue(self.db, project["id"], "sync_issues")
             made += 1
         return made
 
@@ -307,7 +308,7 @@ class Worker:
                 batch -= made - before
         if policy["needinfo_flag"]:  # webhooks may be missing (Bugzilla has none built in): look again at every open request
             for r in needinfo_mod.open_requests(self.db, project):
-                self.db.enqueue_job(pid, "ingest_issue", r["target_ref"])
+                jobs.enqueue(self.db, pid, "ingest_issue", r["target_ref"])
         if first:  # a project with nothing open still gets its baseline marker
             self.db.record_event(pid, "poll:start", "other", "other", "", "ignored", "polling started")
         return made
@@ -367,7 +368,7 @@ class Worker:
                     who = self._least_loaded([u for u in to if u != r["assignee"]] or to)
                     try:
                         outbox.load(self.db, r["id"], outbox.Pending).escalate(who)
-                    except (outbox.NotFound, outbox.WrongState):
+                    except (NotFound, WrongState):
                         continue  # decided meanwhile
                     self.db.audit("worker", "escalated", f"{project['slug']} #{r['target_ref']} -> {who or 'nobody'}")
                     self.notifier.emit("escalated", project, f"[{project['slug']}] escalated to {who or 'nobody (no active user)'}",
@@ -391,7 +392,7 @@ class Worker:
                                    "AND created_at < ? AND json_extract(detail_json, '$.sla_alerted') IS NULL LIMIT 100", (project["id"], cutoff)):
                     try:
                         outbox.load(self.db, r["id"], outbox.Pending).sla_alerted()
-                    except (outbox.NotFound, outbox.WrongState):
+                    except (NotFound, WrongState):
                         continue  # decided meanwhile
                     self.db.audit("worker", "sla_breach", f"{project['slug']} #{r['target_ref']}")
                     self.notifier.emit("sla_breach", project, f"[{project['slug']}] waiting more than {hours} h for a decision",
@@ -611,7 +612,7 @@ class Worker:
             if self._manual_thread and self._manual_thread.is_alive():
                 return False
             self.db.heartbeat()
-            job = self.db.claim_job(job_id)
+            job = jobs.claim(self.db, job_id)
             if not job:
                 return False
 
@@ -633,7 +634,7 @@ class Worker:
         if item:
             self._publish(item)
             return True
-        job = self.db.claim_job()
+        job = jobs.claim(self.db)
         if job:
             self._run_job(job)
             return True
@@ -643,9 +644,10 @@ class Worker:
     def _llm(self, project: dict[str, Any], model: str = "") -> TimedLLM:
         return TimedLLM(project_llm(project, model), self.timings, project["slug"], (self.db, project))
 
-    def _run_job(self, job: dict[str, Any]) -> None:
+    def _run_job(self, run: jobs.Running) -> None:
+        job = run.row
         project = self.db.get_project(job["project_id"])
-        t0, outcome = time.monotonic(), "done"
+        t0 = time.monotonic()
         self._job_log.local.job_id = job["id"]
         trace.current.set((job["payload"] or {}).get("trace") or trace.new())  # the webhook's request id when there is one
         log.info("started %s %s (attempt %s)", job["kind"], job["ref"], job["attempts"])
@@ -655,27 +657,22 @@ class Worker:
         try:
             if not project or not handler:
                 raise JobSkipped("project deleted or unknown job kind")
-            note = handler(project, job)
-            self.db.finish_job(job["id"])
-            if note:
-                self.db.x("UPDATE jobs SET error=? WHERE id=?", (note, job["id"]))
-        except BudgetExceeded as exc:  # not a failure: wait for the budget to reset and do not use up an attempt
-            outcome = "deferred"
-            self.db.finish_job(job["id"], str(exc), retry_in=exc.retry_in)
-            self.db.x("UPDATE jobs SET attempts = attempts - 1 WHERE id=?", (job["id"],))
+            outcome, text = "done", handler(project, job)
+        except BudgetExceeded as exc:  # not a failure: wait for the budget to reset
+            outcome, text, retry_in = "deferred", str(exc), exc.retry_in
         except (JobSkipped, ForgeUnsupported) as exc:
-            outcome = "skipped"
-            self.db.finish_job(job["id"])
-            self.db.x("UPDATE jobs SET error=? WHERE id=?", (str(exc), job["id"]))
+            outcome, text = "skipped", str(exc)
         except Exception as exc:
-            outcome = "failed"
+            outcome, text = "failed", f"{type(exc).__name__}: {exc}"
             # Adapters raise RuntimeError with a user-facing message (bad key, unreachable host); a trace only helps for real bugs.
             log.warning("job %s (%s) failed: %s", job["id"], job["kind"], exc, exc_info=not isinstance(exc, RuntimeError))
-            retry = 30 * job["attempts"] if job["attempts"] < MAX_ATTEMPTS else None
-            self.db.finish_job(job["id"], f"{type(exc).__name__}: {exc}", retry_in=retry)
-            if retry is None and project:
+        try:
+            ended = run.failed(text) if outcome == "failed" else run.deferred(text, retry_in) if outcome == "deferred" else run.done(text)
+            if isinstance(ended, jobs.Failed) and project:
                 self.notifier.emit("job_failed", project, f"[{project['slug']}] {job['kind']} {job['ref']} failed",
-                                   f"{type(exc).__name__}: {exc}", {"job_id": job["id"], "ref": job["ref"]})
+                                   text, {"job_id": job["id"], "ref": job["ref"]})
+        except (NotFound, WrongState) as exc:  # its project was deleted, or another instance took us for dead and runs it now
+            log.warning("result of job %s not recorded: %s", job["id"], exc)
         finally:
             took = time.monotonic() - t0
             log.info("finished: %s in %.2fs", outcome, took)
@@ -851,7 +848,7 @@ class Worker:
             if done:
                 try:
                     outbox.load(self.db, r["id"], outbox.Pending).drop("system (issue changed)")
-                except (outbox.NotFound, outbox.WrongState):
+                except (NotFound, WrongState):
                     continue  # decided meanwhile
                 self.db.audit("worker", "followup_retired", f"{project['slug']} #{item.external_id} ({r['verdict']})")
 
@@ -1050,7 +1047,7 @@ class Worker:
             result["done"] = done
             try:
                 claimed.failed(result, f"{type(exc).__name__}: {exc}")
-            except (outbox.NotFound, outbox.WrongState):
+            except (NotFound, WrongState):
                 return  # deleted with its project, or finished by another instance
             if project:
                 self.notifier.emit("publish_failed", project, f"[{project['slug']}] publishing #{item['target_ref']} failed",

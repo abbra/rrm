@@ -13,8 +13,8 @@ from typing import Any
 from .budget import check, cost as budget_cost, priced as budget_priced, today as budget_today, tokens_used
 
 from .db import OUTBOX_STATUSES, WebDB
+from .jobs import STATES as JOB_STATES
 
-JOB_STATUSES = ("queued", "running", "done", "failed", "cancelled")
 WEBHOOK_OUTCOMES = ("queued", "ignored", "duplicate", "rejected")
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
@@ -105,7 +105,7 @@ def render(db: WebDB, counters: WebhookCounters, timings: Timings | None = None)
 
     out: list[str] = []
     _family(out, "rrm_projects", "gauge", "Tracked projects.", [({}, len(slugs))])
-    _family(out, "rrm_jobs", "gauge", "Jobs by project and status.", grouped("jobs", JOB_STATUSES))
+    _family(out, "rrm_jobs", "gauge", "Jobs by project and status.", grouped("jobs", tuple(JOB_STATES)))
     _family(out, "rrm_queue_depth", "gauge", "Jobs waiting or running.", [({}, sum(
         r["n"] for r in db.q("SELECT COUNT(*) n FROM jobs WHERE status IN ('queued','running')")))])
     oldest = db.one("SELECT MIN(created_at) AS t FROM jobs WHERE status='queued'")

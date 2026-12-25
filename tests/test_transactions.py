@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from rrm.web import jobs
 from rrm.web.db import WebDB
 
 
@@ -41,7 +42,7 @@ def test_a_failed_statement_leaves_no_transaction_open(db: WebDB, tmp_path: Path
 
 def test_a_job_log_line_does_not_commit_the_surrounding_transaction(db: WebDB) -> None:
     pid = db.save_project({"slug": "demo", "forge": "github", "repo": "a/b"}, None)
-    job = db.enqueue_job(pid, "sync_issues")
+    job = jobs.enqueue(db, pid, "sync_issues")
     with pytest.raises(RuntimeError), db.tx():
         db.audit("a", "undone")
         db.add_job_log(job, "info", "line")

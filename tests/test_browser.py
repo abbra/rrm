@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from helpers import BAD_DIFF, FakeIdP, Harness, MockForge, login_as, make_project, pr_payload
+from rrm.web import jobs
 from rrm.web.policy import DEFAULT_POLICY
 
 CHROME = next((p for p in map(shutil.which, ("google-chrome", "chromium", "chromium-browser")) if p), None)
@@ -973,9 +974,9 @@ def test_team_and_project_edit_wizards(web: Harness, chrome: CDP) -> None:
 
 def test_overview_analytics_links_match_job_and_published_counts(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
-    queued = web.db.enqueue_job(p["id"], "review_pr", "queued")
-    running = web.db.enqueue_job(p["id"], "review_pr", "running")
-    failed = web.db.enqueue_job(p["id"], "review_pr", "failed")
+    queued = jobs.enqueue(web.db, p["id"], "review_pr", "queued")
+    running = jobs.enqueue(web.db, p["id"], "review_pr", "running")
+    failed = jobs.enqueue(web.db, p["id"], "review_pr", "failed")
     web.db.x("UPDATE jobs SET status='running' WHERE id=?", (running,))
     web.db.x("UPDATE jobs SET status='failed' WHERE id=?", (failed,))
     published = web.db.add_outbox(p["id"], None, "issue_triage", "1", body="", title="Recent")
@@ -1094,11 +1095,11 @@ def test_workflow_publishing_link_matches_project_and_status_count(web: Harness,
 def test_workflow_job_links_match_project_and_status_counts(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     other = web.req("POST", "/api/projects", {"slug": "other", "name": "Other", "forge": "github", "repo": "acme/other"})[1]
-    queued = web.db.enqueue_job(p["id"], "review_pr", "alpha")
-    running = web.db.enqueue_job(p["id"], "review_pr", "beta")
-    failed = web.db.enqueue_job(p["id"], "review_pr", "gamma")
-    foreign = web.db.enqueue_job(other["id"], "review_pr", "foreign")
-    foreign_failed = web.db.enqueue_job(other["id"], "review_pr", "foreign-failed")
+    queued = jobs.enqueue(web.db, p["id"], "review_pr", "alpha")
+    running = jobs.enqueue(web.db, p["id"], "review_pr", "beta")
+    failed = jobs.enqueue(web.db, p["id"], "review_pr", "gamma")
+    foreign = jobs.enqueue(web.db, other["id"], "review_pr", "foreign")
+    foreign_failed = jobs.enqueue(web.db, other["id"], "review_pr", "foreign-failed")
     web.db.x("UPDATE jobs SET status='running' WHERE id=?", (running,))
     web.db.x("UPDATE jobs SET status='failed' WHERE id IN (?, ?)", (failed, foreign_failed))
     assert [j["id"] for j in web.req("GET", f"/api/jobs?status=active&project_id={p['id']}&q=alpha")[1]["items"]] == [queued]
@@ -1128,8 +1129,8 @@ def test_workflow_job_links_match_project_and_status_counts(web: Harness, chrome
 def test_jobs_management_is_separate_and_project_scoped(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     other = web.req("POST", "/api/projects", {"slug": "other", "name": "Other", "forge": "github", "repo": "acme/other"})[1]
-    job = web.db.enqueue_job(p["id"], "review_pr", "1")
-    other_job = web.db.enqueue_job(other["id"], "review_pr", "2")
+    job = jobs.enqueue(web.db, p["id"], "review_pr", "1")
+    other_job = jobs.enqueue(web.db, other["id"], "review_pr", "2")
     delivery = web.db.log_delivery(p["id"], "d1", "pull_request", "queued", 200, "", "", 2, payload=b"{}")
     other_delivery = web.db.log_delivery(other["id"], "d2", "pull_request", "queued", 200, "", "", 2, payload=b"{}")
     web.db.create_user("scoped", web.password, "viewer")
@@ -1187,8 +1188,8 @@ def test_jobs_management_is_separate_and_project_scoped(web: Harness, chrome: CD
 
 def test_run_now_executes_only_the_selected_job_without_background_workers(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
-    first = web.db.enqueue_job(p["id"], "review_pr", "1")
-    selected = web.db.enqueue_job(p["id"], "review_pr", "2")
+    first = jobs.enqueue(web.db, p["id"], "review_pr", "1")
+    selected = jobs.enqueue(web.db, p["id"], "review_pr", "2")
     web.app.setup_token = ""
     chrome.call("Runtime.enable")
     name, value = web.cookie.split("=", 1)
