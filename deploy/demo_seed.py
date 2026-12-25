@@ -14,7 +14,7 @@ from rrm.storage.sync import StoreBundle
 from rrm.web import jobs, outbox
 from rrm.web.db import WebDB
 from rrm.web.secretbox import load_box
-from rrm.web.worker import project_config
+from rrm.web.connect import project_config
 
 root = Path(sys.argv[1])
 root.mkdir(parents=True, exist_ok=True)
