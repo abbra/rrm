@@ -22,7 +22,7 @@ BODY='{"zen":"ok"}'
 SIG=$(printf %s "$BODY" | openssl dgst -sha256 -hmac "$SECRET" | sed 's/.*= //')
 curl -sf -H "X-GitHub-Event: ping" -H "X-GitHub-Delivery: smoke-1" -H "X-Hub-Signature-256: sha256=$SIG" -d "$BODY" http://127.0.0.1:$PORT/hooks/smoke | grep -q ignored
 curl -sf http://127.0.0.1:$PORT/metrics >/dev/null 2>&1 || true
-$CT exec rrm-smoke openssl list -signature-algorithms | grep -q ML-DSA-65  # single sign-on; GitHub App signing needs openssl too
+$CT exec rrm-smoke python3 -c 'from rrm.web import webauthn; assert -49 in webauthn.algorithms()'  # ML-DSA through openssl, which GitHub App signing needs too
 GEN=/usr/lib/systemd/system-generators/podman-system-generator
 if [ -x "$GEN" ]; then
   Q=$(mktemp -d); cp deploy/quadlet/* "$Q"

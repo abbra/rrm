@@ -2846,7 +2846,8 @@ def test_scim_provisions_deactivates_and_never_touches_other_accounts(web: Harne
 
 
 # ---- passkeys ----
-def test_passkey_registration_and_login(web: Harness) -> None:
+@pytest.mark.parametrize("alg", ["ES256", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"])
+def test_passkey_registration_and_login(web: Harness, tmp_path: Path, alg: str) -> None:
     import hashlib
     import secrets
     import struct
@@ -2879,12 +2880,21 @@ def test_passkey_registration_and_login(web: Harness) -> None:
         body = b"".join(b"\x02" + bytes([len(x)]) + x for x in ints)
         return b"\x30" + bytes([len(body)]) + body
 
+    key = {1: 2, 3: -7, -1: 1, -2: qx.to_bytes(32, "big"), -3: qy.to_bytes(32, "big")}
+    if alg != "ES256":
+        import test_jws
+        path, jwk = test_jws.make_key(tmp_path, alg)
+        key = {1: 7, 3: {name: number for number, name in W.ML_DSA.items()}[alg], -1: W.unb64u(jwk["pub"])}
+
+        def sign(msg: bytes) -> bytes:
+            return test_jws.sign(tmp_path, alg, path, msg)
+
     def client(kind: str, challenge: str, o: str = origin) -> bytes:
         return json.dumps({"type": kind, "challenge": challenge, "origin": o}).encode()
 
     code, opts = web.req("POST", "/api/me/passkeys/begin")
     assert code == 200 and opts["rp"]["id"] == rp
-    key = {1: 2, 3: -7, -1: 1, -2: qx.to_bytes(32, "big"), -3: qy.to_bytes(32, "big")}
+    assert key[3] in [p["alg"] for p in opts["pubKeyCredParams"]]
     auth = (hashlib.sha256(rp.encode()).digest() + b"\x45" + struct.pack(">I", 0) + bytes(16)
             + struct.pack(">H", len(cred)) + cred + enc(key))
     att = enc({"fmt": "none", "attStmt": {}, "authData": auth})
@@ -2894,7 +2904,7 @@ def test_passkey_registration_and_login(web: Harness) -> None:
     code, opts = web.req("POST", "/api/me/passkeys/begin")
     good["clientDataJSON"] = W.b64u(client("webauthn.create", opts["challenge"]))
     assert web.req("POST", "/api/me/passkeys/finish", good)[0] == 200
-    assert [p["name"] for p in web.req("GET", "/api/me/passkeys")[1]["items"]] == ["laptop"]
+    assert [(p["name"], p["alg"]) for p in web.req("GET", "/api/me/passkeys")[1]["items"]] == [("laptop", alg)]
 
     def login(count: int, *, tamper: bool = False, challenge: str | None = None) -> int:
         web.cookie = ""
@@ -2912,6 +2922,27 @@ def test_passkey_registration_and_login(web: Harness) -> None:
     assert login(2) == 200
     web.req("DELETE", "/api/me/passkeys/1")
     assert login(3) == 401
+
+
+def test_ml_dsa_passkeys_need_an_openssl_that_can_check_them(web: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm.web import webauthn as W
+
+    web.app.public_url = "https://rrm.example.org"
+    old = tmp_path / "openssl"
+    old.write_text("#!/bin/sh\necho 'Error reading key' >&2\nexit 1\n")
+    old.chmod(0o755)
+    cose = {1: 7, 3: -49, -1: bytes(1952)}
+    for path in (tmp_path, tmp_path / "none"):  # too old, and missing
+        monkeypatch.setenv("PATH", str(path))
+        assert [p["alg"] for p in web.req("POST", "/api/me/passkeys/begin")[1]["pubKeyCredParams"]] == [-7]
+        with pytest.raises(W.WebAuthnError, match="does not support"):
+            W._public_key(cose)
+        with pytest.raises(W.WebAuthnError, match="openssl"):
+            W._signed(W.PublicKey("ML-DSA-65", pub=W.b64u(bytes(1952))), b"", bytes(3309))
+    monkeypatch.undo()
+    if -49 in W.algorithms():
+        with pytest.raises(W.WebAuthnError, match="invalid"):
+            W._public_key({**cose, -1: bytes(1951)})
 
 
 def test_llm_cost_is_priced_reported_and_limited(web: Harness) -> None:

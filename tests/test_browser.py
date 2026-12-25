@@ -608,6 +608,36 @@ def test_account_is_separate_from_user_administration(web: Harness, chrome: CDP)
     chrome.wait_for("document.querySelector('main h1')?.textContent === 'Account' && !document.querySelector('main').hasAttribute('aria-busy')")
 
 
+def test_passkeys_are_ml_dsa_where_supported_and_sign_in(web: Harness, chrome: CDP) -> None:
+    from rrm.web import webauthn
+
+    base = web.base.replace("127.0.0.1", "localhost")  # a passkey needs a host name
+    web.app.setup_token, web.app.public_url = "", base
+    name, value = web.cookie.split("=", 1)
+    chrome.call("Network.setCookie", name=name, value=value, url=base)
+    chrome.call("Emulation.setFocusEmulationEnabled", enabled=True)
+    chrome.call("WebAuthn.enable")
+    device = {"protocol": "ctap2", "ctap2Version": "ctap2_1", "transport": "usb", "hasResidentKey": True,
+              "hasUserVerification": True, "isUserVerified": True, "automaticPresenceSimulation": True}
+    chrome.call("WebAuthn.addVirtualAuthenticator", options=device)
+    chrome.call("Page.navigate", url=f"{base}/#/account")
+    press = "[...document.querySelectorAll('button')].find((b) => b.textContent === '{}').click()"
+    chrome.wait_for("document.querySelector('main')?.innerText.includes('No passkeys yet.')")
+    chrome.eval(press.format("Add a passkey"))
+    chrome.wait_for("document.querySelector('#toasts').innerText.includes('Passkey added')")
+    row = web.db.passkeys(1)[0]
+    assert row["alg"] == ("ML-DSA-65" if -49 in webauthn.algorithms() else "ES256")
+    chrome.wait_for(f"[...document.querySelectorAll('main td')].some((c) => c.textContent === '{row['alg']}')")
+    chrome.eval(press.format("Add a passkey"))
+    chrome.wait_for("document.querySelector('#toasts').innerText.includes('already holds a passkey')")
+    chrome.call("Network.clearBrowserCookies")
+    chrome.reload()
+    chrome.wait_for("[...document.querySelectorAll('button')].some((b) => b.textContent === 'Sign in with a passkey')")
+    chrome.eval(press.format("Sign in with a passkey"))
+    chrome.wait_for("document.querySelector('main h1')?.textContent === 'Account'")
+    assert web.db.passkeys(1)[0]["last_used_at"]
+
+
 def test_project_settings_protect_unsaved_changes(web: Harness, chrome: CDP) -> None:
     p = make_project(web)
     web.app.setup_token = ""

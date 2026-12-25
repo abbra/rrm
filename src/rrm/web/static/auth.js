@@ -109,10 +109,26 @@ export const b64u = {
   enc: (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''),
 };
 
+// Runs a passkey request and says why it failed; a dialog the user closed needs no message.
+export async function askPasskey(ask) {
+  const started = Date.now();
+  try {
+    return await ask();
+  } catch (e) {
+    const byUser = Date.now() - started > 500;  // sooner than that the browser refused without asking
+    if (e.name === 'NotAllowedError' && /certificate|TLS/i.test(e.message)) throw new Error(t('The browser does not allow passkeys here because it does not trust the TLS certificate of this site.'));
+    if (e.name === 'SecurityError') throw new Error(t('The browser does not allow passkeys at this address. Open rrm at its public address.'));
+    if (e.name === 'InvalidStateError') throw new Error(t('This device already holds a passkey for your account. To replace it, remove the old one first.'));
+    if (e.name === 'NotSupportedError') throw new Error(t('Your browser or device supports none of the passkey algorithms this server accepts.'));
+    if (e.name === 'AbortError' || (e.name === 'NotAllowedError' && byUser)) e.reported = true;
+    throw e;
+  }
+}
+
 async function passkeyLogin() {
   const o = await api('POST', '/api/passkey/login/begin');
-  const cred = await navigator.credentials.get({ publicKey: { challenge: b64u.dec(o.challenge), rpId: o.rpId, timeout: o.timeout,
-    userVerification: o.userVerification, allowCredentials: [] } });
+  const cred = await askPasskey(() => navigator.credentials.get({ publicKey: { challenge: b64u.dec(o.challenge), rpId: o.rpId, timeout: o.timeout,
+    userVerification: o.userVerification, allowCredentials: [] } }));
   const r = cred.response;
   await api('POST', '/api/passkey/login/finish', { id: cred.id, clientDataJSON: b64u.enc(r.clientDataJSON),
     authenticatorData: b64u.enc(r.authenticatorData), signature: b64u.enc(r.signature) });

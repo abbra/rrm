@@ -311,7 +311,12 @@ Limits: no Groups; the only filter is `userName eq "x"`; PATCH handles `active`,
 
 ### Passkeys
 
-Passkeys need `--public-url`; its host name must match what the browser sees. They skip the two-factor prompt. Limits: ES256 only, no attestation.
+Passkeys need `--public-url`; its host name must match what the browser sees. They skip the two-factor prompt. 
+New passkeys use the first of ML-DSA-65, ML-DSA-44, ML-DSA-87 and ES256 that the browser and the authenticator support. ML-DSA is offered only when the server's `openssl` can check it (3.5 or later; both container images have it), and signing in with such a passkey needs that `openssl` too. ES256 needs no `openssl`.
+
+Chromium-based browsers can create ML-DSA passkeys with an authenticator that supports them. Firefox cannot yet, and falls back to ES256.
+
+Limits: no attestation, no EdDSA or RS256.
 
 ## HTTP API
 
@@ -646,7 +651,8 @@ Stored per project as `policy`. Defaults and validation are in `src/rrm/web/poli
 | Posting, webhooks, provisioning, SMTP, models | Mock services only |
 | Gerrit, Azure DevOps, Jira, Linear, Slack | Mock services only |
 | LDAP | Fake directory in tests; FreeIPA sign-in on a real enrolled client |
-| SCIM, passkeys | Scripted clients only |
+| SCIM | Scripted clients only |
+| Passkeys (ES256, ML-DSA) | Chrome with its virtual authenticator; no real security key |
 | Containers | Fedora 45 with podman, SELinux permissive |
 | Kubernetes manifest | Valid YAML; never applied to a cluster |
 | Helm chart | Never rendered with Helm |

@@ -147,7 +147,12 @@ def _first(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
 
 
-STEPS = (_first,)
+def _passkey_algorithms(conn: sqlite3.Connection) -> None:
+    conn.execute("ALTER TABLE passkeys ADD COLUMN alg TEXT NOT NULL DEFAULT 'ES256'")
+    conn.execute("ALTER TABLE passkeys ADD COLUMN pub TEXT NOT NULL DEFAULT ''")  # the ML-DSA key; x and y are the ES256 one
+
+
+STEPS = (_first, _passkey_algorithms)
 
 
 def upgrade(conn: sqlite3.Connection) -> None:
