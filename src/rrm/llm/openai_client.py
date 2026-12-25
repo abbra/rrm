@@ -7,6 +7,7 @@ import os
 import urllib.request
 from typing import Any
 
+from .. import urlguard
 from .base import LLMClient, LLMResponse, ToolCall
 
 
@@ -18,11 +19,13 @@ class OpenAIClient(LLMClient):
         api_key: str = "",
         base_url: str = "",
         timeout: int = 120,
+        private: bool = True,
     ) -> None:
         self.model_name = model
         self.api_key = api_key or os.environ.get("OPENAI_API_KEY", "")
         self.base_url = (base_url or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")).rstrip("/")
         self.timeout = timeout
+        self.private = private  # may the address be on a private network
 
     def chat(
         self,
@@ -59,7 +62,7 @@ class OpenAIClient(LLMClient):
             headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        with urlguard.urlopen(req, timeout=self.timeout, private=self.private) as resp:
             data = json.loads(resp.read().decode("utf-8"))
 
         msg = data["choices"][0]["message"]

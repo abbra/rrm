@@ -4624,6 +4624,53 @@ def test_project_admin_cannot_send_server_credentials_elsewhere(web: Harness) ->
     assert web.req("PUT", own, {"host": evil, "name": "Demo"})[0] == 200  # unchanged address
 
 
+def test_project_admin_uses_private_addresses_only_from_presets(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from rrm import urlguard
+    from rrm.web.worker import project_llm
+
+    p = make_project(web)
+    own, inside = f"/api/projects/{p['id']}", "http://10.0.0.5:8000/v1"
+    preset = {"name": "Internal", "llm": {"provider": "openai", "model": "m", "base_url": inside}, "policy": {}}
+    assert web.req("POST", "/api/presets", preset)[0] == 200
+    llm = lambda **kw: web.req("PUT", own, {"llm": kw})  # noqa: E731
+    private = lambda: project_llm(web.db.get_project(p["id"])).private  # noqa: E731
+    admin = web.cookie
+    _login_as(web, "lead", "viewer")
+    web.db.set_member(p["id"], "lead", "admin")
+    lead = web.cookie
+    for url in ("http://10.0.0.5:11434", "http://127.0.0.1:11434", "http://localhost:1", "http://[::ffff:10.0.0.5]/", "http://100.64.0.1/", "http://0.0.0.0/"):
+        assert llm(provider="ollama", base_url=url)[0] == 400, url
+    assert llm(provider="ollama", base_url="file:///etc/passwd")[0] == 400
+    # the preset's address needs no key and cannot be edited, but the model and the rest can
+    s, out = llm(provider="openai", model="m", base_url=inside)
+    assert s == 200 and out["llm"]["base_url_locked"] and private()
+    assert llm(model="other")[0] == 200 and private()
+    for url in (inside + "/admin", "http://10.0.0.6/v1", "https://8.8.8.8/v1"):
+        assert llm(base_url=url, api_key="own")[0] == 400, url
+    assert llm(provider="ollama")[0] == 400  # same address, another protocol
+    # an own public address is guarded at every request
+    s, out = llm(provider="ollama", base_url="https://8.8.8.8")
+    assert s == 200 and not out["llm"]["base_url_locked"] and not private()
+    client = project_llm(web.db.get_project(p["id"]))
+    client.base_url = "http://127.0.0.1:9"  # as if its name now resolved to this
+    with pytest.raises(urllib.error.URLError, match="private and loopback"):
+        client.chat([{"role": "user", "content": "x"}])
+    # a global admin saving other settings does not approve it; entering an address does
+    web.cookie = admin
+    assert web.req("PUT", own, {"name": "Demo 2"})[0] == 200 and not private()
+    assert llm(provider="ollama", base_url="http://10.0.0.7:11434")[0] == 200 and private()
+    web.cookie = lead
+    assert web.req("PUT", own, {"name": "Demo 3"})[0] == 200 and private()  # stays usable
+    assert llm(base_url="http://10.0.0.8:11434")[0] == 400
+    monkeypatch.setattr(urlguard, "_block_private", True)
+    urlguard.check("http://10.0.0.7:11434", private=True)
+    with pytest.raises(ValueError):
+        urlguard.check("http://169.254.169.254/", private=True)
+    monkeypatch.setattr(urlguard, "_block_private", False)
+    with pytest.raises(urllib.error.URLError, match="redirect refused"):  # a public server may not lead inside
+        urlguard._Redirects(False).redirect_request(urllib.request.Request("https://8.8.8.8/"), None, 302, "", {}, "http://10.0.0.5/")
+
+
 def test_member_sees_only_their_projects(web: Harness) -> None:
     mine = make_project(web)
     hidden = web.req("POST", "/api/projects", {"slug": "hidden", "name": "Hidden", "forge": "github", "repo": "acme/hidden"})[1]

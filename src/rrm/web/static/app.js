@@ -1353,9 +1353,13 @@ function presetBar(presets, c, editor) {
     const p = presets.find((x) => x.name === pick.value);
     note.textContent = p ? `${p.description ? `${p.description} ` : ''}${t('Fills the fields below; change anything before saving.')}` : '';
     if (!p) return;
-    c.provider.value = p.llm.provider; c.model.value = p.llm.model; c.baseUrl.value = p.llm.base_url;
+    const changed = (el) => el.dispatchEvent(new Event('change', { bubbles: true }));
+    c.provider.value = p.llm.provider; c.model.value = p.llm.model;
     editor.set(p.policy);
-    for (const el of [c.provider, c.model, c.baseUrl]) el.dispatchEvent(new Event('change', { bubbles: true }));
+    changed(c.provider); changed(c.model);
+    c.baseUrl.value = p.llm.base_url;  // last: changing the provider drops a locked address
+    c.baseUrl.readOnly = state.session.role !== 'admin' && !!p.llm.base_url;
+    changed(c.baseUrl);
   });
   const name = inp('text', '', { placeholder: 'Preset name', maxlength: 60 });
   const save = btn('Save as preset', async () => {
@@ -2031,6 +2035,8 @@ async function viewProject(id, page) {
   const rv = revealer();
   const { when_ } = rv;
   const llm = () => c.provider.value !== 'heuristic';
+  c.baseUrl.readOnly = state.session.role !== 'admin' && !!p.llm?.base_url_locked;
+  c.provider.addEventListener('change', () => { if (c.baseUrl.readOnly) { c.baseUrl.value = ''; c.baseUrl.readOnly = false; } });
   const source = forgeFields(c, p, !!p.tracker);
   const prs = prPlace(p, c, c.useApp, when_);
   policy.schedule.open = source.bugzilla();
@@ -2075,6 +2081,7 @@ async function viewProject(id, page) {
       field('Provider', c.provider, 'heuristic needs no model or key.'),
       when_(llm, h('div', { class: 'fields' },
         field('Model', c.model), field('Base URL', c.baseUrl, 'Override for self-hosted endpoints (e.g. Ollama).'),
+        when_(() => c.baseUrl.readOnly, h('p', { class: 'help' }, 'Set by a server administrator. To use another address, choose a preset or change the provider.')),
         when_(() => c.provider.value !== 'ollama', field(p.llm?.has_api_key ? 'API key (set)' : 'API key', c.apiKey)))),
       presetBar(presets, c, policy),
       h('h4', null, 'Lenses, second opinion and prices'),

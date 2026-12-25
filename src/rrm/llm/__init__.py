@@ -15,16 +15,17 @@ def create_llm_client(
     model: str = "",
     api_key: str = "",
     base_url: str = "",
+    private: bool = True,
 ) -> LLMClient:
     p = provider.strip().lower()
     if p == "heuristic":
         return HeuristicClient(model=model or "heuristic-v1")
     if p == "openai":
-        return OpenAIClient(model=model or "gpt-4o-mini", api_key=api_key, base_url=base_url)
+        return OpenAIClient(model=model or "gpt-4o-mini", api_key=api_key, base_url=base_url, private=private)
     if p == "anthropic":
-        return AnthropicClient(model=model or "claude-3-5-sonnet-latest", api_key=api_key, base_url=base_url or "https://api.anthropic.com/v1")
+        return AnthropicClient(model=model or "claude-3-5-sonnet-latest", api_key=api_key, base_url=base_url or "https://api.anthropic.com/v1", private=private)
     if p == "ollama":
-        return OllamaClient(model=model or "llama3.1", base_url=base_url)
+        return OllamaClient(model=model or "llama3.1", base_url=base_url, private=private)
     raise ValueError(f"Unsupported LLM provider: {provider!r} (expected openai|anthropic|ollama|heuristic)")
 
 

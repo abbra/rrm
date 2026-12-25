@@ -7,6 +7,7 @@ import os
 import urllib.request
 from typing import Any
 
+from .. import urlguard
 from .base import LLMClient, LLMResponse, ToolCall
 
 
@@ -19,12 +20,14 @@ class AnthropicClient(LLMClient):
         base_url: str = "https://api.anthropic.com/v1",
         max_tokens: int = 4096,
         timeout: int = 120,
+        private: bool = True,
     ) -> None:
         self.model_name = model
         self.api_key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
         self.base_url = base_url.rstrip("/")
         self.max_tokens = max_tokens
         self.timeout = timeout
+        self.private = private  # may the address be on a private network
 
     def chat(
         self,
@@ -99,7 +102,7 @@ class AnthropicClient(LLMClient):
             headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        with urlguard.urlopen(req, timeout=self.timeout, private=self.private) as resp:
             data = json.loads(resp.read().decode("utf-8"))
 
         text_parts: list[str] = []

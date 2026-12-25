@@ -211,7 +211,7 @@ class App:
         out.update(has_token=bool(p["token"]),
                    github_app={"app_id": app["app_id"], "installation_id": app["installation_id"]} if app else None, webhook_path=f"/hooks/{p['slug']}",
                    llm={"provider": llm["provider"], "model": llm["model"], "base_url": llm["base_url"],
-                        "has_api_key": bool(llm.get("api_key"))})
+                        "has_api_key": bool(llm.get("api_key")), "base_url_locked": bool(llm["base_url"]) and not llm.get("guarded")})
         if counts:
             out["counts"] = self.db.project_counts(p["id"])
         return out
@@ -1248,7 +1248,7 @@ class App:
             if c.user["role"] == "member":
                 self._check_member_reach(c, data, old)
         try:
-            new_id = self.db.save_project(data, pid)
+            new_id = self.db.save_project(data, pid, restricted=not _is_admin(c))
         except ValueError as exc:
             raise ApiError(400, str(exc)) from None
         p = self.db.get_project(new_id)
@@ -1338,7 +1338,8 @@ class App:
         if old["llm"].get("github_app") and not same_forge(old, str(forge).lower(), str(host).strip()) and not (app == {} or app and given(app, "private_key")):
             raise ApiError(403, "enter the GitHub App private key again, or remove the app, to change the server")
         provider, url = (str(llm.get(k, old["llm"][k])).strip() for k in ("provider", "base_url"))
-        if url and (provider, url) != (old["llm"]["provider"], old["llm"]["base_url"]) and provider in ("openai", "anthropic") and not given(llm, "api_key"):
+        preset = any((provider, url.rstrip("/")) == (p["llm"]["provider"], p["llm"]["base_url"].rstrip("/")) for p in self.db.list_presets())
+        if url and not preset and (provider, url) != (old["llm"]["provider"], old["llm"]["base_url"]) and provider in ("openai", "anthropic") and not given(llm, "api_key"):
             raise ApiError(403, "enter an API key for the new model address; only a global admin can change it without one")
 
     def _check_member_reach(self, c: "Request", data: dict[str, Any], old: dict[str, Any]) -> None:

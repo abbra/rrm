@@ -7,6 +7,7 @@ import os
 import urllib.request
 from typing import Any
 
+from .. import urlguard
 from .base import LLMClient, LLMResponse, ToolCall
 
 
@@ -17,10 +18,12 @@ class OllamaClient(LLMClient):
         *,
         base_url: str = "",
         timeout: int = 180,
+        private: bool = True,
     ) -> None:
         self.model_name = model
         self.base_url = (base_url or os.environ.get("OLLAMA_HOST", "http://localhost:11434")).rstrip("/")
         self.timeout = timeout
+        self.private = private  # may the address be on a private network
 
     def chat(
         self,
@@ -54,7 +57,7 @@ class OllamaClient(LLMClient):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        with urlguard.urlopen(req, timeout=self.timeout, private=self.private) as resp:
             data = json.loads(resp.read().decode("utf-8"))
 
         msg = data.get("message") or {}
