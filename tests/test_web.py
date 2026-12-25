@@ -2020,14 +2020,14 @@ def test_register_webhook_needs_public_url_and_token_then_reports_the_forge_resu
             calls.append((url, secret))
             return {"forge": "github", "id": 9, "created": True}
 
-    monkeypatch.setattr("rrm.web.server.project_adapter", lambda proj: Forge())
+    monkeypatch.setattr("rrm.web.api.projects.project_adapter", lambda proj: Forge())
     s, out = web.req("POST", f"/api/projects/{p['id']}/webhook")
     assert s == 200 and out["created"] is True
     assert calls == [("https://rrm.example/hooks/demo", p["webhook_secret"])] or calls[0][0].endswith(f"/hooks/{p['slug']}")
 
     def boom(proj):
         raise PermissionError("Resource not accessible")
-    monkeypatch.setattr("rrm.web.server.project_adapter", boom)
+    monkeypatch.setattr("rrm.web.api.projects.project_adapter", boom)
     s, out = web.req("POST", f"/api/projects/{p['id']}/webhook")
     assert s == 502 and "Resource not accessible" in out["error"]
 
