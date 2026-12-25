@@ -49,7 +49,7 @@ The *outbox* is what the UI calls the review queue. Nothing reaches a forge with
 | Intake | `intake.py`, `webhooks.py`, `mail.py`, `sarif.py`, `replies.py` |
 | Processing | `worker.py` (loop and schedule), `jobrun.py` (one run of a job), `review.py`, `issues.py` (the jobs), `triage.py`, `policy.py`, `budget.py`, `incremental.py`, `consensus.py`, `repoctx.py`, `hygiene.py`, `inline.py`, `routing.py`, `releasenotes.py` |
 | Views over state | `workflow.py`, `followups.py`, `needinfo.py`, `metrics.py` |
-| Accounts and sign-in | `accounts.py`, `oidc.py`, `ldapauth.py`, `scim.py`, `totp.py`, `webauthn.py`, `github_app.py` (forge credentials) |
+| Accounts and sign-in | `accounts.py`, `oidc.py`, `jws.py` (token signatures), `ldapauth.py`, `scim.py`, `totp.py`, `webauthn.py`, `github_app.py` (forge credentials) |
 | Outgoing | `publish.py` (approved items), `notify.py` |
 | Evaluation | `tuning.py`, `backtest.py`, `evaluate.py`, `evalreview.py` |
 | Command line | `client.py`, `provision.py` |
@@ -282,7 +282,8 @@ Register `<public-url>/api/oidc/callback` as the redirect URI. The first sign-in
 
 - `--oidc-default-role` (member) applies without a role map or match. A member sees only projects they are added to or invited to; use `viewer` to let every user read all projects. LDAP and SCIM have the same option and default. With a map, the role is set again at every sign-in and the highest match wins.
 - `--oidc-allowed-domain` limits the e-mail domain. Unverified addresses are refused.
-- It uses the code flow with PKCE, `state` and `nonce`. ID tokens must be signed with RS256; the signature, issuer, audience, expiry and nonce are checked.
+- It uses the code flow with PKCE, `state` and `nonce`. The signature, issuer, audience, expiry and nonce of the ID token are checked.
+- Accepted signatures: RS256/384/512, PS256/384/512, ES256/384/512, ES256K, Ed25519, Ed448 (also under the older name EdDSA) and ML-DSA-44/65/87 (`AKP` keys). Everything except RS* needs the `openssl` binary on the server, and ML-DSA needs OpenSSL 3.5 or later; both container images have it. Unsigned tokens and the shared-secret HS* algorithms are refused.
 - The issuer must be `https://`, except on localhost.
 - Two-factor prompts are left to the identity provider.
 
