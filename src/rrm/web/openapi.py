@@ -7,9 +7,10 @@ least role. The notable request bodies are documented in docs/WEB_DEVELOPER_GUID
 from __future__ import annotations
 
 import re
-from typing import Any, Callable
+from typing import Any
 
 from .. import __version__
+from .access import Route
 
 _GROUP = re.compile(r"\(([^)]*)\)")
 
@@ -26,10 +27,9 @@ def _param(segment_before: str, expr: str, taken: set[str]) -> tuple[str, dict[s
     return name, {"type": "string"}
 
 
-def build(routes: list[tuple[str, re.Pattern[str], Callable[..., Any], bool]],
-          required_role: Callable[[str, str], str], *, title: str = "RRM web API") -> dict[str, Any]:
+def build(routes: list[Route], *, title: str = "RRM web API") -> dict[str, Any]:
     paths: dict[str, dict[str, Any]] = {}
-    for method, pattern, fn, auth in routes:
+    for method, pattern, fn, role, _ in routes:
         raw = pattern.pattern[1:-1]  # strip ^ and $
         taken: set[str] = set()
         params: list[dict[str, Any]] = []
@@ -41,7 +41,6 @@ def build(routes: list[tuple[str, re.Pattern[str], Callable[..., Any], bool]],
             return "{" + name + "}"
 
         path = _GROUP.sub(repl, raw).replace("\\", "")
-        example = _GROUP.sub("1", raw).replace("\\", "") if params else path
         op: dict[str, Any] = {
             "summary": (getattr(fn, "__doc__", None) or "").strip().split("\n")[0] or getattr(fn, "__name__", "").replace("_", " ").strip("<>"),
             "responses": {"200": {"description": "OK"}, "default": {"description": "Error: {\"error\": message}"}},
@@ -50,10 +49,10 @@ def build(routes: list[tuple[str, re.Pattern[str], Callable[..., Any], bool]],
             op["summary"] = ""
         if params:
             op["parameters"] = params
-        if auth:
+        if role != "public":
             op["security"] = [{"cookie": []}, {"bearer": []}]
         if path.startswith("/api/"):
-            op["x-required-role"] = required_role(method, example) if auth else "none"
+            op["x-required-role"] = "none" if role == "public" else role
         paths.setdefault(path, {})[method.lower()] = op
     return {
         "openapi": "3.0.3",

@@ -44,7 +44,7 @@ The *outbox* is what the UI calls the review queue. Nothing reaches a forge with
 
 | Area | Files |
 |---|---|
-| Startup and HTTP | `serve.py`, `server.py` (routes, roles, handlers), `openapi.py`, `trace.py` (request ids) |
+| Startup and HTTP | `serve.py`, `server.py` (routes, handlers), `access.py` (roles and project access), `openapi.py`, `trace.py` (request ids) |
 | State | `db.py`, `schema.py`, `projects.py`, `typestate.py`, `outbox.py`, `jobs.py`, `secretbox.py`, `backup.py`, `rotate.py`, `erase.py` |
 | Intake | `intake.py`, `webhooks.py`, `mail.py`, `sarif.py`, `replies.py` |
 | Processing | `worker.py`, `triage.py`, `policy.py`, `budget.py`, `incremental.py`, `consensus.py`, `repoctx.py`, `hygiene.py`, `inline.py`, `routing.py`, `releasenotes.py` |
@@ -327,7 +327,8 @@ curl -H "Authorization: Bearer $RRM_TOKEN" https://rrm.example.org/api/outbox?st
 - With a session cookie instead, every write needs the header `X-Requested-With: rrm`.
 - `GET` needs viewer, `/api/outbox*` writes need approver, everything else needs admin. The audit log, channels and needinfo actions are for global admins, also for reading; the plain needinfo list is open to viewers.
 - A project role lifts the global one for that project, except for creating and deleting projects.
-- Everyone from viewer up can read all projects. A `member` reads only projects it has a role on: lists are filtered, and everything else is refused. A new endpoint that spans projects is closed to members until it filters with `_scope()` or `_visible()` and is listed in `App.MEMBER_LISTS`.
+- Everyone from viewer up can read all projects. A `member` reads only projects it has a role on: lists are filtered, and everything else is refused.
+- Each route states its least `role` and its `scope` where it is registered (`SCOPES` in `access.py`: how a project role can stand in for the global one). Without a scope, project roles do not count. A list that spans projects uses `scope="filtered"` and must filter with `visible_rows()`, `visible()` or `can()`. `tests/fixtures/route_access.txt` shows who gets through; a new route has to be added there.
 
 ### Review queue
 
