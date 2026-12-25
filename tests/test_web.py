@@ -2458,8 +2458,8 @@ def test_every_ui_language_covers_the_same_strings(tmp_path: Path) -> None:
     src = (static / "i18n.js").read_text()
     keys = {}
     for lang in ("de", "fr", "es"):
-        body = src.split(f"\n  {lang}: {{")[1].split("\n  },")[0]
-        keys[lang] = set(re.findall(r"'((?:[^'\\]|\\.)*)':", body))
+        body = src.split(f"\n  {lang}: new Map([")[1].split("\n  ]),")[0]
+        keys[lang] = set(re.findall(r"\['((?:[^'\\]|\\.)*)',", body))
     assert keys["de"] and keys["de"] == keys["fr"] == keys["es"]
 
 
@@ -2495,8 +2495,8 @@ def test_translations_keep_placeholders_and_cover_the_strings_used(tmp_path: Pat
         f"const {{ CATALOGS, tServer }} = await import({json.dumps((static / 'i18n.js').as_uri())});\n"
         "const holes = (s) => (s.match(/\\{\\w+\\}/g) || []).sort().join();\n"
         f"const c = CATALOGS['{lang}'];\n"
-        "console.log(JSON.stringify([Object.entries(c).filter(([k, v]) => holes(k) !== holes(v)).map(([k]) => k),\n"
-        f"  {json.dumps(sorted(used))}.filter((k) => !Object.hasOwn(c, k)), {json.dumps(sorted(sentences))}.filter((s) => tServer(s) === s)]));\n")
+        "console.log(JSON.stringify([[...c].filter(([k, v]) => holes(k) !== holes(v)).map(([k]) => k),\n"
+        f"  {json.dumps(sorted(used))}.filter((k) => !c.has(k)), {json.dumps(sorted(sentences))}.filter((s) => tServer(s) === s)]));\n")
     out = subprocess.run(["node", str(script)], capture_output=True, text=True, check=True).stdout
     assert json.loads(out) == [[], [], []]
 

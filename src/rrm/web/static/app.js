@@ -1797,7 +1797,7 @@ function projectWizard(teams, presets) {
     useApp: cbox(false),
     appId: inp('text', '', { inputmode: 'numeric' }),
     installId: inp('text', '', { inputmode: 'numeric' }),
-    appKey: h('textarea', { rows: 4, class: 'mono', autocomplete: 'off', spellcheck: 'false', placeholder: '-----BEGIN RSA PRIVATE KEY-----' }),
+    appKey: h('textarea', { rows: 4, class: 'mono', autocomplete: 'off', spellcheck: 'false', placeholder: 'Contents of the .pem file' }),
     reviewPrs: cbox(true), triage: cbox(true),
     askInfo: cbox(true), needinfo: cbox(true),
     remindDays: inp('number', '7', { min: '0', max: '3650' }), closeDays: inp('number', '7', { min: '0', max: '3650' }),
@@ -2025,7 +2025,7 @@ async function viewProject(id, page) {
     appId: inp('text', p.github_app?.app_id, { inputmode: 'numeric' }),
     installId: inp('text', p.github_app?.installation_id, { inputmode: 'numeric' }),
     appKey: h('textarea', { rows: 4, class: 'mono', autocomplete: 'off', spellcheck: 'false',
-      placeholder: p.github_app ? 'key set — leave empty to keep' : '-----BEGIN RSA PRIVATE KEY-----' }),
+      placeholder: p.github_app ? 'key set — leave empty to keep' : 'Contents of the .pem file' }),
     apiKey: inp('password', '', { autocomplete: 'new-password', placeholder: p.llm?.has_api_key ? 'key set — leave empty to keep' : 'API key (if required)' }),
   };
   const urlOut = h('code');
@@ -2801,11 +2801,11 @@ const KIND_INFO = {
   slack: { about: 'Posts a message to a Slack channel.', target: 'Incoming-webhook URL', place: 'https://hooks.slack.com/services/…', help: 'Create one under Slack → Apps → Incoming Webhooks.' },
   email: { about: 'Sends an e-mail. The server needs RRM_SMTP_HOST (and optionally _PORT, _FROM, _USER, _PASSWORD, _SECURITY) set.', target: 'Address(es)', place: 'ops@example.org, lead@example.org', help: 'Comma separated.' },
   webhook: { about: 'Sends signed JSON to any URL, for your own tooling.', target: 'URL', place: 'https://example.org/rrm-hook', help: 'Each POST carries X-RRM-Signature: sha256=<hmac of the body>.',
-    secret: 'Signing secret', secretHelp: 'At least 16 characters; the receiver uses it to verify the signature.', gen: true },
+    keyLabel: 'Signing secret', keyHelp: 'At least 16 characters; the receiver uses it to verify the signature.', gen: true },
   jira: { about: 'Opens a Jira task per event.', target: 'Project URL', place: 'https://example.atlassian.net/KEY', help: 'The site followed by the project key.',
-    secret: 'Email and API token', secretHelp: 'Written as email:api-token (Jira Cloud basic auth).' },
+    keyLabel: 'Email and API token', keyHelp: 'Written as email:api-token (Jira Cloud basic auth).' },
   linear: { about: 'Opens a Linear issue per event.', target: 'Team id', place: 'team id', help: 'The id of the team that receives the issues.',
-    secret: 'API key', secretHelp: 'A personal Linear API key.' },
+    keyLabel: 'API key', keyHelp: 'A personal Linear API key.' },
 };
 const EVENT_INFO = {
   outbox_pending: 'A result waits for a decision', published: 'A result was posted to the forge', publish_failed: 'Posting a result failed',
@@ -2829,7 +2829,7 @@ function channelWizard(d, projects) {
   const name = inp('text', '', { maxlength: '60' });
   name.addEventListener('input', () => { nameTouched = true; });
   const info = () => KIND_INFO[kind.value] || {};
-  const needsSecret = () => !!info().secret;
+  const needsSecret = () => !!info().keyLabel;
   const secretOk = () => !needsSecret() || (kind.value === 'webhook' ? secret.value.length >= 16 : secret.value.trim().length > 0);
   const steps = [
     { title: 'Kind', ok: () => true, body: [field('Where should notifications go?', kind), about] },
@@ -2852,8 +2852,8 @@ function channelWizard(d, projects) {
       targetLabel.textContent = t(i.target || 'Target');
       target.placeholder = t(i.place || '');
       targetHelp.textContent = t(i.help || '');
-      secretLabel.textContent = t(i.secret || '');
-      secretHelp.textContent = t(i.secretHelp || '');
+      secretLabel.textContent = t(i.keyLabel || '');
+      secretHelp.textContent = t(i.keyHelp || '');
       if (!nameTouched) name.value = `${kind.value} · ${proj.value ? projects.find((p) => String(p.id) === proj.value)?.slug : t('all projects')}`;
     },
     submit: async () => {
