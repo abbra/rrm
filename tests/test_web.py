@@ -4477,7 +4477,7 @@ def test_project_admin_uses_private_addresses_only_from_presets(web: Harness, mo
 
 @pytest.mark.parametrize("forge, repo", [("github", "a/b"), ("gitlab", "a/b"), ("forgejo", "a/b"), ("bitbucket", "a/b"), ("bugzilla", "P"), ("gerrit", "a/b"), ("azure", "a/b/c")])
 def test_forge_address_from_a_project_admin_stays_public(web: Harness, forge: str, repo: str) -> None:
-    from rrm.web.worker import fetch_issue_item, issue_view
+    from rrm.web.worker import issue_view
 
     hits: list[str] = []
 
@@ -4503,7 +4503,7 @@ def test_forge_address_from_a_project_admin_stays_public(web: Harness, forge: st
     assert web.db.get_project(p["id"])["tracker"]["guarded"]
 
     calls = {"fetch_submission": ("1", TopicClassifier()), "fetch_commits": ("1",), "fetch_ci": ("1",), "fetch_file": ("1", "f"), "list_open_prs": (1,),
-             "fetch_issues": (TopicClassifier(),), "close_issue": ("1",), "register_webhook": ("https://rrm.example/hooks/x", "secret-secret"),
+             "fetch_issues": (TopicClassifier(),), "fetch_issue": ("1", TopicClassifier()), "close_issue": ("1",), "register_webhook": ("https://rrm.example/hooks/x", "secret-secret"),
              "add_pr_labels": ("1", ["x"]), "request_reviewers": ("1", ["x"])}
 
     def reach() -> int:
@@ -4514,8 +4514,6 @@ def test_forge_address_from_a_project_admin_stays_public(web: Harness, forge: st
         for name, args in calls.items():
             with contextlib.suppress(Exception):
                 getattr(adapter, name)(*args)
-        with contextlib.suppress(Exception):
-            fetch_issue_item(adapter, view, "1", TopicClassifier())
         return len(hits)
 
     try:

@@ -44,6 +44,8 @@ def test_github_pr_and_issue_operations_end_to_end(mock: MockForge) -> None:
     assert [i.external_id for i in issues] == ["1"]  # PRs are filtered out of the issue list
     assert mock.requests[-1]["path"] == "/api/v3/repos/acme/demo/issues?state=open&per_page=5&page=1"
 
+    assert issues[0].url == "http://x/issues/1"  # the page, not the API address
+
     mock.requests.clear()
     assert gh.post_review_body("7", "LGTM?", "request_changes")["id"] == 11
     assert gh.post_issue_comment("1", "dup of #3")["id"] == 22
@@ -293,7 +295,7 @@ def test_bitbucket_retired_issue_api_is_a_clear_permanent_error(mock: MockForge)
     from rrm.forges import ForgeUnsupported
 
     bb = adapter("bitbucket", mock, "w/r")
-    for call in (lambda: bb.fetch_issues(TopicClassifier()), lambda: bb.post_issue_comment("1", "x"), lambda: bb.close_issue("1")):
+    for call in (lambda: bb.fetch_issues(TopicClassifier()), lambda: bb.fetch_issue("1", TopicClassifier()), lambda: bb.post_issue_comment("1", "x"), lambda: bb.close_issue("1")):
         mock.failures.append((410, {}))
         with pytest.raises(ForgeUnsupported, match="retired its issue API"):
             call()
@@ -635,3 +637,31 @@ def test_bugzilla_lists_reads_comments_labels_and_closes_bugs(mock: MockForge) -
     with pytest.raises(Exception, match="no pull requests"):
         bz.fetch_submission("1", TopicClassifier())
     assert bz.list_open_prs() == []
+
+
+@pytest.mark.parametrize("forge, path, raw, status", [
+    ("github", "/api/v3/repos/g/p/issues/5", {"number": 5, "url": "http://api/5", "html_url": "http://x/5", "body": "b", "user": {"login": "amy"},
+                                            "labels": [{"name": "bug"}], "state": "closed", "comments": 3}, "closed"),
+    ("gitlab", "/api/v4/projects/g%2Fp/issues/5", {"iid": 5, "id": 900, "web_url": "http://x/5", "description": "b", "author": {"username": "amy"},
+                                                 "labels": ["bug"], "state": "closed"}, "closed"),
+    ("forgejo", "/api/v1/repos/g/p/issues/5", {"number": 5, "html_url": "http://x/5", "body": "b", "user": {"login": "amy"},
+                                             "labels": [{"name": "bug"}], "state": "open"}, "open"),
+])
+def test_one_issue_is_fetched_in_the_common_form(mock: MockForge, forge: str, path: str, raw: dict, status: str) -> None:
+    mock.responses[("GET", path)] = {"title": "Crash", "created_at": "2026-01-01T00:00:00Z", **raw}
+    got = adapter(forge, mock, "g/p").fetch_issue("5", TopicClassifier())
+    assert (got.external_id, got.title, got.author, got.status, got.url, got.body, got.labels) == ("5", "Crash", "amy", status, "http://x/5", "b", ["bug"])
+
+
+def test_an_issue_of_a_deleted_github_account_has_no_author() -> None:
+    from rrm.forges import GitHubForgeAdapter
+
+    assert GitHubForgeAdapter.issue_item({"number": 1, "user": None}, TopicClassifier()).author == ""
+
+
+def test_review_only_forges_say_they_have_no_issues() -> None:
+    from rrm.forges import ForgeUnsupported
+
+    for forge in ("gerrit", "azure"):
+        with pytest.raises(ForgeUnsupported, match="has no issues"):
+            create_forge_adapter(forge, repo="a/b/c", host="https://x.example").fetch_issue("1", TopicClassifier())

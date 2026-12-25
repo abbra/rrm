@@ -221,6 +221,15 @@ class ForgeAdapter:
     def fetch_issues(self, classifier: TopicClassifier, *, state: str = "all", limit: int = 50) -> list[ForumItem]:
         raise NotImplementedError
 
+    @staticmethod
+    def issue_item(it: dict[str, Any], classifier: TopicClassifier) -> ForumItem:
+        """An issue as the forge's API returns it, in our form."""
+        raise NotImplementedError
+
+    def fetch_issue(self, issue_id: str, classifier: TopicClassifier) -> ForumItem:
+        """One issue, over REST."""
+        return self.issue_item(self._json(self._issue_api(issue_id), self._api_headers()), classifier)
+
     def post_review(self, pr_id: str, record: ReviewRecord) -> dict[str, Any]:
         return self.post_review_body(pr_id, format_review_markdown(record), record.verdict)
 
@@ -432,44 +441,43 @@ class GitHubForgeAdapter(ForgeAdapter):
                 keep=lambda i: "pull_request" not in i,  # the issues endpoint also lists PRs
             )
 
-        items: list[ForumItem] = []
-        for it in issues:
-            labels = [
-                (lbl["name"] if isinstance(lbl, dict) else str(lbl))
-                for lbl in (it.get("labels") or [])
-            ]
-            author_obj = it.get("author") or it.get("user") or {}
-            author = str(author_obj.get("login") if isinstance(author_obj, dict) else author_obj)
-            posts = [
-                ForumPost(
-                    post_id=str(c.get("id", idx)),
-                    author=str((c.get("author") or {}).get("login") if isinstance(c.get("author"), dict) else ""),
-                    created_at=str(c.get("createdAt") or c.get("created_at") or ""),
-                    body=str(c.get("body") or ""),
-                )
-                # gh CLI gives a list; the REST API gives only a count (comments are not fetched in either case)
-                for idx, c in enumerate(it["comments"] if isinstance(it.get("comments"), list) else [])
-                if isinstance(c, dict)
-            ]
-            title = str(it.get("title") or "")
-            body = str(it.get("body") or "")
-            items.append(
-                ForumItem(
-                    source_kind="github_issue",
-                    external_id=str(it.get("number") or it.get("id")),
-                    title=title,
-                    author=author,
-                    status=str(it.get("state") or "open").lower(),
-                    created_at=str(it.get("createdAt") or it.get("created_at") or _now_iso()),
-                    updated_at=str(it.get("updatedAt") or it.get("updated_at") or it.get("createdAt") or _now_iso()),
-                    url=str(it.get("url") or it.get("html_url") or ""),
-                    body=body,
-                    labels=labels,
-                    topics=classifier.classify(text="\n".join([title, body] + [p.body for p in posts]), labels=labels),
-                    posts=posts,
-                )
+        return [self.issue_item(it, classifier) for it in issues]
+
+    @staticmethod
+    def issue_item(it: dict[str, Any], classifier: TopicClassifier) -> ForumItem:
+        labels = [
+            (lbl["name"] if isinstance(lbl, dict) else str(lbl))
+            for lbl in (it.get("labels") or [])
+        ]
+        author_obj = it.get("author") or it.get("user") or {}
+        author = str(author_obj.get("login") or "" if isinstance(author_obj, dict) else author_obj)
+        posts = [
+            ForumPost(
+                post_id=str(c.get("id", idx)),
+                author=str((c.get("author") or {}).get("login") if isinstance(c.get("author"), dict) else ""),
+                created_at=str(c.get("createdAt") or c.get("created_at") or ""),
+                body=str(c.get("body") or ""),
             )
-        return items
+            # gh CLI gives a list; the REST API gives only a count (comments are not fetched in either case)
+            for idx, c in enumerate(it["comments"] if isinstance(it.get("comments"), list) else [])
+            if isinstance(c, dict)
+        ]
+        title = str(it.get("title") or "")
+        body = str(it.get("body") or "")
+        return ForumItem(
+            source_kind="github_issue",
+            external_id=str(it.get("number") or it.get("id")),
+            title=title,
+            author=author,
+            status=str(it.get("state") or "open").lower(),
+            created_at=str(it.get("createdAt") or it.get("created_at") or _now_iso()),
+            updated_at=str(it.get("updatedAt") or it.get("updated_at") or it.get("createdAt") or _now_iso()),
+            url=str(it.get("html_url") or it.get("url") or ""),  # over REST, `url` is the API address
+            body=body,
+            labels=labels,
+            topics=classifier.classify(text="\n".join([title, body] + [p.body for p in posts]), labels=labels),
+            posts=posts,
+        )
 
     def post_review_body(self, pr_id: str, body: str, verdict: str = "comment") -> dict[str, Any]:
         if self._has_cli():
@@ -664,28 +672,27 @@ class GitLabForgeAdapter(ForgeAdapter):
                 self._api_headers(), limit, per_page,
             )
 
-        items: list[ForumItem] = []
-        for it in issues:
-            author = it.get("author") or {}
-            labels = [str(l) for l in (it.get("labels") or [])]
-            title = str(it.get("title") or "")
-            body = str(it.get("description") or "")
-            items.append(
-                ForumItem(
-                    source_kind="gitlab_issue",
-                    external_id=str(it.get("iid") or it.get("id")),
-                    title=title,
-                    author=str(author.get("username") or author.get("name") or ""),
-                    status=str(it.get("state") or "opened").lower(),
-                    created_at=str(it.get("created_at") or _now_iso()),
-                    updated_at=str(it.get("updated_at") or it.get("created_at") or _now_iso()),
-                    url=str(it.get("web_url") or ""),
-                    body=body,
-                    labels=labels,
-                    topics=classifier.classify(text=f"{title}\n{body}", labels=labels),
-                )
-            )
-        return items
+        return [self.issue_item(it, classifier) for it in issues]
+
+    @staticmethod
+    def issue_item(it: dict[str, Any], classifier: TopicClassifier) -> ForumItem:
+        author = it.get("author") or {}
+        labels = [str(l) for l in (it.get("labels") or [])]
+        title = str(it.get("title") or "")
+        body = str(it.get("description") or "")
+        return ForumItem(
+            source_kind="gitlab_issue",
+            external_id=str(it.get("iid") or it.get("id")),
+            title=title,
+            author=str(author.get("username") or author.get("name") or ""),
+            status=str(it.get("state") or "opened").lower(),
+            created_at=str(it.get("created_at") or _now_iso()),
+            updated_at=str(it.get("updated_at") or it.get("created_at") or _now_iso()),
+            url=str(it.get("web_url") or ""),
+            body=body,
+            labels=labels,
+            topics=classifier.classify(text=f"{title}\n{body}", labels=labels),
+        )
 
     def post_review_body(self, pr_id: str, body: str, verdict: str = "comment") -> dict[str, Any]:
         if self._has_cli():
@@ -947,28 +954,27 @@ class ForgejoForgeAdapter(ForgeAdapter):
             lambda n: f"{self._api_base()}/repos/{self.repo}/issues?type=issues&state={state}&limit={per_page}&page={n}",
             self._api_headers(), limit, per_page,
         )
-        out_items: list[ForumItem] = []
-        for it in issues:
-            user = it.get("user") or {}
-            labels = [str(l["name"]) for l in (it.get("labels") or []) if isinstance(l, dict)]
-            title = str(it.get("title") or "")
-            body = str(it.get("body") or "")
-            out_items.append(
-                ForumItem(
-                    source_kind="forgejo_issue",
-                    external_id=str(it.get("number") or it.get("id")),
-                    title=title,
-                    author=str(user.get("login") or user.get("username") or ""),
-                    status=str(it.get("state") or "open").lower(),
-                    created_at=str(it.get("created_at") or _now_iso()),
-                    updated_at=str(it.get("updated_at") or it.get("created_at") or _now_iso()),
-                    url=str(it.get("html_url") or ""),
-                    body=body,
-                    labels=labels,
-                    topics=classifier.classify(text=f"{title}\n{body}", labels=labels),
-                )
-            )
-        return out_items
+        return [self.issue_item(it, classifier) for it in issues]
+
+    @staticmethod
+    def issue_item(it: dict[str, Any], classifier: TopicClassifier) -> ForumItem:
+        user = it.get("user") or {}
+        labels = [str(l["name"]) for l in (it.get("labels") or []) if isinstance(l, dict)]
+        title = str(it.get("title") or "")
+        body = str(it.get("body") or "")
+        return ForumItem(
+            source_kind="forgejo_issue",
+            external_id=str(it.get("number") or it.get("id")),
+            title=title,
+            author=str(user.get("login") or user.get("username") or ""),
+            status=str(it.get("state") or "open").lower(),
+            created_at=str(it.get("created_at") or _now_iso()),
+            updated_at=str(it.get("updated_at") or it.get("created_at") or _now_iso()),
+            url=str(it.get("html_url") or ""),
+            body=body,
+            labels=labels,
+            topics=classifier.classify(text=f"{title}\n{body}", labels=labels),
+        )
 
     def post_review_body(self, pr_id: str, body: str, verdict: str = "comment") -> dict[str, Any]:
         if self._has_cli() and not (self.token and self.repo):
@@ -1128,6 +1134,8 @@ class BitbucketForgeAdapter(ForgeAdapter):
             self._api_headers(), limit, per_page, unwrap="values",
         )
         return [self.issue_item(it, classifier) for it in raw]
+
+    fetch_issue = bitbucket_issues_gone(ForgeAdapter.fetch_issue)
 
     @staticmethod
     def issue_item(it: dict[str, Any], classifier: TopicClassifier) -> ForumItem:
@@ -1435,6 +1443,9 @@ class _ReviewOnlyAdapter(ForgeAdapter):
 
     def fetch_issues(self, classifier: TopicClassifier, *, state: str = "all", limit: int = 50) -> list[ForumItem]:
         raise ForgeUnsupported(f"{self.forge_name} is supported for reviews only; there is no issue tracker to sync")
+
+    def fetch_issue(self, issue_id: str, classifier: TopicClassifier) -> ForumItem:
+        raise ForgeUnsupported(f"{self.forge_name} has no issues")
 
     def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
         raise ForgeUnsupported(f"{self.forge_name} has no issues")
