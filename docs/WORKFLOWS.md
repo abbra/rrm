@@ -48,7 +48,7 @@ Each row names where it lives. Tick all that apply; state in the commit message 
 - [ ] Retention: only terminal rows are deleted; the workflow's open rows are never cleaned up.
 
 ### 3. API
-- [ ] Read endpoint for the dashboard (`GET /api/<workflow>`), registered in `server.py`; with its `role` and, if project roles count, its `scope` (`access.py`). Mutations need the CSRF header and a role of approver or admin.
+- [ ] Read endpoint for the dashboard (`GET /api/<workflow>`), registered in the module of its area in `api/`, with its `role` and, if project roles count, its `scope` (`access.py`). Mutations need the CSRF header and a role of approver or admin.
 - [ ] Listed in the OpenAPI document if the existing endpoints in that area are.
 - [ ] Bounded responses (cap, with a `total`).
 

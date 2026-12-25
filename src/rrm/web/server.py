@@ -23,9 +23,10 @@ from urllib.parse import parse_qs, unquote
 
 from .. import urlguard
 from ..storage.sync import StoreBundle
-from .http import COOKIE, ApiError, Handler, Redirect, Request, Status, Stream, Text, csv_text, integer
+from .api.overview import Overview
+from .http import COOKIE, ApiError, Handler, Redirect, Request, Status, Text, csv_text, integer
 from .access import Route, can, is_admin, visible, visible_rows
-from . import accounts, jobs, mail, needinfo, openapi, outbox, releasenotes, sarif, typestate, workflow
+from . import accounts, jobs, mail, needinfo, outbox, releasenotes, sarif, typestate
 from ..forges import BugzillaForgeAdapter, ForgeUnsupported, format_review_markdown
 from ..models import ReviewFinding, ReviewRecord
 from ..topics import TopicClassifier
@@ -36,7 +37,7 @@ from . import scim
 from .ldapauth import LDAP, LDAPDenied, LDAPError
 from .oidc import OIDC, OIDCError, STATE_TTL
 from .intake import handle_mail, handle_webhook, replay_webhook
-from .metrics import CONTENT_TYPE, WebhookCounters, render as render_metrics
+from .metrics import WebhookCounters
 from .webhooks import WebhookError, delivery_meta, replay_headers
 from .notify import EVENTS, KINDS, validate_target
 from .erase import erase_in_memory, erase_in_web
@@ -64,6 +65,9 @@ def _search(text: str, columns: tuple[str, ...]) -> tuple[list[str], list[Any]]:
     return ["(" + " OR ".join(f"{col} LIKE ? ESCAPE '\\'" for col in columns) + ")"], [like] * len(columns)
 
 
+AREAS = (Overview,)
+
+
 class App:
     def __init__(self, db: WebDB, root: Path, *, public_url: str = "", secure_cookies: bool = False,
                  worker: Worker | None = None, metrics_token: str = "", trusted_proxies: tuple[str, ...] = (),
@@ -76,12 +80,14 @@ class App:
         self.db, self.root, self.public_url = db, Path(root), public_url.rstrip("/")
         self.secure_cookies, self.worker = secure_cookies, worker
         self.metrics_token, self.webhook_counts = metrics_token, WebhookCounters()
-        self.closing, self._streams, self._streams_lock = threading.Event(), 0, threading.Lock()
+        self.closing = threading.Event()
         self.setup_token = secrets.token_urlsafe(16) if db.user_count() == 0 else ""
         self._failures: dict[str, list[float]] = {}
         self._lock = threading.Lock()
         self.routes: list[Route] = []
         self._register()
+        for area in AREAS:
+            area(self).register(self.route)
 
     # ---- helpers --------------------------------------------------------------------
     def route(self, method: str, pattern: str, fn: Callable[..., Any], *, role: str, scope: str = "global") -> None:
@@ -155,10 +161,6 @@ class App:
     # ---- routes ---------------------------------------------------------------------
     def _register(self) -> None:
         r = self.route
-        r("GET", "/healthz", lambda c: {"ok": True}, role="public")
-        r("GET", "/metrics", self.metrics, role="public")
-        r("GET", "/api/openapi.json", lambda c: openapi.build(self.routes), role="public")
-        r("GET", "/api/stream", self.stream, role="viewer", scope="filtered")
         r("GET", "/api/session", self.session, role="public")
         r("POST", "/api/setup", self.setup, role="public")
         for method, handler in (("GET", self.scim_list), ("POST", self.scim_create)):
@@ -170,8 +172,6 @@ class App:
         r("GET", "/api/oidc/callback", self.oidc_callback, role="public")
         r("POST", "/api/login", self.login, role="public")
         r("POST", "/api/logout", self.logout, role="member")
-        r("GET", "/api/dashboard", self.dashboard, role="viewer", scope="filtered")
-        r("GET", "/api/workflow", lambda c: workflow.build(self.db, c.user), role="viewer", scope="filtered")
         r("GET", "/api/needinfo", self.needinfo_list, role="viewer", scope="filtered")
         r("GET", "/api/needinfo/export", self.needinfo_export, role="admin")
         r("POST", "/api/needinfo/remind", self.needinfo_remind, role="admin")
@@ -249,9 +249,6 @@ class App:
         r("GET", "/api/events", self.events_list, role="viewer", scope="filtered")
         r("GET", "/api/deliveries", self.deliveries_list, role="viewer", scope="filtered")
         r("POST", r"/api/deliveries/(\d+)/redeliver", self.redeliver, role="admin")
-        r("GET", "/api/stats/feedback", self.feedback_stats, role="viewer", scope="filtered")
-        r("GET", "/api/stats/trends", self.trends, role="viewer", scope="filtered")
-        r("GET", "/api/stats/process", self.process_stats, role="viewer", scope="filtered")
         r("GET", "/api/channels", lambda c: {"items": [self._channel_public(x) for x in self.db.list_channels()],
                                              "events": list(EVENTS), "kinds": list(KINDS)}, role="admin")
         r("POST", "/api/channels", self.channel_save, role="admin")
@@ -295,20 +292,6 @@ class App:
         r("POST", "/integrations/slack", self.slack_action, role="public")
         r("POST", r"/hooks/([a-z0-9-]+)/mail", lambda c, slug: self.webhook(c, slug, handle_mail), role="public")
 
-    MAX_STREAMS = 64
-
-    def stream(self, c: Request) -> Stream:
-        with self._streams_lock:
-            if self._streams >= self.MAX_STREAMS:
-                raise ApiError(503, "too many live-update connections")
-            self._streams += 1
-
-        def release() -> None:
-            with self._streams_lock:
-                self._streams -= 1
-
-        return Stream(self.db, self.closing, release)
-
     # ---- SCIM: provisioning by an identity provider, authenticated by one static bearer token ----
     def _scim(self, c: Request, fn: Any) -> Any:
         supplied = c.headers.get("Authorization", "").removeprefix("Bearer ")
@@ -342,15 +325,6 @@ class App:
 
     def scim_delete(self, c: Request, uid: str) -> Any:
         return self._scim(c, lambda: (self.scim.delete(uid), Status(204, None))[1])
-
-    def metrics(self, c: Request) -> Text:
-        # Disabled (404) unless a token is configured: the numbers and project slugs are not public.
-        if not self.metrics_token:
-            raise ApiError(404, "not found")
-        supplied = c.headers.get("Authorization", "").removeprefix("Bearer ")
-        if not hmac.compare_digest(supplied.encode(), self.metrics_token.encode()):
-            raise ApiError(401, "metrics token required")
-        return Text(render_metrics(self.db, self.webhook_counts, self.worker.timings if self.worker else None), CONTENT_TYPE)
 
     # ---- auth -----------------------------------------------------------------------
     def session(self, c: Request) -> dict[str, Any]:
@@ -750,78 +724,6 @@ class App:
             raise ApiError(409, "no worker running")
         err = self.worker.notifier.deliver(ch, "test", "RRM test notification", f"Sent by {c.user['username']}.", {"event": "test"})
         return {"ok": not err, "error": err}
-
-    def trends(self, c: Request) -> dict[str, Any]:
-        """Per UTC day for the last `days` (default 30, max 365): webhooks received, results produced, published, dropped, failed jobs."""
-        days = integer(c.query.get("days"), 30, 1, 365)
-        pid = integer(c.query["project_id"], 0) if c.query.get("project_id") else None
-        today = datetime.now(timezone.utc).date()
-        span = [(today - timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
-        series = {k: dict.fromkeys(span, 0) for k in ("events", "reviews", "triage", "published", "dropped", "jobs_failed")}
-        queries = {
-            "events": ("events", "received_at", ""), "reviews": ("outbox", "created_at", "kind='pr_review'"),
-            "triage": ("outbox", "created_at", "kind='issue_triage'"), "published": ("outbox", "published_at", "status='published'"),
-            "dropped": ("outbox", "decided_at", "status='dropped'"), "jobs_failed": ("jobs", "finished_at", "status='failed'")}
-        for key, (table, col, cond) in queries.items():
-            where = [f"substr({col},1,10) >= ?", visible_rows(c)] + ([cond] if cond else []) + (["project_id = ?"] if pid else [])
-            for r in self.db.q(f"SELECT substr({col},1,10) AS day, COUNT(*) AS n FROM {table} WHERE {' AND '.join(where)} GROUP BY day",
-                               [span[0], *([pid] if pid else [])]):
-                if r["day"] in series[key]:
-                    series[key][r["day"]] = r["n"]
-        return {"days": span, "series": {k: [v[d] for d in span] for k, v in series.items()}}
-
-    def process_stats(self, c: Request) -> dict[str, Any]:
-        """Per project over the last `days`: hours from result to decision (median, 90th percentile), decision to publish, backlog age, SLA breaches."""
-        days = integer(c.query.get("days"), 30, 1, 365)
-        since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - days * 86400))
-        now = datetime.now(timezone.utc)
-        hrs = lambda a, b: (datetime.fromisoformat(b) - datetime.fromisoformat(a)).total_seconds() / 3600  # noqa: E731
-
-        def pick(xs: list[float], q: float) -> float | None:
-            return round(sorted(xs)[min(len(xs) - 1, int(q * len(xs)))], 2) if xs else None
-
-        out = []
-        for p in self.db.list_projects():
-            if not can(c, p["id"], "viewer"):
-                continue
-            rows = self.db.q("SELECT created_at, decided_at, published_at, status, auto, json_extract(detail_json, '$.sla_alerted') AS alerted "
-                             "FROM outbox WHERE project_id = ? AND created_at >= ?", (p["id"], since))
-            made = [hrs(r["created_at"], r["decided_at"]) for r in rows if r["decided_at"] and not r["auto"]]
-            publish = [hrs(r["decided_at"], r["published_at"]) for r in rows if r["decided_at"] and r["published_at"]]
-            pending = [hrs(r["created_at"], now.isoformat()) for r in rows if r["status"] == "pending"]
-            out.append({"project": p["slug"], "decided": len(made), "decision_p50": pick(made, 0.5), "decision_p90": pick(made, 0.9),
-                        "publish_p50": pick(publish, 0.5), "pending": len(pending), "oldest_pending": round(max(pending), 2) if pending else None,
-                        "sla_hours": p["policy"]["sla_hours"], "breaches": sum(1 for r in rows if r["alerted"])})
-        return {"days": days, "projects": out}
-
-    def feedback_stats(self, c: Request) -> dict[str, Any]:
-        """How admins treat generated results: kept as-is, edited first, or dropped; per project and verdict."""
-        def rows(by: str) -> list[dict[str, Any]]:
-            return self.db.q(
-                f"SELECT {by} AS key, COUNT(*) AS total, "
-                "SUM(status IN ('approved','publishing','published','failed') AND auto = 0) AS approved, "
-                "SUM(status = 'dropped') AS dropped, SUM(auto = 1) AS auto, "
-                "SUM(edited = 1 AND status != 'dropped') AS edited, SUM(status = 'pending') AS pending "
-                f"FROM outbox x WHERE {visible_rows(c)} GROUP BY {by} ORDER BY total DESC")
-        return {"projects": [{**r, "project": (self.db.get_project(r["key"]) or {}).get("slug", "")} for r in rows("project_id")],
-                "verdicts": rows("CASE WHEN verdict = '' THEN kind ELSE verdict END")}
-
-    def dashboard(self, c: Request) -> dict[str, Any]:
-        n = lambda sql, *a: self.db.q(sql, a)[0]["n"]  # noqa: E731
-        since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 7 * 86400))
-        seen = visible_rows(c)
-        return {
-            "projects": n(f"SELECT COUNT(*) n FROM projects WHERE {visible_rows(c, 'id')}"),
-            "mine": n(f"SELECT COUNT(*) n FROM outbox WHERE status='pending' AND assignee=? AND {seen}", c.user["username"]),
-            "outbox_pending": n(f"SELECT COUNT(*) n FROM outbox WHERE status='pending' AND {seen}"),
-            "outbox_failed": n(f"SELECT COUNT(*) n FROM outbox WHERE status='failed' AND {seen}"),
-            "jobs_queued": n(f"SELECT COUNT(*) n FROM jobs WHERE status IN ('queued','running') AND {seen}"),
-            "jobs_failed": n(f"SELECT COUNT(*) n FROM jobs WHERE status='failed' AND {seen}"),
-            "published_7d": n(f"SELECT COUNT(*) n FROM outbox WHERE status='published' AND COALESCE(NULLIF(published_at,''), decided_at) >= ? AND {seen}", since),
-            "recent_events": self.db.q(
-                "SELECT x.*, (SELECT slug FROM projects WHERE id = x.project_id) AS project_slug "
-                f"FROM events x WHERE {seen} ORDER BY x.id DESC LIMIT 10"),
-        }
 
     def _page(self, table: str, where: list[str], params: list[Any], c: Request, select: str, order: str) -> dict[str, Any]:
         clause = (" WHERE " + " AND ".join(where)) if where else ""
@@ -2091,5 +1993,3 @@ def make_server(app: App, host: str = "127.0.0.1", port: int = 8080, *, tls: tup
         ctx.load_cert_chain(*tls)
         srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
     return srv
-
-
