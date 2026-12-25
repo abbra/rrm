@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from .. import needinfo, outbox, typestate
+from .. import followups, needinfo, outbox, typestate
 from ..access import visible
 from ..http import ApiError, Request, Text, csv_text
 from .base import EXPORT_MAX, Area
@@ -42,7 +42,7 @@ class Needinfo(Area):
         queued = skipped = 0
         for i in items[:200]:
             project = self.db.get_project(i["project_id"])
-            oid = self.app.worker.remind_now(project, i["ref"], c.user["username"]) if project else None
+            oid = followups.remind_now(self.db, project, i["ref"], c.user["username"]) if project else None
             if oid is None:
                 skipped += 1
                 continue
@@ -60,7 +60,7 @@ class Needinfo(Area):
         queued = skipped = 0
         for i in items[:200]:
             project = self.db.get_project(i["project_id"])
-            oid = self.app.worker.close_now(project, i["ref"], c.user["username"]) if project else None
+            oid = followups.close_now(self.db, project, i["ref"], c.user["username"]) if project else None
             if oid is None:
                 skipped += 1
                 continue
@@ -166,7 +166,7 @@ class Needinfo(Area):
         done = skipped = 0
         for i in items[:200]:
             project = self.db.get_project(i["project_id"])
-            ok = bool(project) and self.app.worker.snooze(project, i["ref"], days, c.user["username"])
+            ok = bool(project) and followups.snooze(self.db, project, i["ref"], days, c.user["username"])
             done += ok
             skipped += not ok
         return {"updated": done, "skipped": skipped}
@@ -184,7 +184,7 @@ class Needinfo(Area):
         done = skipped = 0
         for i in items[:200]:
             project = self.db.get_project(i["project_id"])
-            ok = bool(project) and self.app.worker.set_remind_message(project, i["ref"], message.strip(), c.user["username"])
+            ok = bool(project) and followups.set_remind_message(self.db, project, i["ref"], message.strip(), c.user["username"])
             done += ok
             skipped += not ok
         return {"updated": done, "skipped": skipped}
@@ -204,7 +204,7 @@ class Needinfo(Area):
         for i in items[:200]:
             project = self.db.get_project(i["project_id"])
             try:
-                ok = bool(project) and self.app.worker.reassign_now(project, i["ref"], who, c.user["username"])
+                ok = bool(project) and followups.reassign_now(self.db, project, i["ref"], who, c.user["username"])
             except Exception as exc:  # the tracker refused (unknown login, no permission): report it, keep going
                 errors.append(f"#{i['ref']}: {type(exc).__name__}: {exc}")
                 continue

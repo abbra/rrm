@@ -162,6 +162,13 @@ def add(db: WebDB, *args: Any, **kwargs: Any) -> Pending:
     return Pending(db, db.get_outbox(db.add_outbox(*args, **kwargs)))  # type: ignore[arg-type]
 
 
+def least_loaded(db: WebDB, users: list[str]) -> str:
+    """The listed user with the fewest pending items; ties go to the first listed. Unknown or inactive users are skipped."""
+    load = {u: db.one("SELECT COUNT(*) AS n FROM outbox WHERE assignee=? AND status='pending'", (u,))["n"]  # type: ignore[index]
+            for u in users if db.one("SELECT 1 FROM users WHERE username=? AND active=1", (u,))}
+    return min(load, key=lambda u: load[u]) if load else ""
+
+
 def supersede(db: WebDB, project_id: int, kind: str, ref: str) -> None:
     """A newer result replaces the undecided ones for the same target."""
     with db.tx():
