@@ -77,10 +77,10 @@ def _retry_delay(err: urllib.error.HTTPError, method: str, attempt: int) -> floa
     return delay if delay <= MAX_WAIT else None
 
 
-def _urlopen_retry(req: urllib.request.Request) -> bytes:
+def _urlopen_retry(req: urllib.request.Request, private: bool | None = None) -> bytes:
     for attempt in range(MAX_ATTEMPTS):
         try:
-            with urlguard.urlopen(req, timeout=30) as resp:
+            with urlguard.urlopen(req, timeout=30, private=private) as resp:
                 return resp.read()
         except urllib.error.HTTPError as err:
             delay = _retry_delay(err, req.get_method(), attempt) if attempt < MAX_ATTEMPTS - 1 else None
@@ -90,14 +90,15 @@ def _urlopen_retry(req: urllib.request.Request) -> bytes:
     raise AssertionError("unreachable")
 
 
-def _http_json(url: str, headers: dict[str, str], *, method: str = "GET", payload: dict[str, Any] | None = None) -> Any:
+def _http_json(url: str, headers: dict[str, str], *, method: str = "GET", payload: dict[str, Any] | None = None,
+               private: bool | None = None) -> Any:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    return json.loads(_urlopen_retry(req).decode("utf-8"))
+    return json.loads(_urlopen_retry(req, private).decode("utf-8"))
 
 
 def _http_paged(url_for_page: Any, headers: dict[str, str], limit: int, per_page: int, keep: Any = None,
-                unwrap: str = "") -> list[Any]:
+                unwrap: str = "", private: bool | None = None) -> list[Any]:
     """Fetch page 1, 2, ... until `limit` kept items or a short page.
 
     `per_page` must not exceed the forge's own page-size cap, or a capped (short) page would end the listing early.
@@ -106,7 +107,7 @@ def _http_paged(url_for_page: Any, headers: dict[str, str], limit: int, per_page
     out: list[Any] = []
     page = 1
     while len(out) < limit:
-        batch = _http_json(url_for_page(page), headers)
+        batch = _http_json(url_for_page(page), headers, private=private)
         if unwrap:
             batch = batch.get(unwrap) or []
         out.extend(i for i in batch if keep is None or keep(i))
@@ -116,9 +117,9 @@ def _http_paged(url_for_page: Any, headers: dict[str, str], limit: int, per_page
     return out[:limit]
 
 
-def _http_text(url: str, headers: dict[str, str]) -> str:
+def _http_text(url: str, headers: dict[str, str], private: bool | None = None) -> str:
     req = urllib.request.Request(url, headers=headers, method="GET")
-    return _urlopen_retry(req).decode("utf-8", errors="replace")
+    return _urlopen_retry(req, private).decode("utf-8", errors="replace")
 
 
 _SUGGESTION_FENCE = re.compile(r"```suggestion[^\n]*\n(.*?)```", re.S)
@@ -160,6 +161,7 @@ class ForgeAdapter:
     """Base interface for GitHub (`gh`), GitLab (`glab`), and Forgejo (`fj`) integrations."""
 
     forge_name: str = "base"
+    private: bool | None = None  # may requests reach private networks, see urlguard
 
     def __init__(
         self,
@@ -178,6 +180,16 @@ class ForgeAdapter:
         self.token = token
         self.use_cli = use_cli
 
+    # Adapters make every request through these, so that `private` applies to it.
+    def _json(self, url: str, headers: dict[str, str], **kw: Any) -> Any:
+        return _http_json(url, headers, private=self.private, **kw)
+
+    def _text(self, url: str, headers: dict[str, str]) -> str:
+        return _http_text(url, headers, self.private)
+
+    def _paged(self, url_for_page: Any, headers: dict[str, str], limit: int, per_page: int, **kw: Any) -> list[Any]:
+        return _http_paged(url_for_page, headers, limit, per_page, private=self.private, **kw)
+
     def fetch_submission(self, pr_id: str, classifier: TopicClassifier) -> Submission:
         raise NotImplementedError
 
@@ -195,7 +207,7 @@ class ForgeAdapter:
 
     def _file_text(self, url: str, headers: dict[str, str]) -> str | None:
         try:
-            text = _http_text(url, headers)
+            text = self._text(url, headers)
         except urllib.error.HTTPError as err:
             if err.code in (404, 410, 413):
                 return None
@@ -256,15 +268,15 @@ class ForgeAdapter:
     def register_webhook(self, url: str, secret: str) -> dict[str, Any]:
         """Create the repository webhook for `url`, or update the one already pointing there."""
         api, headers = self._hooks_api(), self._api_headers()  # type: ignore[attr-defined]
-        listing = _http_json(api, headers)
+        listing = self._json(api, headers)
         hooks = listing.get("values", []) if isinstance(listing, dict) else listing
         found = next((h for h in hooks if ((h.get("config") or {}).get("url") or h.get("url")) == url), None)
         body = self._hook_body(url, secret)
         if found:
             hid = urllib.parse.quote(str(found.get("id") or found.get("uuid")), safe="")
-            _http_json(f"{api}/{hid}", headers, method=self.hook_update_method, payload=body)
+            self._json(f"{api}/{hid}", headers, method=self.hook_update_method, payload=body)
             return {"forge": self.forge_name, "id": found.get("id") or found.get("uuid"), "created": False}
-        made = _http_json(api, headers, method="POST", payload=body)
+        made = self._json(api, headers, method="POST", payload=body)
         return {"forge": self.forge_name, "id": made.get("id") or made.get("uuid"), "created": True}
 
 
@@ -336,10 +348,10 @@ class GitHubForgeAdapter(ForgeAdapter):
             raise RuntimeError("`gh` CLI not available; pass --forge-repo owner/repo for GitHub REST fallback.")
         base_api = self._api_base()
         pr_url = f"{base_api}/repos/{self.repo}/pulls/{pr_id}"
-        pr = _http_json(pr_url, self._api_headers())
+        pr = self._json(pr_url, self._api_headers())
         diff_headers = dict(self._api_headers())
         diff_headers["Accept"] = "application/vnd.github.v3.diff"
-        diff_text = _http_text(pr_url, diff_headers)
+        diff_text = self._text(pr_url, diff_headers)
         user = pr.get("user") or {}
         author_name = str(user.get("login") or "unknown")
         labels = [str(l["name"]) for l in (pr.get("labels") or []) if isinstance(l, dict)]
@@ -364,18 +376,18 @@ class GitHubForgeAdapter(ForgeAdapter):
         )
 
     def fetch_commits(self, pr_id: str) -> list[dict[str, str]]:
-        rows = _http_paged(lambda n: f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/commits?per_page=100&page={n}",
+        rows = self._paged(lambda n: f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/commits?per_page=100&page={n}",
                            self._api_headers(), 1000, 100)
         return [{"sha": str(r.get("sha") or ""), "message": str((r.get("commit") or {}).get("message") or "")} for r in rows]
 
     def fetch_file(self, pr_id: str, path: str) -> str | None:
-        sha = (_http_json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}", self._api_headers()).get("head") or {}).get("sha")
+        sha = (self._json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}", self._api_headers()).get("head") or {}).get("sha")
         return self._file_text(f"{self._api_base()}/repos/{self.repo}/contents/{urllib.parse.quote(path)}?ref={sha}",
                                {**self._api_headers(), "Accept": "application/vnd.github.raw+json"})
 
     def fetch_ci(self, pr_id: str) -> list[dict[str, str]]:
-        sha = (_http_json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}", self._api_headers()).get("head") or {}).get("sha")
-        runs = _http_json(f"{self._api_base()}/repos/{self.repo}/commits/{sha}/check-runs?per_page=100", self._api_headers()).get("check_runs") or []
+        sha = (self._json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}", self._api_headers()).get("head") or {}).get("sha")
+        runs = self._json(f"{self._api_base()}/repos/{self.repo}/commits/{sha}/check-runs?per_page=100", self._api_headers()).get("check_runs") or []
         def state(r: dict[str, Any]) -> str:
             if r.get("status") != "completed":
                 return "pending"
@@ -384,7 +396,7 @@ class GitHubForgeAdapter(ForgeAdapter):
 
     def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
         per_page = min(limit, 100)
-        rows = _http_paged(lambda n: f"{self._api_base()}/repos/{self.repo}/pulls?state=open&per_page={per_page}&page={n}",
+        rows = self._paged(lambda n: f"{self._api_base()}/repos/{self.repo}/pulls?state=open&per_page={per_page}&page={n}",
                            self._api_headers(), limit, per_page)
         return [{"ref": str(r["number"]), "version": str((r.get("head") or {}).get("sha") or ""), "title": str(r.get("title") or ""),
                  "author": str((r.get("user") or {}).get("login") or ""), "draft": bool(r.get("draft")),
@@ -414,7 +426,7 @@ class GitHubForgeAdapter(ForgeAdapter):
                 raise RuntimeError("`gh` CLI not available; pass --forge-repo owner/repo for GitHub REST fallback.")
             base_api = self._api_base()
             per_page = min(limit, 100)  # GitHub caps per_page at 100
-            issues = _http_paged(
+            issues = self._paged(
                 lambda n: f"{base_api}/repos/{self.repo}/issues?state={state}&per_page={per_page}&page={n}",
                 self._api_headers(), limit, per_page,
                 keep=lambda i: "pull_request" not in i,  # the issues endpoint also lists PRs
@@ -474,7 +486,7 @@ class GitHubForgeAdapter(ForgeAdapter):
             raise RuntimeError("`gh` CLI not available; pass --forge-repo owner/repo.")
         base_api = self._api_base()
         event = {"approve": "APPROVE", "request_changes": "REQUEST_CHANGES"}.get(verdict, "COMMENT")
-        res = _http_json(
+        res = self._json(
             f"{base_api}/repos/{self.repo}/pulls/{pr_id}/reviews",
             self._api_headers(),
             method="POST",
@@ -489,7 +501,7 @@ class GitHubForgeAdapter(ForgeAdapter):
         payload = {"body": body, "event": event,
                    "comments": [{"path": c["path"], "line": c["line"], "side": "RIGHT", "body": c["body"]} for c in comments]}
         try:  # the review is atomic: one comment on a line GitHub rejects fails them all
-            res = _http_json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/reviews", self._api_headers(),
+            res = self._json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/reviews", self._api_headers(),
                              method="POST", payload=payload)
         except urllib.error.HTTPError:
             return {**self.post_review_body(pr_id, body + _inline_fallback(comments), verdict), "inline_fallback": True}
@@ -507,22 +519,22 @@ class GitHubForgeAdapter(ForgeAdapter):
                 "config": {"url": url, "content_type": "json", "secret": secret}}
 
     def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
-        res = _http_json(self._issue_api(issue_id, "/comments"), self._api_headers(), method="POST", payload={"body": body})
+        res = self._json(self._issue_api(issue_id, "/comments"), self._api_headers(), method="POST", payload={"body": body})
         return {"forge": "github", "via": "rest", "issue_id": issue_id, "id": res.get("id")}
 
     def add_issue_labels(self, issue_id: str, labels: list[str]) -> dict[str, Any]:
-        _http_json(self._issue_api(issue_id, "/labels"), self._api_headers(), method="POST", payload={"labels": labels})
+        self._json(self._issue_api(issue_id, "/labels"), self._api_headers(), method="POST", payload={"labels": labels})
         return {"forge": "github", "via": "rest", "issue_id": issue_id, "labels": labels}
 
     add_pr_labels = add_issue_labels  # a GitHub pull request is an issue for labelling
 
     def request_reviewers(self, pr_id: str, handles: list[str]) -> dict[str, Any]:
-        _http_json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/requested_reviewers", self._api_headers(),
+        self._json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/requested_reviewers", self._api_headers(),
                    method="POST", payload={"reviewers": handles})
         return {"forge": "github", "via": "rest", "reviewers": handles}
 
     def close_issue(self, issue_id: str, duplicate_of: str = "", resolution: str = "") -> dict[str, Any]:
-        _http_json(self._issue_api(issue_id), self._api_headers(), method="PATCH", payload={"state": "closed"})
+        self._json(self._issue_api(issue_id), self._api_headers(), method="PATCH", payload={"state": "closed"})
         return {"forge": "github", "via": "rest", "issue_id": issue_id, "state": "closed"}
 
 
@@ -569,7 +581,7 @@ class GitLabForgeAdapter(ForgeAdapter):
             if not self.repo:
                 raise RuntimeError("`glab` CLI not available; pass --forge-repo group/project for GitLab REST fallback.")
             proj = urllib.parse.quote(self.repo, safe="")
-            mr = _http_json(f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}/changes", self._api_headers())
+            mr = self._json(f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}/changes", self._api_headers())
             diff_text = self._changes_to_diff(mr.get("changes") or [])
 
         author = mr.get("author") or {}
@@ -599,18 +611,18 @@ class GitLabForgeAdapter(ForgeAdapter):
 
     def fetch_commits(self, pr_id: str) -> list[dict[str, str]]:
         proj = urllib.parse.quote(self.repo, safe="")
-        rows = _http_paged(lambda n: f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}/commits?per_page=100&page={n}",
+        rows = self._paged(lambda n: f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}/commits?per_page=100&page={n}",
                            self._api_headers(), 1000, 100)
         return [{"sha": str(r.get("id") or ""), "message": str(r.get("message") or "")} for r in reversed(rows)]  # GitLab lists newest first
 
     def fetch_file(self, pr_id: str, path: str) -> str | None:
         proj = urllib.parse.quote(self.repo, safe="")
-        sha = (_http_json(f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}", self._api_headers()).get("diff_refs") or {}).get("head_sha")
+        sha = (self._json(f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}", self._api_headers()).get("diff_refs") or {}).get("head_sha")
         return self._file_text(f"{self._api_base()}/projects/{proj}/repository/files/{urllib.parse.quote(path, safe='')}/raw?ref={sha}", self._api_headers())
 
     def fetch_ci(self, pr_id: str) -> list[dict[str, str]]:
         proj = urllib.parse.quote(self.repo, safe="")
-        rows = _http_json(f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}/pipelines", self._api_headers())
+        rows = self._json(f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}/pipelines", self._api_headers())
         if not rows:
             return []
         st = str(rows[0].get("status") or "")  # newest pipeline
@@ -619,7 +631,7 @@ class GitLabForgeAdapter(ForgeAdapter):
     def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
         proj = urllib.parse.quote(self.repo, safe="")
         per_page = min(limit, 100)
-        rows = _http_paged(lambda n: f"{self._api_base()}/projects/{proj}/merge_requests?state=opened&per_page={per_page}&page={n}",
+        rows = self._paged(lambda n: f"{self._api_base()}/projects/{proj}/merge_requests?state=opened&per_page={per_page}&page={n}",
                            self._api_headers(), limit, per_page)
         return [{"ref": str(r["iid"]), "version": str(r.get("sha") or ""), "title": str(r.get("title") or ""),
                  "author": str((r.get("author") or {}).get("username") or ""), "draft": bool(r.get("draft") or r.get("work_in_progress")),
@@ -647,7 +659,7 @@ class GitLabForgeAdapter(ForgeAdapter):
                 raise RuntimeError("`glab` CLI not available; pass --forge-repo group/project for GitLab REST fallback.")
             proj = urllib.parse.quote(self.repo, safe="")
             per_page = min(limit, 100)  # GitLab caps per_page at 100
-            issues = _http_paged(
+            issues = self._paged(
                 lambda n: f"{self._api_base()}/projects/{proj}/issues?state={state}&per_page={per_page}&page={n}",
                 self._api_headers(), limit, per_page,
             )
@@ -685,7 +697,7 @@ class GitLabForgeAdapter(ForgeAdapter):
         if not self.repo:
             raise RuntimeError("`glab` CLI not available; pass --forge-repo group/project.")
         proj = urllib.parse.quote(self.repo, safe="")
-        res = _http_json(
+        res = self._json(
             f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}/notes",
             self._api_headers(),
             method="POST",
@@ -699,7 +711,7 @@ class GitLabForgeAdapter(ForgeAdapter):
         proj = urllib.parse.quote(self.repo, safe="")
         mr = f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}"
         try:
-            versions = _http_json(f"{mr}/versions", self._api_headers())
+            versions = self._json(f"{mr}/versions", self._api_headers())
         except urllib.error.HTTPError:
             versions = []
         if not versions:
@@ -709,7 +721,7 @@ class GitLabForgeAdapter(ForgeAdapter):
             pos = {"position_type": "text", "base_sha": v["base_commit_sha"], "head_sha": v["head_commit_sha"],
                    "start_sha": v["start_commit_sha"], "new_path": c["path"], "old_path": c["path"], "new_line": c["line"]}
             try:
-                _http_json(f"{mr}/discussions", self._api_headers(), method="POST", payload={"body": c["body"], "position": pos})
+                self._json(f"{mr}/discussions", self._api_headers(), method="POST", payload={"body": c["body"], "position": pos})
             except urllib.error.HTTPError:
                 failed.append(c)
         res = self.post_review_body(pr_id, body + (_inline_fallback(failed) if failed else ""), verdict)
@@ -729,32 +741,32 @@ class GitLabForgeAdapter(ForgeAdapter):
                 "note_events": True, "enable_ssl_verification": True}
 
     def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
-        res = _http_json(self._issue_api(issue_id, "/notes"), self._api_headers(), method="POST", payload={"body": body})
+        res = self._json(self._issue_api(issue_id, "/notes"), self._api_headers(), method="POST", payload={"body": body})
         return {"forge": "gitlab", "via": "rest", "issue_id": issue_id, "id": res.get("id")}
 
     def add_issue_labels(self, issue_id: str, labels: list[str]) -> dict[str, Any]:
-        _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"add_labels": ",".join(labels)})
+        self._json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"add_labels": ",".join(labels)})
         return {"forge": "gitlab", "via": "rest", "issue_id": issue_id, "labels": labels}
 
     def add_pr_labels(self, pr_id: str, labels: list[str]) -> dict[str, Any]:
         proj = urllib.parse.quote(self.repo, safe="")
-        _http_json(f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}", self._api_headers(), method="PUT", payload={"add_labels": ",".join(labels)})
+        self._json(f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}", self._api_headers(), method="PUT", payload={"add_labels": ",".join(labels)})
         return {"forge": "gitlab", "via": "rest", "pr_id": pr_id, "labels": labels}
 
     def request_reviewers(self, pr_id: str, handles: list[str]) -> dict[str, Any]:
         proj = urllib.parse.quote(self.repo, safe="")
         ids = []
         for h in handles:  # GitLab wants numeric user ids
-            found = _http_json(f"{self._api_base()}/users?username={urllib.parse.quote(h)}", self._api_headers())
+            found = self._json(f"{self._api_base()}/users?username={urllib.parse.quote(h)}", self._api_headers())
             if found:
                 ids.append(found[0]["id"])
         if not ids:
             raise ForgeUnsupported("none of the suggested reviewers is a GitLab user")
-        _http_json(f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}", self._api_headers(), method="PUT", payload={"reviewer_ids": ids})
+        self._json(f"{self._api_base()}/projects/{proj}/merge_requests/{pr_id}", self._api_headers(), method="PUT", payload={"reviewer_ids": ids})
         return {"forge": "gitlab", "via": "rest", "reviewers": handles}
 
     def close_issue(self, issue_id: str, duplicate_of: str = "", resolution: str = "") -> dict[str, Any]:
-        _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"state_event": "close"})
+        self._json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"state_event": "close"})
         return {"forge": "gitlab", "via": "rest", "issue_id": issue_id, "state": "closed"}
 
 
@@ -845,9 +857,9 @@ class ForgejoForgeAdapter(ForgeAdapter):
         if not self.repo:
             raise RuntimeError("`fj` CLI not used/available; pass --forge-repo owner/repo for Forgejo REST API.")
         pr_url = f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}"
-        pr = _http_json(pr_url, self._api_headers())
+        pr = self._json(pr_url, self._api_headers())
         diff_url = str(pr.get("diff_url") or f"{pr_url}.diff")
-        diff_text = _http_text(diff_url, self._api_headers())
+        diff_text = self._text(diff_url, self._api_headers())
         user = pr.get("user") or {}
         author_name = str(user.get("login") or user.get("username") or "unknown")
         author_email = str(user.get("email") or f"{author_name}@users.noreply.forgejo.local")
@@ -873,23 +885,23 @@ class ForgejoForgeAdapter(ForgeAdapter):
         )
 
     def fetch_commits(self, pr_id: str) -> list[dict[str, str]]:
-        rows = _http_paged(lambda n: f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/commits?limit=50&page={n}",
+        rows = self._paged(lambda n: f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/commits?limit=50&page={n}",
                            self._api_headers(), 1000, 50)
         return [{"sha": str(r.get("sha") or ""), "message": str((r.get("commit") or {}).get("message") or "")} for r in rows]
 
     def fetch_file(self, pr_id: str, path: str) -> str | None:
-        sha = (_http_json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}", self._api_headers()).get("head") or {}).get("sha")
+        sha = (self._json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}", self._api_headers()).get("head") or {}).get("sha")
         return self._file_text(f"{self._api_base()}/repos/{self.repo}/raw/{urllib.parse.quote(path)}?ref={sha}", self._api_headers())
 
     def fetch_ci(self, pr_id: str) -> list[dict[str, str]]:
-        sha = (_http_json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}", self._api_headers()).get("head") or {}).get("sha")
-        rows = _http_json(f"{self._api_base()}/repos/{self.repo}/commits/{sha}/status", self._api_headers()).get("statuses") or []
+        sha = (self._json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}", self._api_headers()).get("head") or {}).get("sha")
+        rows = self._json(f"{self._api_base()}/repos/{self.repo}/commits/{sha}/status", self._api_headers()).get("statuses") or []
         return [{"name": str(r.get("context") or ""),
                  "state": "success" if r.get("status") == "success" else "pending" if r.get("status") == "pending" else "failure"} for r in rows]
 
     def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
         per_page = min(limit, 50)
-        rows = _http_paged(lambda n: f"{self._api_base()}/repos/{self.repo}/pulls?state=open&limit={per_page}&page={n}",
+        rows = self._paged(lambda n: f"{self._api_base()}/repos/{self.repo}/pulls?state=open&limit={per_page}&page={n}",
                            self._api_headers(), limit, per_page)
         return [{"ref": str(r["number"]), "version": str((r.get("head") or {}).get("sha") or ""), "title": str(r.get("title") or ""),
                  "author": str((r.get("user") or {}).get("login") or ""), "draft": bool(r.get("draft")),
@@ -931,7 +943,7 @@ class ForgejoForgeAdapter(ForgeAdapter):
         if not self.repo:
             raise RuntimeError("Pass --forge-repo owner/repo for Forgejo REST issue ingestion.")
         per_page = min(limit, 50)  # Forgejo/Gitea default MAX_RESPONSE_ITEMS is 50
-        issues = _http_paged(
+        issues = self._paged(
             lambda n: f"{self._api_base()}/repos/{self.repo}/issues?type=issues&state={state}&limit={per_page}&page={n}",
             self._api_headers(), limit, per_page,
         )
@@ -965,7 +977,7 @@ class ForgejoForgeAdapter(ForgeAdapter):
             return {"forge": "forgejo", "via": "fj", "pr_id": pr_id, "output": out.strip()}
         if not self.repo:
             raise RuntimeError("Pass --forge-repo owner/repo to post via Forgejo REST API.")
-        res = _http_json(
+        res = self._json(
             f"{self._api_base()}/repos/{self.repo}/issues/{pr_id}/comments",
             self._api_headers(),
             method="POST",
@@ -980,7 +992,7 @@ class ForgejoForgeAdapter(ForgeAdapter):
         payload = {"body": body, "event": event,
                    "comments": [{"path": c["path"], "new_position": c["line"], "body": c["body"]} for c in comments]}
         try:
-            res = _http_json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/reviews", self._api_headers(),
+            res = self._json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/reviews", self._api_headers(),
                              method="POST", payload=payload)
         except urllib.error.HTTPError:
             return {**self.post_review_body(pr_id, body + _inline_fallback(comments), verdict), "inline_fallback": True}
@@ -997,22 +1009,22 @@ class ForgejoForgeAdapter(ForgeAdapter):
                 "config": {"url": url, "content_type": "json", "secret": secret}}
 
     def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
-        res = _http_json(self._issue_api(issue_id, "/comments"), self._api_headers(), method="POST", payload={"body": body})
+        res = self._json(self._issue_api(issue_id, "/comments"), self._api_headers(), method="POST", payload={"body": body})
         return {"forge": "forgejo", "via": "rest", "issue_id": issue_id, "id": res.get("id")}
 
     def add_issue_labels(self, issue_id: str, labels: list[str]) -> dict[str, Any]:
-        _http_json(self._issue_api(issue_id, "/labels"), self._api_headers(), method="POST", payload={"labels": labels})
+        self._json(self._issue_api(issue_id, "/labels"), self._api_headers(), method="POST", payload={"labels": labels})
         return {"forge": "forgejo", "via": "rest", "issue_id": issue_id, "labels": labels}
 
     add_pr_labels = add_issue_labels
 
     def request_reviewers(self, pr_id: str, handles: list[str]) -> dict[str, Any]:
-        _http_json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/requested_reviewers", self._api_headers(),
+        self._json(f"{self._api_base()}/repos/{self.repo}/pulls/{pr_id}/requested_reviewers", self._api_headers(),
                    method="POST", payload={"reviewers": handles})
         return {"forge": "forgejo", "via": "rest", "reviewers": handles}
 
     def close_issue(self, issue_id: str, duplicate_of: str = "", resolution: str = "") -> dict[str, Any]:
-        _http_json(self._issue_api(issue_id), self._api_headers(), method="PATCH", payload={"state": "closed"})
+        self._json(self._issue_api(issue_id), self._api_headers(), method="PATCH", payload={"state": "closed"})
         return {"forge": "forgejo", "via": "rest", "issue_id": issue_id, "state": "closed"}
 
 
@@ -1060,8 +1072,8 @@ class BitbucketForgeAdapter(ForgeAdapter):
     def fetch_submission(self, pr_id: str, classifier: TopicClassifier) -> Submission:
         self._need_repo()
         pr_url = f"{self._api_base()}/repositories/{self.repo}/pullrequests/{pr_id}"
-        pr = _http_json(pr_url, self._api_headers())
-        diff_text = _http_text(f"{pr_url}/diff", self._api_headers())
+        pr = self._json(pr_url, self._api_headers())
+        diff_text = self._text(f"{pr_url}/diff", self._api_headers())
         author = pr.get("author") or {}
         name = str(author.get("nickname") or author.get("display_name") or "unknown")
         files = extract_diff_files(diff_text)
@@ -1085,13 +1097,13 @@ class BitbucketForgeAdapter(ForgeAdapter):
 
     def fetch_commits(self, pr_id: str) -> list[dict[str, str]]:
         self._need_repo()
-        rows = _http_paged(lambda n: f"{self._api_base()}/repositories/{self.repo}/pullrequests/{pr_id}/commits?pagelen=50&page={n}",
+        rows = self._paged(lambda n: f"{self._api_base()}/repositories/{self.repo}/pullrequests/{pr_id}/commits?pagelen=50&page={n}",
                            self._api_headers(), 1000, 50, unwrap="values")
         return [{"sha": str(r.get("hash") or ""), "message": str(r.get("message") or "")} for r in reversed(rows)]  # newest first
 
     def fetch_ci(self, pr_id: str) -> list[dict[str, str]]:
         self._need_repo()
-        rows = _http_paged(lambda n: f"{self._api_base()}/repositories/{self.repo}/pullrequests/{pr_id}/statuses?pagelen=50&page={n}",
+        rows = self._paged(lambda n: f"{self._api_base()}/repositories/{self.repo}/pullrequests/{pr_id}/statuses?pagelen=50&page={n}",
                            self._api_headers(), 200, 50, unwrap="values")
         return [{"name": str(r.get("name") or r.get("key") or ""),
                  "state": "success" if r.get("state") == "SUCCESSFUL" else "pending" if r.get("state") == "INPROGRESS" else "failure"} for r in rows]
@@ -1099,7 +1111,7 @@ class BitbucketForgeAdapter(ForgeAdapter):
     def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
         self._need_repo()
         per_page = min(limit, 50)
-        rows = _http_paged(lambda n: f"{self._api_base()}/repositories/{self.repo}/pullrequests?state=OPEN&pagelen={per_page}&page={n}",
+        rows = self._paged(lambda n: f"{self._api_base()}/repositories/{self.repo}/pullrequests?state=OPEN&pagelen={per_page}&page={n}",
                            self._api_headers(), limit, per_page, unwrap="values")
         return [{"ref": str(r["id"]), "version": str(((r.get("source") or {}).get("commit") or {}).get("hash") or ""),
                  "title": str(r.get("title") or ""), "author": str((r.get("author") or {}).get("nickname") or ""),
@@ -1111,7 +1123,7 @@ class BitbucketForgeAdapter(ForgeAdapter):
         per_page = min(limit, 100)
         q = {"open": "&q=" + urllib.parse.quote('state="new" OR state="open"'), "closed": "&q=" + urllib.parse.quote('state="resolved" OR state="closed"')}.get(state, "")
         # Bitbucket pages are {"values": [...], "next": url}; _http_paged only needs the list, so unwrap per page.
-        raw = _http_paged(
+        raw = self._paged(
             lambda n: f"{self._api_base()}/repositories/{self.repo}/issues?pagelen={per_page}&page={n}{q}",
             self._api_headers(), limit, per_page, unwrap="values",
         )
@@ -1136,7 +1148,7 @@ class BitbucketForgeAdapter(ForgeAdapter):
 
     def post_review_body(self, pr_id: str, body: str, verdict: str = "comment") -> dict[str, Any]:
         self._need_repo()
-        res = _http_json(f"{self._api_base()}/repositories/{self.repo}/pullrequests/{pr_id}/comments",
+        res = self._json(f"{self._api_base()}/repositories/{self.repo}/pullrequests/{pr_id}/comments",
                          self._api_headers(), method="POST", payload={"content": {"raw": body}})
         return {"forge": "bitbucket", "via": "rest", "pr_id": pr_id, "id": res.get("id")}
 
@@ -1144,7 +1156,7 @@ class BitbucketForgeAdapter(ForgeAdapter):
         failed: list[dict[str, Any]] = []
         for c in comments:
             try:
-                _http_json(f"{self._api_base()}/repositories/{self.repo}/pullrequests/{pr_id}/comments", self._api_headers(),
+                self._json(f"{self._api_base()}/repositories/{self.repo}/pullrequests/{pr_id}/comments", self._api_headers(),
                            method="POST", payload={"content": {"raw": c["body"]}, "inline": {"path": c["path"], "to": c["line"]}})
             except urllib.error.HTTPError:
                 failed.append(c)
@@ -1166,7 +1178,7 @@ class BitbucketForgeAdapter(ForgeAdapter):
 
     @bitbucket_issues_gone
     def post_issue_comment(self, issue_id: str, body: str) -> dict[str, Any]:
-        res = _http_json(self._issue_api(issue_id, "/comments"), self._api_headers(), method="POST",
+        res = self._json(self._issue_api(issue_id, "/comments"), self._api_headers(), method="POST",
                          payload={"content": {"raw": body}})
         return {"forge": "bitbucket", "via": "rest", "issue_id": issue_id, "id": res.get("id")}
 
@@ -1177,7 +1189,7 @@ class BitbucketForgeAdapter(ForgeAdapter):
 
     @bitbucket_issues_gone
     def close_issue(self, issue_id: str, duplicate_of: str = "", resolution: str = "") -> dict[str, Any]:
-        _http_json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"state": "closed"})
+        self._json(self._issue_api(issue_id), self._api_headers(), method="PUT", payload={"state": "closed"})
         return {"forge": "bitbucket", "via": "rest", "issue_id": issue_id, "state": "closed"}
 
 
@@ -1233,9 +1245,9 @@ class BugzillaForgeAdapter(ForgeAdapter):
         if self.token and endpoint != "jsonrpc.cgi":
             req.add_unredirected_header("X-BUGZILLA-API-KEY", self.token)
         if method == "GET":
-            raw = _urlopen_retry(req)
+            raw = _urlopen_retry(req, self.private)
         else:
-            with urlguard.urlopen(req, timeout=30) as resp:
+            with urlguard.urlopen(req, timeout=30, private=self.private) as resp:
                 raw = resp.read()
         result = json.loads(raw)
         if not isinstance(result, dict):
@@ -1456,12 +1468,12 @@ class GerritForgeAdapter(_ReviewOnlyAdapter):
         return f"{self._need_host()}{'/a' if self._api_headers().get('Authorization') else ''}/{path}"
 
     def _get(self, path: str) -> Any:
-        text = _http_text(self._url(path), self._api_headers())
+        text = self._text(self._url(path), self._api_headers())
         return json.loads(text.removeprefix(")]}'"))  # Gerrit prefixes JSON with an XSSI guard
 
     def _post(self, path: str, payload: dict[str, Any]) -> None:
         req = urllib.request.Request(self._url(path), data=json.dumps(payload).encode(), headers=self._api_headers(), method="POST")
-        _urlopen_retry(req)  # the reply is XSSI-prefixed JSON we do not need
+        _urlopen_retry(req, self.private)  # the reply is XSSI-prefixed JSON we do not need
 
     def _change(self, pr_id: str) -> dict[str, Any]:
         q = urllib.parse.quote(self.repo, safe="")
@@ -1470,7 +1482,7 @@ class GerritForgeAdapter(_ReviewOnlyAdapter):
     def fetch_submission(self, pr_id: str, classifier: TopicClassifier) -> Submission:
         ch = self._change(pr_id)
         rev = ch["revisions"][ch["current_revision"]]
-        patch = base64.b64decode(_http_text(self._url(f"changes/{int(pr_id)}/revisions/current/patch"), self._api_headers())).decode("utf-8", "replace")
+        patch = base64.b64decode(self._text(self._url(f"changes/{int(pr_id)}/revisions/current/patch"), self._api_headers())).decode("utf-8", "replace")
         diff_text = patch[patch.find("diff --git"):] if "diff --git" in patch else ""
         owner = ch.get("owner") or {}
         name = str(owner.get("username") or owner.get("name") or "unknown")
@@ -1541,19 +1553,19 @@ class AzureDevOpsForgeAdapter(_ReviewOnlyAdapter):
     def _file(self, path: str, commit: str) -> str:
         q = urllib.parse.urlencode({"path": path, "versionDescriptor.version": commit, "versionDescriptor.versionType": "commit", "$format": "text"})
         try:
-            return _http_text(self._url(f"items?{q}"), self._api_headers())
+            return self._text(self._url(f"items?{q}"), self._api_headers())
         except urllib.error.HTTPError as exc:
             if exc.code == 404:  # the file does not exist on that side
                 return ""
             raise
 
     def _diff(self, pr: dict[str, Any], pr_id: str) -> str:
-        its = _http_json(self._url(f"pullRequests/{pr_id}/iterations"), self._api_headers()).get("value") or []
+        its = self._json(self._url(f"pullRequests/{pr_id}/iterations"), self._api_headers()).get("value") or []
         if not its:
             return ""
         last = its[-1]
         base, head = (last.get("commonRefCommit") or {}).get("commitId", ""), (last.get("sourceRefCommit") or {}).get("commitId", "")
-        changes = _http_json(self._url(f"pullRequests/{pr_id}/iterations/{last['id']}/changes?$top={self.MAX_FILES}"), self._api_headers()).get("changeEntries") or []
+        changes = self._json(self._url(f"pullRequests/{pr_id}/iterations/{last['id']}/changes?$top={self.MAX_FILES}"), self._api_headers()).get("changeEntries") or []
         parts = []
         for ch in changes[: self.MAX_FILES]:
             item = ch.get("item") or {}
@@ -1571,7 +1583,7 @@ class AzureDevOpsForgeAdapter(_ReviewOnlyAdapter):
         return "".join(parts)
 
     def fetch_submission(self, pr_id: str, classifier: TopicClassifier) -> Submission:
-        pr = _http_json(self._url(f"pullRequests/{int(pr_id)}"), self._api_headers())
+        pr = self._json(self._url(f"pullRequests/{int(pr_id)}"), self._api_headers())
         diff_text = self._diff(pr, str(int(pr_id)))
         by = pr.get("createdBy") or {}
         name = str(by.get("uniqueName") or by.get("displayName") or "unknown")
@@ -1590,16 +1602,16 @@ class AzureDevOpsForgeAdapter(_ReviewOnlyAdapter):
         )
 
     def fetch_commits(self, pr_id: str) -> list[dict[str, str]]:
-        rows = _http_json(self._url(f"pullRequests/{int(pr_id)}/commits"), self._api_headers()).get("value") or []
+        rows = self._json(self._url(f"pullRequests/{int(pr_id)}/commits"), self._api_headers()).get("value") or []
         return [{"sha": str(r.get("commitId") or ""), "message": str(r.get("comment") or "")} for r in reversed(rows)]  # newest first
 
     def fetch_ci(self, pr_id: str) -> list[dict[str, str]]:
-        rows = _http_json(self._url(f"pullRequests/{int(pr_id)}/statuses"), self._api_headers()).get("value") or []
+        rows = self._json(self._url(f"pullRequests/{int(pr_id)}/statuses"), self._api_headers()).get("value") or []
         ok = {"succeeded": "success", "pending": "pending", "notSet": "pending"}
         return [{"name": str((r.get("context") or {}).get("name") or ""), "state": ok.get(str(r.get("state")), "failure")} for r in rows]
 
     def list_open_prs(self, limit: int = 100) -> list[dict[str, Any]]:
-        rows = _http_json(self._url(f"pullrequests?searchCriteria.status=active&$top={limit}"), self._api_headers()).get("value") or []
+        rows = self._json(self._url(f"pullrequests?searchCriteria.status=active&$top={limit}"), self._api_headers()).get("value") or []
         return [{"ref": str(r["pullRequestId"]), "version": str((r.get("lastMergeSourceCommit") or {}).get("commitId") or ""),
                  "title": str(r.get("title") or ""), "author": str((r.get("createdBy") or {}).get("uniqueName") or ""),
                  "draft": bool(r.get("isDraft")), "labels": [str(l.get("name")) for l in (r.get("labels") or [])]} for r in rows]
@@ -1608,7 +1620,7 @@ class AzureDevOpsForgeAdapter(_ReviewOnlyAdapter):
         payload: dict[str, Any] = {"comments": [{"parentCommentId": 0, "content": content, "commentType": 1}], "status": 1}
         if context:
             payload["threadContext"] = context
-        return _http_json(self._url(f"pullRequests/{int(pr_id)}/threads"), self._api_headers(), method="POST", payload=payload)
+        return self._json(self._url(f"pullRequests/{int(pr_id)}/threads"), self._api_headers(), method="POST", payload=payload)
 
     def post_review_body(self, pr_id: str, body: str, verdict: str = "comment") -> dict[str, Any]:
         res = self._thread(pr_id, body)

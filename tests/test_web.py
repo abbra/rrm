@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import http.server
@@ -2342,7 +2343,7 @@ def test_github_app_credentials_mint_cached_installation_tokens(web: Harness, mo
     signed, requested = [], []
     monkeypatch.setattr(github_app, "make_jwt", lambda app_id, key, now=None: signed.append((app_id, key)) or jwt)
 
-    def fake_open(req):
+    def fake_open(req, private):
         requested.append((req.full_url, req.headers["Authorization"]))
         return json.dumps({"token": installation_token, "expires_at": "2099-01-01T00:00:00Z"}).encode()
 
@@ -4640,6 +4641,9 @@ def test_project_admin_uses_private_addresses_only_from_presets(web: Harness, mo
     lead = web.cookie
     for url in ("http://10.0.0.5:11434", "http://127.0.0.1:11434", "http://localhost:1", "http://[::ffff:10.0.0.5]/", "http://100.64.0.1/", "http://0.0.0.0/"):
         assert llm(provider="ollama", base_url=url)[0] == 400, url
+        assert web.req("PUT", own, {"host": url, "token": "own"})[0] == 403, url
+        assert web.req("PUT", own, {"tracker": {"forge": "gitlab", "repo": "a/b", "host": url, "token": "own"}})[0] == 403, url
+        assert web.req("POST", "/api/bugzilla/products", {"project_id": p["id"], "host": url})[0] == 403, url
     assert llm(provider="ollama", base_url="file:///etc/passwd")[0] == 400
     # the preset's address needs no key and cannot be edited, but the model and the rest can
     s, out = llm(provider="openai", model="m", base_url=inside)
@@ -4669,6 +4673,63 @@ def test_project_admin_uses_private_addresses_only_from_presets(web: Harness, mo
     monkeypatch.setattr(urlguard, "_block_private", False)
     with pytest.raises(urllib.error.URLError, match="redirect refused"):  # a public server may not lead inside
         urlguard._Redirects(False).redirect_request(urllib.request.Request("https://8.8.8.8/"), None, 302, "", {}, "http://10.0.0.5/")
+
+
+@pytest.mark.parametrize("forge, repo", [("github", "a/b"), ("gitlab", "a/b"), ("forgejo", "a/b"), ("bitbucket", "a/b"), ("bugzilla", "P"), ("gerrit", "a/b"), ("azure", "a/b/c")])
+def test_forge_address_from_a_project_admin_stays_public(web: Harness, forge: str, repo: str) -> None:
+    from rrm.web.worker import fetch_issue_item, issue_view
+
+    hits: list[str] = []
+
+    class Inside(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            hits.append(self.path)
+            self.send_error(404)
+
+        do_POST = do_PUT = do_PATCH = do_GET
+
+        def log_message(self, *a: Any) -> None:
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Inside)
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    p = make_project(web)
+    own, inside, public = f"/api/projects/{p['id']}", f"http://127.0.0.1:{srv.server_port}", "https://8.8.8.8"
+    admin = web.cookie
+    _login_as(web, "lead", "viewer")
+    web.db.set_member(p["id"], "lead", "admin")
+    tracker = {"forge": forge, "repo": repo, "host": public, "token": "own"}
+    assert web.req("PUT", own, {"tracker": tracker})[0] == 200
+    assert web.db.get_project(p["id"])["tracker"]["guarded"]
+
+    calls = {"fetch_submission": ("1", TopicClassifier()), "fetch_commits": ("1",), "fetch_ci": ("1",), "fetch_file": ("1", "f"), "list_open_prs": (1,),
+             "fetch_issues": (TopicClassifier(),), "close_issue": ("1",), "register_webhook": ("https://rrm.example/hooks/x", "secret-secret"),
+             "add_pr_labels": ("1", ["x"]), "request_reviewers": ("1", ["x"])}
+
+    def reach() -> int:
+        """Requests that arrive when the project's server resolves to a private address."""
+        hits.clear()
+        view = {**issue_view(web.db.get_project(p["id"])), "host": inside}
+        adapter = _REAL_PROJECT_ADAPTER(view)
+        for name, args in calls.items():
+            with contextlib.suppress(Exception):
+                getattr(adapter, name)(*args)
+        with contextlib.suppress(Exception):
+            fetch_issue_item(adapter, view, "1", TopicClassifier())
+        return len(hits)
+
+    try:
+        assert reach() == 0
+        # moving it to the project's own slot, or a global admin saving other settings, does not lift the rule
+        web.cookie = admin
+        assert web.req("PUT", own, {"name": "Demo 2"})[0] == 200 and reach() == 0
+        assert web.req("PUT", own, {"forge": forge, "repo": repo, "host": public, "tracker": None, "policy": {"review_prs": False}})[0] == 200
+        assert web.db.get_project(p["id"])["host_guarded"] and reach() == 0
+        # a server the global admin enters may be private, also for the project admin's later saves
+        assert web.req("PUT", own, {"host": inside, "token": "t"})[0] == 200 and reach() > 0
+        assert not web.db.get_project(p["id"])["host_guarded"]
+    finally:
+        srv.shutdown()
 
 
 def test_member_sees_only_their_projects(web: Harness) -> None:

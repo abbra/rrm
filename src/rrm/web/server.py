@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
+from .. import urlguard
 from ..storage.sync import StoreBundle
 from . import mail, needinfo, openapi, releasenotes, sarif, workflow
 from ..forges import BugzillaForgeAdapter, ForgeUnsupported, format_review_markdown
@@ -30,7 +31,7 @@ from ..models import ReviewFinding, ReviewRecord
 from ..topics import TopicClassifier
 from . import totp, webauthn
 from .budget import cost as budget_cost, priced as budget_priced
-from .db import ACCOUNT_ROLES, OUTBOX_STATUSES, ROLES, WebDB, now_iso, same_forge, validate_bugzilla_host
+from .db import ACCOUNT_ROLES, OUTBOX_STATUSES, ROLES, WebDB, host_guarded, now_iso, same_forge, validate_bugzilla_host
 from . import scim
 from .ldapauth import LDAP, LDAPDenied, LDAPError
 from .oidc import OIDC, OIDCError, STATE_TTL
@@ -1332,6 +1333,8 @@ class App:
 
         tracker, llm, app = data.get("tracker") or {}, data.get("llm") or {}, data.get("github_app")
         forge, host = data.get("forge", old["forge"]), data.get("host", old["host"])
+        for h in (host, tracker.get("host")):
+            self._check_public(h, old)
         if not known(forge, host) and not given(data, "token") or tracker.get("forge") and not known(tracker["forge"], tracker.get("host", "")) and not given(tracker, "token"):
             raise ApiError(403, "enter a token for the new server; only a global admin can change the server without one")
         # the app belongs to the project's own forge: an address the tracker already uses is new to it
@@ -1341,6 +1344,16 @@ class App:
         preset = any((provider, url.rstrip("/")) == (p["llm"]["provider"], p["llm"]["base_url"].rstrip("/")) for p in self.db.list_presets())
         if url and not preset and (provider, url) != (old["llm"]["provider"], old["llm"]["base_url"]) and provider in ("openai", "anthropic") and not given(llm, "api_key"):
             raise ApiError(403, "enter an API key for the new model address; only a global admin can change it without one")
+
+    def _check_public(self, host: Any, p: dict[str, Any]) -> None:
+        """A project admin may not add a server on a private network; those the project already uses stay usable."""
+        host = str(host or "").strip()
+        if not host or host.rstrip("/") in [s["host"].rstrip("/") for s in (p, p["tracker"]) if s]:
+            return
+        try:
+            urlguard.check(host if host.startswith(("http://", "https://")) else f"https://{host}", private=False)
+        except ValueError as exc:
+            raise ApiError(403, f"{exc}. Only a global admin can use this server address") from None
 
     def _check_member_reach(self, c: "Request", data: dict[str, Any], old: dict[str, Any]) -> None:
         """Settings that name another project or a team must not lead a member out of the projects it sees."""
@@ -1380,10 +1393,13 @@ class App:
             if not isinstance(pid, int) or isinstance(pid, bool) or not 0 < pid < 2**63:
                 raise ApiError(400, "project_id must be a positive integer")
             p = self._project(str(pid))
+            if not _is_admin(c):
+                self._check_public(host, p)
             slot = p["tracker"] if tracker else p
             if not token and slot and same_forge(slot, "bugzilla", host):
                 token = slot["token"]
         adapter = BugzillaForgeAdapter(host=host, token=token, use_cli=False)
+        adapter.private = False if pid is not None and host_guarded(p, host, not _is_admin(c)) else None
         return {"products": _bugzilla_products(adapter)}
 
     def project_test(self, c: "Request", pid: str) -> dict[str, Any]:
@@ -1395,6 +1411,7 @@ class App:
                 return {"ok": True, "message": f"Connected to {p['forge']}:{p['repo']} ({n} sample open review fetched)"}
             if tv["forge"] == "bugzilla":
                 bz = BugzillaForgeAdapter(host=tv["host"], repo=tv["repo"], token=tv["token"], use_cli=False)
+                bz.private = False if tv["host_guarded"] else None
                 if tv["repo"] not in _bugzilla_products(bz):
                     return {"ok": False, "message": f"Bugzilla product '{tv['repo']}' is not available. Choose a product from the server."}
                 items = bz.fetch_issues(TopicClassifier(), state="open", limit=1)

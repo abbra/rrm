@@ -77,7 +77,9 @@ _FINDING_FIELDS = {f.name for f in dataclasses.fields(ReviewFinding)}
 def project_adapter(project: dict[str, Any]) -> ForgeAdapter:
     # shortcut: REST only (use_cli=False) so the server never depends on gh/glab/fj login state.
     token = installation_token(project) if project["llm"].get("github_app") else project["token"]
-    return create_forge_adapter(project["forge"], repo=project["repo"], host=project["host"], token=token, use_cli=False)
+    adapter = create_forge_adapter(project["forge"], repo=project["repo"], host=project["host"], token=token, use_cli=False)
+    adapter.private = False if project["host_guarded"] else None
+    return adapter
 
 
 def issue_view(project: dict[str, Any]) -> dict[str, Any]:
@@ -85,7 +87,7 @@ def issue_view(project: dict[str, Any]) -> dict[str, Any]:
     tr = project.get("tracker")
     if not tr:
         return project
-    return {**project, "forge": tr["forge"], "repo": tr["repo"], "host": tr["host"], "token": tr["token"],
+    return {**project, "forge": tr["forge"], "repo": tr["repo"], "host": tr["host"], "token": tr["token"], "host_guarded": bool(tr.get("guarded")),
             "llm": {**project["llm"], "github_app": None}}  # an installation token belongs to the PR forge
 
 
@@ -101,11 +103,9 @@ def project_llm(project: dict[str, Any], model: str = ""):
 
 def fetch_issue_item(adapter: ForgeAdapter, project: dict[str, Any], ref: str, classifier: TopicClassifier) -> ForumItem:
     """Fetch one issue over REST and normalise it (used for manually enqueued triage jobs)."""
-    from ..forges import _http_json  # noqa: PLC0415  (shared REST helper)
-
     if project["forge"] == "bugzilla":
         return adapter.fetch_issue(ref, classifier)  # type: ignore[attr-defined]
-    fetch = _http_json if project["forge"] != "bitbucket" else bitbucket_issues_gone(_http_json)
+    fetch = adapter._json if project["forge"] != "bitbucket" else bitbucket_issues_gone(adapter._json)  # type: ignore[attr-defined]
     raw = fetch(adapter._issue_api(ref), adapter._api_headers())  # type: ignore[attr-defined]
     if project["forge"] == "bitbucket":
         return BitbucketForgeAdapter.issue_item(raw, classifier)
