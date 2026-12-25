@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import hashlib
 import hmac
 import json
@@ -15,47 +14,16 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
-from urllib.parse import urlsplit
 
-from .. import urlguard
-from . import schema
-from .policy import DEFAULT_POLICY, normalize_policy, normalize_preset
+from . import projects, schema
+from .policy import DEFAULT_POLICY, normalize_preset
 from .secretbox import SecretBox
 
 SESSION_TTL = timedelta(days=7)
-SLUG_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-")
-FORGES = ("github", "gitlab", "forgejo", "bitbucket", "bugzilla", "gerrit", "azure")
 OUTBOX_STATUSES = ("pending", "approved", "publishing", "published", "dropped", "failed")
 DELIVERY_KEEP = 500
 ROLES = ('viewer', 'approver', 'admin')  # ascending privilege
 ACCOUNT_ROLES = ('member', *ROLES)  # an account's own role; a member sees only the projects it has a role on
-
-
-def same_forge(slot: dict[str, Any], forge: str, host: str) -> bool:
-    """A stored token belongs to one forge and base URL, including any installation path."""
-    return slot["forge"] == forge and slot["host"].rstrip("/") == host.rstrip("/")
-
-
-def host_guarded(project: dict[str, Any] | None, host: str, restricted: bool) -> bool:
-    """Whether requests to a forge host must stay on public addresses: a host the project uses keeps its rule, a new one gets
-    it from who enters it (`restricted`: a project admin)."""
-    known = []
-    if project:
-        known.append((project["host"], bool(project["host_guarded"])))
-        if tracker := project["tracker"]:
-            known.append((tracker["host"], bool(tracker.get("guarded"))))
-    rules = [guarded for h, guarded in known if h.rstrip("/") == host.rstrip("/")]
-    return all(rules) if rules else restricted and bool(host)
-
-
-def validate_bugzilla_host(host: str) -> None:
-    try:
-        urlguard.check(host, resolve=False)
-        parts = urlsplit(host)
-        if not host.startswith(("http://", "https://")) or parts.username is not None or re.search(r"[\s?#]", host):
-            raise ValueError
-    except ValueError:
-        raise ValueError("enter the Bugzilla server URL without credentials or a query (https://bugzilla.example.org)") from None
 
 
 def now_iso() -> str:
@@ -383,133 +351,38 @@ class WebDB:
         existing = self.get_project(project_id) if project_id else None
         if project_id and not existing:
             raise LookupError("project not found")
-        slug = str(data.get("slug", existing["slug"] if existing else "")).strip().lower()
-        if existing and slug != existing["slug"]:
-            raise ValueError("slug cannot be changed")
-        if not slug or len(slug) > 40 or not set(slug) <= SLUG_CHARS or slug.startswith("-"):
-            raise ValueError("slug must be 1-40 chars of a-z, 0-9, '-'")
-        name = str(data.get("name") or slug).strip()
-        forge = str(data.get("forge", existing["forge"] if existing else "")).lower()
-        forge = "forgejo" if forge == "gitea" else forge  # same API and webhooks
-        if forge not in FORGES:
-            raise ValueError(f"forge must be one of {', '.join(FORGES)}")
-        repo = str(data.get("repo", existing["repo"] if existing else "") or "").strip()
-        host = str(data.get("host", existing["host"] if existing else "")).strip()
-        if forge == "bugzilla":
-            validate_bugzilla_host(host)
-            if not repo:
-                raise ValueError("Bugzilla needs a product name")
-        else:
-            repo = repo.strip("/")
-            if "/" not in repo:
-                raise ValueError("repo must look like owner/name (or group/project)")
-        tracker = existing["tracker"] if existing else None
-        if tracker:
-            tracker["token"] = tracker.pop("ref")  # re-seal the reference, not its resolved value
-        old_tracker = dict(tracker) if tracker else None
-        if "tracker" in data:
-            t = data["tracker"] or {}
-            if not t.get("forge"):
-                tracker = None  # null or empty: issues are on the project's own forge again
-            else:
-                tf = str(t["forge"]).lower()
-                tf = "forgejo" if tf == "gitea" else tf
-                trepo, thost = str(t.get("repo") or "").strip(), str(t.get("host", "")).strip()
-                if tf not in FORGES:
-                    raise ValueError(f"tracker.forge must be one of {', '.join(FORGES)}")
-                if tf == "bugzilla":
-                    validate_bugzilla_host(thost)
-                    if not trepo:
-                        raise ValueError("a Bugzilla tracker needs a product name")
-                else:
-                    trepo = trepo.strip("/")
-                    if "/" not in trepo:
-                        raise ValueError("tracker.repo must look like owner/name (or group/project)")
-                # Moving the project's home between the two slots (issues and pull requests on different forges) keeps its token.
-                keep = (tracker["token"] if tracker and same_forge(tracker, tf, thost)
-                        else existing["refs"]["token"] if existing and same_forge(existing, tf, thost) else "")
-                tracker = {"forge": tf, "repo": trepo, "host": thost, "token": str(t.get("token") or "") or keep,
-                           "guarded": host_guarded(existing, thost, restricted)}
-        llm_in = data.get("llm") or {}
-        llm = {**existing["llm"], "api_key": existing["refs"]["api_key"]} if existing else {"provider": "heuristic", "model": "", "base_url": "", "api_key": ""}
-        for k in ("provider", "model", "base_url"):
-            if k in llm_in:
-                llm[k] = str(llm_in[k]).strip()
-        if llm_in.get("api_key"):
-            llm["api_key"] = str(llm_in["api_key"])
-        if "github_app" in data:  # {} removes it; an empty private_key keeps the stored one
-            app_in = data["github_app"] or {}
-            if not app_in:
-                llm.pop("github_app", None)
-            else:
-                keep = llm.get("github_app") or {}
-                app = {"app_id": str(app_in.get("app_id", keep.get("app_id", ""))).strip(),
-                       "installation_id": str(app_in.get("installation_id", keep.get("installation_id", ""))).strip(),
-                       "private_key": str(app_in.get("private_key") or keep.get("private_key", "")).strip()}
-                if forge != "github":
-                    raise ValueError("GitHub App credentials only work with the github forge")
-                if not (app["app_id"].isdigit() and app["installation_id"].isdigit()):
-                    raise ValueError("github_app.app_id and installation_id must be numbers")
-                if not app["private_key"].startswith("-----BEGIN"):
-                    raise ValueError("github_app.private_key must be the app's PEM private key")
-                llm["github_app"] = app
-        if llm["provider"] not in ("heuristic", "openai", "anthropic", "ollama"):
-            raise ValueError("llm.provider must be heuristic|openai|anthropic|ollama")
-        def address(x: dict[str, Any]) -> tuple[str, str]:
-            return x["provider"], x["base_url"].rstrip("/")
-        if any(address(p["llm"]) == address(llm) for p in self.list_presets()):
-            llm["guarded"] = False
-        elif not existing or address(llm) != address(existing["llm"]):
-            old = existing["llm"] if existing else {}
-            if restricted and llm["base_url"] and old.get("base_url") and not old.get("guarded") and old["provider"] == llm["provider"]:
-                raise ValueError("the model address was set by a global admin and cannot be edited; choose a model preset or another provider")
-            if restricted and llm["base_url"] and llm["provider"] != "heuristic":
-                try:
-                    urlguard.check(llm["base_url"], private=False)
-                except ValueError as exc:
-                    raise ValueError(f"model address: {exc}. Choose a model preset, or ask a global admin to set it") from None
-            llm["guarded"] = restricted and bool(llm["base_url"])  # checked again at every request: DNS answers change
-        policy = normalize_policy(data["policy"] if "policy" in data else (existing["policy"] if existing else None))
-        token = str(data.get("token") or "") or (existing["refs"]["token"] if existing and same_forge(existing, forge, host)
-                                                 else old_tracker["token"] if old_tracker and same_forge(old_tracker, forge, host) else "")
-        secret = str(data.get("webhook_secret") or "") or (existing["refs"]["webhook_secret"] if existing else secrets.token_hex(16))
-        if len(secret) < 8:
-            raise ValueError("webhook_secret must be at least 8 characters")
-        enabled = bool(data.get("enabled", existing["enabled"] if existing else True))
-        bot = str(data.get("bot_login", existing["bot_login"] if existing else "")).strip()
-        now = now_iso()
-        token, secret = self._seal(token), self._seal(secret)
-        tracker_json = json.dumps({**tracker, "token": self._seal(tracker["token"])}) if tracker else ""
-        llm = {**llm, "api_key": self._seal(llm.get("api_key", ""))}
-        if llm.get("github_app"):
-            llm["github_app"] = {**llm["github_app"], "private_key": self._seal(llm["github_app"]["private_key"])}
-        team_id = existing["team_id"] if existing else None
-        if "team_id" in data:
-            team_id = data["team_id"] or None
-            if team_id is not None:
-                team = self.one("SELECT max_projects FROM teams WHERE id=?", (team_id,)) if isinstance(team_id, int) else None
-                if not team:
-                    raise ValueError("no such team")
-                have = self.one("SELECT COUNT(*) AS n FROM projects WHERE team_id=? AND id IS NOT ?", (team_id, project_id))["n"]  # type: ignore[index]
-                if (not existing or existing["team_id"] != team_id) and team["max_projects"] and have >= team["max_projects"]:
-                    raise ValueError(f"the team's quota of {team['max_projects']} projects is used up")
-        try:
+        p = projects.checked(data, existing, self.list_presets(), restricted=restricted)
+        llm = p["llm"] | {"api_key": self._seal(p["llm"]["api_key"])}
+        if app := llm.get("github_app"):
+            llm["github_app"] = app | {"private_key": self._seal(app["private_key"])}
+        tracker = p["tracker"]
+        row = {
+            "team_id": data.get("team_id", existing and existing["team_id"]) or None,
+            "name": p["name"], "forge": p["forge"], "repo": p["repo"], "host": p["host"], "enabled": int(p["enabled"]), "bot_login": p["bot_login"],
+            "token": self._seal(p["token"]), "webhook_secret": self._seal(p["webhook_secret"]),
+            "llm_json": json.dumps(llm), "policy_json": json.dumps(p["policy"]),
+            "tracker_json": json.dumps(tracker | {"token": self._seal(tracker["token"])}) if tracker else "",
+            "host_guarded": int(p["host_guarded"]), "updated_at": now_iso(),
+        }
+        with self.tx():
+            if row["team_id"] and (not existing or row["team_id"] != existing["team_id"]):
+                self._team_has_room(row["team_id"])
             if existing:
-                self.x(
-                    "UPDATE projects SET team_id=?, name=?, forge=?, repo=?, host=?, enabled=?, bot_login=?, token=?, "
-                    "webhook_secret=?, llm_json=?, policy_json=?, tracker_json=?, host_guarded=?, updated_at=? WHERE id=?",
-                    (team_id, name, forge, repo, host, int(enabled), bot, token, secret, json.dumps(llm), json.dumps(policy), tracker_json,
-                     int(host_guarded(existing, host, restricted)), now, project_id),
-                )
-                return project_id  # type: ignore[return-value]
-            return self.x(
-                "INSERT INTO projects(team_id, slug, name, forge, repo, host, enabled, bot_login, token, webhook_secret, "
-                "llm_json, policy_json, tracker_json, host_guarded, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (team_id, slug, name, forge, repo, host, int(enabled), bot, token, secret, json.dumps(llm), json.dumps(policy), tracker_json,
-                 int(host_guarded(None, host, restricted)), now, now),
-            ).lastrowid  # type: ignore[return-value]
-        except sqlite3.IntegrityError:
-            raise ValueError(f"project slug {slug!r} already exists") from None
+                self.x(f"UPDATE projects SET {', '.join(f'{c}=?' for c in row)} WHERE id=?", (*row.values(), project_id))
+                return existing["id"]
+            row |= {"slug": p["slug"], "created_at": row["updated_at"]}
+            try:
+                return self.x(f"INSERT INTO projects({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", tuple(row.values())).lastrowid  # type: ignore[return-value]
+            except sqlite3.IntegrityError:
+                raise ValueError(f"project slug {p['slug']!r} already exists") from None
+
+    def _team_has_room(self, team_id: Any) -> None:
+        team = self.one("SELECT max_projects FROM teams WHERE id=?", (team_id,)) if isinstance(team_id, int) else None
+        if not team:
+            raise ValueError("no such team")
+        have = self.q("SELECT COUNT(*) AS n FROM projects WHERE team_id=?", (team_id,))[0]["n"]
+        if team["max_projects"] and have >= team["max_projects"]:
+            raise ValueError(f"the team's quota of {team['max_projects']} projects is used up")
 
     def delete_project(self, project_id: int) -> None:
         self.x("DELETE FROM projects WHERE id = ?", (project_id,))
