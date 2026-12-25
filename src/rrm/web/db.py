@@ -11,9 +11,10 @@ import secrets
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 from urllib.parse import urlsplit
 
 from .. import urlguard
@@ -194,7 +195,7 @@ class WebDB:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fresh = not self.path.exists()
         self.instance = secrets.token_hex(6)
-        self._lock = threading.RLock()
+        self._lock, self._in_tx = threading.RLock(), False
         self._changed, self._version, self._data_version = threading.Condition(), 0, -1
         self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
@@ -279,7 +280,7 @@ class WebDB:
         All-or-nothing: a value that does not authenticate under the current key aborts and changes nothing."""
         n = 0
         with self._lock:
-            try:
+            with self.tx():
                 for r in self.conn.execute("SELECT id, token, webhook_secret, llm_json FROM projects").fetchall():
                     llm = json.loads(r["llm_json"])
                     llm["api_key"] = new.seal(self._open(llm.get("api_key", "")))
@@ -297,10 +298,6 @@ class WebDB:
                     n += bool(r["totp_secret"]) + bool(r["totp_pending"])
                     self.conn.execute("UPDATE users SET totp_secret=?, totp_pending=? WHERE id=?", (
                         new.seal(self._open(r["totp_secret"])), new.seal(self._open(r["totp_pending"])), r["id"]))
-                self.conn.commit()
-            except Exception:
-                self.conn.rollback()
-                raise
             self.box = new
         return n
 
@@ -317,13 +314,34 @@ class WebDB:
         return rows[0] if rows else None
 
     def x(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
+        """Run one write: its own transaction, or part of the surrounding `tx()`."""
+        with self.tx():
+            return self.conn.execute(sql, tuple(params))
+
+    @contextmanager
+    def tx(self, *, quiet: bool = False) -> Iterator[None]:
+        """All writes inside commit together or not at all; other threads and other instances wait.
+
+        A nested `tx()` joins the outer one. Keep network calls out: the whole database is locked for writing meanwhile."""
         with self._lock:
-            cur = self.conn.execute(sql, tuple(params))
-            self.conn.commit()
-        with self._changed:  # wakes live-update streams; job log lines deliberately do not
-            self._version += 1
-            self._changed.notify_all()
-        return cur
+            if self._in_tx:
+                yield
+                return
+            self.conn.execute("BEGIN IMMEDIATE")
+            self._in_tx, before = True, self.conn.total_changes
+            try:
+                yield
+                self.conn.commit()
+            except BaseException:
+                self.conn.rollback()
+                raise
+            finally:
+                self._in_tx = False
+            changed = self.conn.total_changes != before
+        if changed and not quiet:  # wakes live-update streams; job log lines deliberately do not
+            with self._changed:
+                self._version += 1
+                self._changed.notify_all()
 
     def wait_change(self, seen: int, timeout: float) -> int:
         """Block up to `timeout` s until some write happened after version `seen`; returns the current version."""
@@ -518,11 +536,10 @@ class WebDB:
     def new_recovery_codes(self, user_id: int) -> list[str]:
         """Replace the user's single-use recovery codes; the plain codes are returned once and never stored."""
         codes = [f"{secrets.token_hex(3)}-{secrets.token_hex(3)}" for _ in range(self.RECOVERY_CODES)]
-        with self._lock:
+        with self.tx():
             self.conn.execute("DELETE FROM recovery_codes WHERE user_id = ?", (user_id,))
             self.conn.executemany("INSERT INTO recovery_codes(code_hash, user_id) VALUES (?,?)",
                                   [(self._recovery_hash(c), user_id) for c in codes])
-            self.conn.commit()
         return codes
 
     def recovery_left(self, user_id: int) -> int:
@@ -538,7 +555,7 @@ class WebDB:
 
         if not re.fullmatch(r"\s*\d{3}\s?\d{3}\s*", code):  # not shaped like an authenticator code: try a recovery code
             return self.use_recovery_code(user["id"], code)
-        with self._lock:
+        with self.tx():
             last = self.one("SELECT totp_last FROM users WHERE id = ?", (user["id"],))["totp_last"]
             step = totp.verify(self.totp_secret(user), code, last)
             if step is None:
@@ -868,11 +885,10 @@ class WebDB:
     JOB_LOG_CHARS = 4000
 
     def add_job_log(self, job_id: int, level: str, msg: str) -> None:
-        with self._lock:
+        with self.tx(quiet=True):
             if self.conn.execute("SELECT COUNT(*) FROM job_logs WHERE job_id=?", (job_id,)).fetchone()[0] < self.JOB_LOG_LINES:
                 self.conn.execute("INSERT INTO job_logs(job_id, ts, level, msg) VALUES (?,?,?,?)",
                                   (job_id, now_iso(), level, msg[: self.JOB_LOG_CHARS]))
-                self.conn.commit()
 
     def job_logs(self, job_id: int) -> list[dict[str, Any]]:
         return self.q("SELECT ts, level, msg FROM job_logs WHERE job_id=? ORDER BY id", (job_id,))
@@ -1078,18 +1094,13 @@ class WebDB:
 
     def join_invite(self, invite: dict[str, Any], user: dict[str, Any]) -> None:
         """Give an existing account the invitation's project role. An invitation that would add nothing is not used up."""
-        with self._lock:
+        with self.tx():
             have = max((user["role"], self.member_roles(user["id"]).get(invite["project_id"], "member")), key=ACCOUNT_ROLES.index)
             if ACCOUNT_ROLES.index(have) >= ACCOUNT_ROLES.index(invite["role"]):
                 raise ValueError("you already have this access to the project")
-            try:
-                self._use_invite(invite)
-                self.conn.execute("INSERT INTO project_members(project_id, user_id, role) VALUES (?,?,?) "
-                                  "ON CONFLICT(project_id, user_id) DO UPDATE SET role=excluded.role", (invite["project_id"], user["id"], invite["role"]))
-                self.conn.commit()
-            except BaseException:
-                self.conn.rollback()
-                raise
+            self._use_invite(invite)
+            self.conn.execute("INSERT INTO project_members(project_id, user_id, role) VALUES (?,?,?) "
+                              "ON CONFLICT(project_id, user_id) DO UPDATE SET role=excluded.role", (invite["project_id"], user["id"], invite["role"]))
 
     def accept_invite(self, invite: dict[str, Any], username: str, password: str) -> int:
         """Create a member account with the invitation's project role. Use count, account and role are saved together or not at all."""
@@ -1100,18 +1111,13 @@ class WebDB:
         if len(password) < 8:
             raise ValueError("password must be at least 8 characters")
         pw_hash = hash_password(password)
-        with self._lock:
-            try:
-                self._use_invite(invite)
-                if self.conn.execute("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (username,)).fetchone():
-                    raise ValueError(f"user {username!r} already exists")
-                uid = self.conn.execute("INSERT INTO users(username, pw_hash, created_at, role) VALUES (?,?,?,'member')",
-                                        (username, pw_hash, now_iso())).lastrowid
-                self.conn.execute("INSERT INTO project_members(project_id, user_id, role) VALUES (?,?,?)", (invite["project_id"], uid, invite["role"]))
-                self.conn.commit()
-            except BaseException:
-                self.conn.rollback()
-                raise
+        with self.tx():
+            self._use_invite(invite)
+            if self.conn.execute("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (username,)).fetchone():
+                raise ValueError(f"user {username!r} already exists")
+            uid = self.conn.execute("INSERT INTO users(username, pw_hash, created_at, role) VALUES (?,?,?,'member')",
+                                    (username, pw_hash, now_iso())).lastrowid
+            self.conn.execute("INSERT INTO project_members(project_id, user_id, role) VALUES (?,?,?)", (invite["project_id"], uid, invite["role"]))
         return uid  # type: ignore[return-value]
 
     # ---- LLM usage ---------------------------------------------------------------------

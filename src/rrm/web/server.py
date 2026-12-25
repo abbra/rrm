@@ -1092,7 +1092,7 @@ class App:
             if not project:
                 continue
             prefix = f"{project['slug']} #{i['ref']}: "
-            with self.db._lock:  # read and delete the same rows
+            with self.db.tx():  # read and delete the same rows
                 rows = self.db.q("SELECT id, detail FROM audit WHERE action='needinfo_note' AND substr(detail, 1, ?)=?", (len(prefix), prefix))
                 for r in rows:
                     self.db.x("DELETE FROM audit WHERE id=?", (r["id"],))
