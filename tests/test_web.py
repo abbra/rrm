@@ -21,7 +21,7 @@ import pytest
 
 from helpers import BAD_DIFF, FakeIdP, Harness, MockForge, end_job, issue_payload, login_as, make_project, pr_payload
 from rrm.topics import TopicClassifier
-from rrm.web import accounts, connect, followups, jobs, outbox
+from rrm.web import accounts, connect, followups, jobs, outbox, worker
 from rrm.web.db import WebDB, now_iso
 from rrm.web.policy import normalize_policy
 from rrm.web.server import App, make_server
@@ -1430,12 +1430,12 @@ def test_manually_run_only_selected_ready_job_with_project_authorization(web: Ha
     admin_cookie = web.cookie
     started, release = threading.Event(), threading.Event()
 
-    def review(project, job):
+    def review(run: Any) -> str:
         started.set()
         assert release.wait(5)
         return ""
 
-    monkeypatch.setattr(web.worker, "_review_pr", review)
+    monkeypatch.setitem(worker.HANDLERS, "review_pr", review)
     try:
         web.cookie = ""
         assert web.req("POST", "/api/login", {"username": "viewer", "password": web.password})[0] == 200
@@ -1829,7 +1829,7 @@ def test_llm_issue_review_requires_approval_and_survives_duplicate_correction(we
             }))
 
     stub = Stub()
-    monkeypatch.setattr(web.worker, "_llm", lambda project: stub)
+    monkeypatch.setattr(connect, "project_llm", lambda project, model="": stub)
     p = make_project(web, publish={"pr_review": "manual", "issue_triage": "auto"},
                      auto_publish_min_confidence=0, duplicate_action="comment_close")
     web.hook(p, "issues", issue_payload(1, "Crash", "Empty input crashes. ```\nlogs\n```", "2026-12-01T10:00:00+00:00"), "llm1")
