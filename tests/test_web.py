@@ -4546,9 +4546,9 @@ def test_member_sees_only_their_projects(web: Harness) -> None:
     web.db.set_member(mine["id"], "ann", "admin")
     # every readable endpoint: refused, or without a trace of the other project
     seen = set()
-    for method, pattern, _fn, auth in web.app.routes:
+    for method, pattern, _fn, role, _scope in web.app.routes:
         path = pattern.pattern[1:-1]
-        if method != "GET" or not auth or "(" in path or path == "/api/stream":
+        if method != "GET" or role == "public" or "(" in path or path == "/api/stream":
             continue
         req = urllib.request.Request(web.base + path, headers={"Cookie": web.cookie})
         try:
@@ -4558,7 +4558,7 @@ def test_member_sees_only_their_projects(web: Harness) -> None:
             continue
         seen.add(path)
         assert "hidden" not in text.lower() and "Secret team" not in text, path
-    assert web.app.MEMBER_LISTS - {"/api/stream"} <= seen and "/api/audit" not in seen and "/api/channels" not in seen
+    assert {r.pattern.pattern[1:-1] for r in web.app.routes if r.scope == "filtered"} - {"/api/stream"} <= seen and "/api/audit" not in seen and "/api/channels" not in seen
     after = web.req("GET", "/api/dashboard")[1]
     assert before["projects"] == 2 and after["projects"] == 1 and after["outbox_pending"] == before["outbox_pending"] - 1
     for path in ("/api/outbox?status=all&counts=1", "/api/jobs", "/api/events", "/api/deliveries"):

@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from .. import urlguard
 from ..storage.sync import StoreBundle
+from .access import Route, admits, can, is_admin, visible, visible_rows
 from . import accounts, jobs, mail, needinfo, openapi, outbox, releasenotes, sarif, typestate, workflow
 from ..forges import BugzillaForgeAdapter, ForgeUnsupported, format_review_markdown
 from ..models import ReviewFinding, ReviewRecord
@@ -166,12 +167,12 @@ class App:
         self.setup_token = secrets.token_urlsafe(16) if db.user_count() == 0 else ""
         self._failures: dict[str, list[float]] = {}
         self._lock = threading.Lock()
-        self.routes: list[tuple[str, re.Pattern[str], Callable[..., Any], bool]] = []
+        self.routes: list[Route] = []
         self._register()
 
     # ---- helpers --------------------------------------------------------------------
-    def route(self, method: str, pattern: str, fn: Callable[..., Any], auth: bool = True) -> None:
-        self.routes.append((method, re.compile(f"^{pattern}$"), fn, auth))
+    def route(self, method: str, pattern: str, fn: Callable[..., Any], *, role: str, scope: str = "global") -> None:
+        self.routes.append(Route.of(method, pattern, fn, role, scope))
 
     def client_ip(self, peer: str, forwarded: str) -> str:
         """Peer address, or the right-most X-Forwarded-For entry that is not itself a trusted proxy."""
@@ -241,145 +242,145 @@ class App:
     # ---- routes ---------------------------------------------------------------------
     def _register(self) -> None:
         r = self.route
-        r("GET", "/healthz", lambda c: {"ok": True}, auth=False)
-        r("GET", "/metrics", self.metrics, auth=False)
-        r("GET", "/api/openapi.json", lambda c: openapi.build(self.routes, required_role), auth=False)
-        r("GET", "/api/stream", self.stream)
-        r("GET", "/api/session", self.session, auth=False)
-        r("POST", "/api/setup", self.setup, auth=False)
+        r("GET", "/healthz", lambda c: {"ok": True}, role="public")
+        r("GET", "/metrics", self.metrics, role="public")
+        r("GET", "/api/openapi.json", lambda c: openapi.build(self.routes), role="public")
+        r("GET", "/api/stream", self.stream, role="viewer", scope="filtered")
+        r("GET", "/api/session", self.session, role="public")
+        r("POST", "/api/setup", self.setup, role="public")
         for method, handler in (("GET", self.scim_list), ("POST", self.scim_create)):
-            r(method, r"/scim/v2/Users", handler, auth=False)
+            r(method, r"/scim/v2/Users", handler, role="public")
         for method, handler in (("GET", self.scim_get), ("PUT", self.scim_replace), ("PATCH", self.scim_patch), ("DELETE", self.scim_delete)):
-            r(method, r"/scim/v2/Users/([^/]+)", handler, auth=False)
-        r("GET", r"/scim/v2/ServiceProviderConfig", lambda c: self._scim(c, lambda: scim.service_provider_config()), auth=False)
-        r("GET", "/api/oidc/login", self.oidc_login, auth=False)
-        r("GET", "/api/oidc/callback", self.oidc_callback, auth=False)
-        r("POST", "/api/login", self.login, auth=False)
-        r("POST", "/api/logout", self.logout)
-        r("GET", "/api/dashboard", self.dashboard)
-        r("GET", "/api/workflow", lambda c: workflow.build(self.db, c.user))
-        r("GET", "/api/needinfo", self.needinfo_list)
-        r("GET", "/api/needinfo/export", self.needinfo_export)
-        r("POST", "/api/needinfo/remind", self.needinfo_remind)
-        r("POST", "/api/needinfo/drop", self.needinfo_drop)
-        r("POST", "/api/needinfo/close", self.needinfo_close)
-        r("POST", "/api/needinfo/reassign", self.needinfo_reassign)
-        r("POST", "/api/needinfo/message", self.needinfo_message)
-        r("POST", "/api/needinfo/snooze", self.needinfo_snooze)
-        r("POST", "/api/needinfo/note", self.needinfo_note)
-        r("GET", "/api/needinfo/notes", self.needinfo_notes)
-        r("GET", "/api/needinfo/notes/export", self.needinfo_notes_export)
-        r("POST", "/api/needinfo/notes/delete", self.needinfo_notes_delete)
-        r("GET", "/api/projects", lambda c: {"items": [self.project_public(p, reveal=self._can(c, p["id"], "admin")) for p in self.db.list_projects() if self._can(c, p["id"], "viewer")]})
-        r("POST", "/api/projects", self.project_create)
-        r("POST", "/api/bugzilla/products", self.bugzilla_products)
-        r("POST", "/api/projects/import", self.project_import)
-        r("GET", r"/api/projects/(\d+)/export", self.project_export)
-        r("POST", r"/api/projects/(\d+)/erase", self.project_erase)
-        r("POST", r"/api/projects/(\d+)/webhook", self.project_register_webhook)
-        r("GET", r"/api/projects/(\d+)", self.project_get)
-        r("PUT", r"/api/projects/(\d+)", self.project_update)
-        r("DELETE", r"/api/projects/(\d+)", self.project_delete)
-        r("POST", r"/api/projects/(\d+)/test", self.project_test)
-        r("POST", r"/api/projects/(\d+)/sync", self.project_sync)
-        r("POST", r"/api/projects/(\d+)/poll", self.project_poll)
-        r("POST", r"/api/projects/(\d+)/enqueue", self.project_enqueue)
-        r("POST", r"/api/projects/(\d+)/redeliver-selected", self.redeliver_selected)
-        r("POST", r"/api/projects/(\d+)/redeliver-all", self.redeliver_all)
-        r("POST", r"/api/projects/(\d+)/redeliver-range", self.redeliver_range)
-        r("POST", r"/api/projects/(\d+)/redeliver-failed", self.redeliver_failed)
-        r("POST", r"/api/projects/(\d+)/redeliver-ignored", self.redeliver_ignored)
-        r("GET", r"/api/projects/(\d+)/memory", self.project_memory)
-        r("GET", r"/api/projects/(\d+)/threshold", self.project_threshold)
-        r("GET", r"/api/projects/(\d+)/release-notes", self.project_release_notes)
-        r("POST", r"/api/projects/(\d+)/backtest", self.project_backtest)
-        r("GET", r"/api/projects/(\d+)/usage", self.project_usage)
-        r("GET", r"/api/projects/(\d+)/members", lambda c, pid: {"items": self.db.members(self._project(pid)["id"]), "roles": list(ROLES)})
-        r("PUT", r"/api/projects/(\d+)/members", self.member_set)
-        r("GET", r"/api/projects/(\d+)/invites", self.invite_list)
-        r("POST", r"/api/projects/(\d+)/invites", self.invite_create)
-        r("DELETE", r"/api/projects/(\d+)/invites/(\d+)", self.invite_revoke)
-        r("POST", "/api/invite", self.invite_info, auth=False)
-        r("POST", "/api/invite/accept", self.invite_accept, auth=False)
-        r("POST", "/api/invite/join", self.invite_join)
-        r("GET", "/api/policy/defaults", lambda c: DEFAULT_POLICY)
-        r("GET", "/api/presets", lambda c: {"items": self.db.list_presets() if c.user["role"] != "member" or "admin" in self.db.member_roles(c.user["id"]).values() else []})
-        r("GET", "/api/presets/export", self.preset_export)
-        r("POST", "/api/presets/import", self.preset_import)
-        r("POST", "/api/presets", lambda c: self.preset_save(c, None))
-        r("PUT", r"/api/presets/(\d+)", lambda c, pid: self.preset_save(c, int(pid)))
-        r("DELETE", r"/api/presets/(\d+)", self.preset_delete)
-        r("GET", "/api/teams", lambda c: {"items": self._teams(c), "roles": list(ROLES)})
-        r("POST", "/api/teams", lambda c: self._team_write(c, None))
-        r("PUT", r"/api/teams/(\d+)", lambda c, tid: self._team_write(c, int(tid)))
-        r("DELETE", r"/api/teams/(\d+)", self.team_delete)
-        r("PUT", r"/api/teams/(\d+)/members", self.team_member_set)
-        r("DELETE", r"/api/teams/(\d+)/members/([^/]+)", self.team_member_remove)
-        r("DELETE", r"/api/projects/(\d+)/members/([^/]+)", self.member_remove)
-        r("GET", "/api/outbox", self.outbox_list)
-        r("POST", "/api/outbox/bulk", self.outbox_bulk)
-        r("GET", r"/api/outbox/(\d+)", lambda c, i: self._outbox_public(self._outbox(i), True))
-        r("PUT", r"/api/outbox/(\d+)", self.outbox_edit)
-        r("GET", r"/api/outbox/(\d+)/diff", self.outbox_diff)
-        r("GET", r"/api/outbox/(\d+)/compare", self.outbox_compare)
-        r("POST", r"/api/outbox/(\d+)/findings", self.outbox_finding)
-        r("POST", r"/api/outbox/(\d+)/(approve|drop|requeue)", self.outbox_decide)
-        r("POST", r"/api/outbox/(\d+)/duplicate", self.outbox_duplicate)
-        r("POST", r"/api/outbox/(\d+)/assign", self.outbox_assign)
-        r("GET", "/api/jobs", self.jobs_list)
-        r("GET", r"/api/jobs/(\d+)", self.job_detail)
-        r("POST", r"/api/jobs/(\d+)/retry", self.job_retry)
-        r("POST", r"/api/jobs/(\d+)/cancel", self.job_cancel)
-        r("POST", r"/api/jobs/(\d+)/priority", self.job_priority)
-        r("POST", r"/api/jobs/(\d+)/run", self.job_run)
-        r("GET", "/api/events", self.events_list)
-        r("GET", "/api/deliveries", self.deliveries_list)
-        r("POST", r"/api/deliveries/(\d+)/redeliver", self.redeliver)
-        r("GET", "/api/stats/feedback", self.feedback_stats)
-        r("GET", "/api/stats/trends", self.trends)
-        r("GET", "/api/stats/process", self.process_stats)
+            r(method, r"/scim/v2/Users/([^/]+)", handler, role="public")
+        r("GET", r"/scim/v2/ServiceProviderConfig", lambda c: self._scim(c, lambda: scim.service_provider_config()), role="public")
+        r("GET", "/api/oidc/login", self.oidc_login, role="public")
+        r("GET", "/api/oidc/callback", self.oidc_callback, role="public")
+        r("POST", "/api/login", self.login, role="public")
+        r("POST", "/api/logout", self.logout, role="member")
+        r("GET", "/api/dashboard", self.dashboard, role="viewer", scope="filtered")
+        r("GET", "/api/workflow", lambda c: workflow.build(self.db, c.user), role="viewer", scope="filtered")
+        r("GET", "/api/needinfo", self.needinfo_list, role="viewer", scope="filtered")
+        r("GET", "/api/needinfo/export", self.needinfo_export, role="admin")
+        r("POST", "/api/needinfo/remind", self.needinfo_remind, role="admin")
+        r("POST", "/api/needinfo/drop", self.needinfo_drop, role="admin")
+        r("POST", "/api/needinfo/close", self.needinfo_close, role="admin")
+        r("POST", "/api/needinfo/reassign", self.needinfo_reassign, role="admin")
+        r("POST", "/api/needinfo/message", self.needinfo_message, role="admin")
+        r("POST", "/api/needinfo/snooze", self.needinfo_snooze, role="admin")
+        r("POST", "/api/needinfo/note", self.needinfo_note, role="admin")
+        r("GET", "/api/needinfo/notes", self.needinfo_notes, role="admin")
+        r("GET", "/api/needinfo/notes/export", self.needinfo_notes_export, role="admin")
+        r("POST", "/api/needinfo/notes/delete", self.needinfo_notes_delete, role="admin")
+        r("GET", "/api/projects", lambda c: {"items": [self.project_public(p, reveal=can(c, p["id"], "admin")) for p in self.db.list_projects() if can(c, p["id"], "viewer")]}, role="viewer", scope="filtered")
+        r("POST", "/api/projects", self.project_create, role="admin")
+        r("POST", "/api/bugzilla/products", self.bugzilla_products, role="admin", scope="body")
+        r("POST", "/api/projects/import", self.project_import, role="admin")
+        r("GET", r"/api/projects/(\d+)/export", self.project_export, role="viewer", scope="project")
+        r("POST", r"/api/projects/(\d+)/erase", self.project_erase, role="admin", scope="project")
+        r("POST", r"/api/projects/(\d+)/webhook", self.project_register_webhook, role="admin", scope="project")
+        r("GET", r"/api/projects/(\d+)", self.project_get, role="viewer", scope="project")
+        r("PUT", r"/api/projects/(\d+)", self.project_update, role="admin", scope="project")
+        r("DELETE", r"/api/projects/(\d+)", self.project_delete, role="admin")
+        r("POST", r"/api/projects/(\d+)/test", self.project_test, role="admin", scope="project")
+        r("POST", r"/api/projects/(\d+)/sync", self.project_sync, role="admin", scope="project")
+        r("POST", r"/api/projects/(\d+)/poll", self.project_poll, role="admin", scope="project")
+        r("POST", r"/api/projects/(\d+)/enqueue", self.project_enqueue, role="admin", scope="project")
+        r("POST", r"/api/projects/(\d+)/redeliver-selected", self.redeliver_selected, role="admin", scope="project")
+        r("POST", r"/api/projects/(\d+)/redeliver-all", self.redeliver_all, role="admin", scope="project")
+        r("POST", r"/api/projects/(\d+)/redeliver-range", self.redeliver_range, role="admin", scope="project")
+        r("POST", r"/api/projects/(\d+)/redeliver-failed", self.redeliver_failed, role="admin", scope="project")
+        r("POST", r"/api/projects/(\d+)/redeliver-ignored", self.redeliver_ignored, role="admin", scope="project")
+        r("GET", r"/api/projects/(\d+)/memory", self.project_memory, role="viewer", scope="project")
+        r("GET", r"/api/projects/(\d+)/threshold", self.project_threshold, role="viewer", scope="project")
+        r("GET", r"/api/projects/(\d+)/release-notes", self.project_release_notes, role="viewer", scope="project")
+        r("POST", r"/api/projects/(\d+)/backtest", self.project_backtest, role="admin", scope="project")
+        r("GET", r"/api/projects/(\d+)/usage", self.project_usage, role="viewer", scope="project")
+        r("GET", r"/api/projects/(\d+)/members", lambda c, pid: {"items": self.db.members(self._project(pid)["id"]), "roles": list(ROLES)}, role="viewer", scope="project")
+        r("PUT", r"/api/projects/(\d+)/members", self.member_set, role="admin", scope="project")
+        r("GET", r"/api/projects/(\d+)/invites", self.invite_list, role="admin", scope="project")
+        r("POST", r"/api/projects/(\d+)/invites", self.invite_create, role="admin", scope="project")
+        r("DELETE", r"/api/projects/(\d+)/invites/(\d+)", self.invite_revoke, role="admin", scope="project")
+        r("POST", "/api/invite", self.invite_info, role="public")
+        r("POST", "/api/invite/accept", self.invite_accept, role="public")
+        r("POST", "/api/invite/join", self.invite_join, role="member")
+        r("GET", "/api/policy/defaults", lambda c: DEFAULT_POLICY, role="viewer")
+        r("GET", "/api/presets", lambda c: {"items": self.db.list_presets() if c.user["role"] != "member" or "admin" in self.db.member_roles(c.user["id"]).values() else []}, role="viewer", scope="filtered")
+        r("GET", "/api/presets/export", self.preset_export, role="viewer")
+        r("POST", "/api/presets/import", self.preset_import, role="admin")
+        r("POST", "/api/presets", lambda c: self.preset_save(c, None), role="admin")
+        r("PUT", r"/api/presets/(\d+)", lambda c, pid: self.preset_save(c, int(pid)), role="admin")
+        r("DELETE", r"/api/presets/(\d+)", self.preset_delete, role="admin")
+        r("GET", "/api/teams", lambda c: {"items": self._teams(c), "roles": list(ROLES)}, role="viewer", scope="filtered")
+        r("POST", "/api/teams", lambda c: self._team_write(c, None), role="admin")
+        r("PUT", r"/api/teams/(\d+)", lambda c, tid: self._team_write(c, int(tid)), role="admin")
+        r("DELETE", r"/api/teams/(\d+)", self.team_delete, role="admin")
+        r("PUT", r"/api/teams/(\d+)/members", self.team_member_set, role="admin")
+        r("DELETE", r"/api/teams/(\d+)/members/([^/]+)", self.team_member_remove, role="admin")
+        r("DELETE", r"/api/projects/(\d+)/members/([^/]+)", self.member_remove, role="admin", scope="project")
+        r("GET", "/api/outbox", self.outbox_list, role="viewer", scope="filtered")
+        r("POST", "/api/outbox/bulk", self.outbox_bulk, role="approver", scope="any")
+        r("GET", r"/api/outbox/(\d+)", lambda c, i: self._outbox_public(self._outbox(i), True), role="viewer", scope="outbox")
+        r("PUT", r"/api/outbox/(\d+)", self.outbox_edit, role="approver", scope="outbox")
+        r("GET", r"/api/outbox/(\d+)/diff", self.outbox_diff, role="viewer", scope="outbox")
+        r("GET", r"/api/outbox/(\d+)/compare", self.outbox_compare, role="viewer", scope="outbox")
+        r("POST", r"/api/outbox/(\d+)/findings", self.outbox_finding, role="approver", scope="outbox")
+        r("POST", r"/api/outbox/(\d+)/(approve|drop|requeue)", self.outbox_decide, role="approver", scope="outbox")
+        r("POST", r"/api/outbox/(\d+)/duplicate", self.outbox_duplicate, role="approver", scope="outbox")
+        r("POST", r"/api/outbox/(\d+)/assign", self.outbox_assign, role="approver", scope="outbox")
+        r("GET", "/api/jobs", self.jobs_list, role="viewer", scope="filtered")
+        r("GET", r"/api/jobs/(\d+)", self.job_detail, role="viewer", scope="jobs")
+        r("POST", r"/api/jobs/(\d+)/retry", self.job_retry, role="admin", scope="jobs")
+        r("POST", r"/api/jobs/(\d+)/cancel", self.job_cancel, role="admin", scope="jobs")
+        r("POST", r"/api/jobs/(\d+)/priority", self.job_priority, role="admin", scope="jobs")
+        r("POST", r"/api/jobs/(\d+)/run", self.job_run, role="admin", scope="jobs")
+        r("GET", "/api/events", self.events_list, role="viewer", scope="filtered")
+        r("GET", "/api/deliveries", self.deliveries_list, role="viewer", scope="filtered")
+        r("POST", r"/api/deliveries/(\d+)/redeliver", self.redeliver, role="admin")
+        r("GET", "/api/stats/feedback", self.feedback_stats, role="viewer", scope="filtered")
+        r("GET", "/api/stats/trends", self.trends, role="viewer", scope="filtered")
+        r("GET", "/api/stats/process", self.process_stats, role="viewer", scope="filtered")
         r("GET", "/api/channels", lambda c: {"items": [self._channel_public(x) for x in self.db.list_channels()],
-                                             "events": list(EVENTS), "kinds": list(KINDS)})
-        r("POST", "/api/channels", self.channel_save)
-        r("PUT", r"/api/channels/(\d+)", self.channel_save)
-        r("DELETE", r"/api/channels/(\d+)", self.channel_delete)
-        r("POST", r"/api/channels/(\d+)/test", self.channel_test)
+                                             "events": list(EVENTS), "kinds": list(KINDS)}, role="admin")
+        r("POST", "/api/channels", self.channel_save, role="admin")
+        r("PUT", r"/api/channels/(\d+)", self.channel_save, role="admin")
+        r("DELETE", r"/api/channels/(\d+)", self.channel_delete, role="admin")
+        r("POST", r"/api/channels/(\d+)/test", self.channel_test, role="admin")
         r("GET", "/api/users", lambda c: {
-            "items": self.db.q("SELECT id, username, role, created_at FROM users ORDER BY id") if _is_admin(c) else [],
-            "me": c.user["username"], "role": c.user["role"], "roles": list(ACCOUNT_ROLES)})
-        r("PUT", r"/api/users/(\d+)", self.user_update)
-        r("GET", "/api/me/filters", self.filter_list)
-        r("POST", "/api/me/filters", self.filter_save)
-        r("DELETE", r"/api/me/filters/(\d+)", self.filter_delete)
-        r("GET", "/api/me/passkeys", self.passkey_list)
-        r("POST", "/api/me/passkeys/begin", self.passkey_begin)
-        r("POST", "/api/me/passkeys/finish", self.passkey_finish)
-        r("DELETE", r"/api/me/passkeys/(\d+)", self.passkey_delete)
-        r("POST", "/api/passkey/login/begin", self.passkey_login_begin, auth=False)
-        r("POST", "/api/passkey/login/finish", self.passkey_login_finish, auth=False)
-        r("GET", "/api/me/totp", self.totp_status)
-        r("POST", "/api/me/totp/setup", self.totp_setup)
-        r("POST", "/api/me/totp/enable", self.totp_enable)
-        r("POST", "/api/me/totp/disable", self.totp_disable)
-        r("POST", "/api/me/totp/recovery-codes", self.totp_recovery)
-        r("GET", "/api/me/tokens", self.tokens_list)
-        r("POST", "/api/me/tokens", self.token_create)
-        r("GET", "/api/me/sessions", self.sessions_list)
-        r("POST", "/api/me/sessions/revoke-others", self.sessions_revoke_others)
-        r("DELETE", r"/api/me/sessions/(\d+)", self.session_revoke)
-        r("DELETE", r"/api/me/tokens/(\d+)", self.token_delete)
-        r("POST", "/api/users", self.user_create)
-        r("DELETE", r"/api/users/(\d+)", self.user_delete)
-        r("POST", "/api/password", self.password)
-        r("GET", "/api/audit", self.audit_list)
-        r("GET", "/api/audit/export", self.audit_export)
-        r("GET", "/api/audit/feed", self.event_feed)
-        r("POST", "/api/maintenance/cleanup", self.cleanup_now)
-        r("POST", r"/hooks/([a-z0-9-]+)", self.webhook, auth=False)
-        r("POST", r"/hooks/([a-z0-9-]+)/issues", lambda c, slug: self.webhook(c, slug, tracker=True), auth=False)
-        r("POST", r"/hooks/([a-z0-9-]+)/sarif", self.sarif_upload, auth=False)
-        r("POST", "/integrations/slack", self.slack_action, auth=False)
-        r("POST", r"/hooks/([a-z0-9-]+)/mail", lambda c, slug: self.webhook(c, slug, handle_mail), auth=False)
+            "items": self.db.q("SELECT id, username, role, created_at FROM users ORDER BY id") if is_admin(c) else [],
+            "me": c.user["username"], "role": c.user["role"], "roles": list(ACCOUNT_ROLES)}, role="viewer", scope="filtered")
+        r("PUT", r"/api/users/(\d+)", self.user_update, role="admin")
+        r("GET", "/api/me/filters", self.filter_list, role="member")
+        r("POST", "/api/me/filters", self.filter_save, role="member")
+        r("DELETE", r"/api/me/filters/(\d+)", self.filter_delete, role="member")
+        r("GET", "/api/me/passkeys", self.passkey_list, role="member")
+        r("POST", "/api/me/passkeys/begin", self.passkey_begin, role="member")
+        r("POST", "/api/me/passkeys/finish", self.passkey_finish, role="member")
+        r("DELETE", r"/api/me/passkeys/(\d+)", self.passkey_delete, role="member")
+        r("POST", "/api/passkey/login/begin", self.passkey_login_begin, role="public")
+        r("POST", "/api/passkey/login/finish", self.passkey_login_finish, role="public")
+        r("GET", "/api/me/totp", self.totp_status, role="member")
+        r("POST", "/api/me/totp/setup", self.totp_setup, role="member")
+        r("POST", "/api/me/totp/enable", self.totp_enable, role="member")
+        r("POST", "/api/me/totp/disable", self.totp_disable, role="member")
+        r("POST", "/api/me/totp/recovery-codes", self.totp_recovery, role="member")
+        r("GET", "/api/me/tokens", self.tokens_list, role="member")
+        r("POST", "/api/me/tokens", self.token_create, role="member")
+        r("GET", "/api/me/sessions", self.sessions_list, role="member")
+        r("POST", "/api/me/sessions/revoke-others", self.sessions_revoke_others, role="member")
+        r("DELETE", r"/api/me/sessions/(\d+)", self.session_revoke, role="member")
+        r("DELETE", r"/api/me/tokens/(\d+)", self.token_delete, role="member")
+        r("POST", "/api/users", self.user_create, role="admin")
+        r("DELETE", r"/api/users/(\d+)", self.user_delete, role="admin")
+        r("POST", "/api/password", self.password, role="member")
+        r("GET", "/api/audit", self.audit_list, role="admin")
+        r("GET", "/api/audit/export", self.audit_export, role="admin")
+        r("GET", "/api/audit/feed", self.event_feed, role="admin")
+        r("POST", "/api/maintenance/cleanup", self.cleanup_now, role="admin")
+        r("POST", r"/hooks/([a-z0-9-]+)", self.webhook, role="public")
+        r("POST", r"/hooks/([a-z0-9-]+)/issues", lambda c, slug: self.webhook(c, slug, tracker=True), role="public")
+        r("POST", r"/hooks/([a-z0-9-]+)/sarif", self.sarif_upload, role="public")
+        r("POST", "/integrations/slack", self.slack_action, role="public")
+        r("POST", r"/hooks/([a-z0-9-]+)/mail", lambda c, slug: self.webhook(c, slug, handle_mail), role="public")
 
     MAX_STREAMS = 64
 
@@ -440,6 +441,7 @@ class App:
 
     # ---- auth -----------------------------------------------------------------------
     def session(self, c: "Request") -> dict[str, Any]:
+        c.user = self.db.session_user(c.cookie_token)  # public: it also tells the page that nobody is signed in
         return {"authenticated": bool(c.user), "setup_required": bool(self.setup_token),
                 "username": c.user["username"] if c.user else "", "role": c.user["role"] if c.user else "", "public_url": self.public_url, "oidc": self.oidc is not None, "ldap": self.ldap is not None, "passkeys": bool(self.public_url),
                 "memberships": self.db.member_roles(c.user["id"]) if c.user else {}}
@@ -848,7 +850,7 @@ class App:
             "triage": ("outbox", "created_at", "kind='issue_triage'"), "published": ("outbox", "published_at", "status='published'"),
             "dropped": ("outbox", "decided_at", "status='dropped'"), "jobs_failed": ("jobs", "finished_at", "status='failed'")}
         for key, (table, col, cond) in queries.items():
-            where = [f"substr({col},1,10) >= ?", self._scope(c)] + ([cond] if cond else []) + (["project_id = ?"] if pid else [])
+            where = [f"substr({col},1,10) >= ?", visible_rows(c)] + ([cond] if cond else []) + (["project_id = ?"] if pid else [])
             for r in self.db.q(f"SELECT substr({col},1,10) AS day, COUNT(*) AS n FROM {table} WHERE {' AND '.join(where)} GROUP BY day",
                                [span[0], *([pid] if pid else [])]):
                 if r["day"] in series[key]:
@@ -867,7 +869,7 @@ class App:
 
         out = []
         for p in self.db.list_projects():
-            if not self._can(c, p["id"], "viewer"):
+            if not can(c, p["id"], "viewer"):
                 continue
             rows = self.db.q("SELECT created_at, decided_at, published_at, status, auto, json_extract(detail_json, '$.sla_alerted') AS alerted "
                              "FROM outbox WHERE project_id = ? AND created_at >= ?", (p["id"], since))
@@ -887,16 +889,16 @@ class App:
                 "SUM(status IN ('approved','publishing','published','failed') AND auto = 0) AS approved, "
                 "SUM(status = 'dropped') AS dropped, SUM(auto = 1) AS auto, "
                 "SUM(edited = 1 AND status != 'dropped') AS edited, SUM(status = 'pending') AS pending "
-                f"FROM outbox x WHERE {self._scope(c)} GROUP BY {by} ORDER BY total DESC")
+                f"FROM outbox x WHERE {visible_rows(c)} GROUP BY {by} ORDER BY total DESC")
         return {"projects": [{**r, "project": (self.db.get_project(r["key"]) or {}).get("slug", "")} for r in rows("project_id")],
                 "verdicts": rows("CASE WHEN verdict = '' THEN kind ELSE verdict END")}
 
     def dashboard(self, c: "Request") -> dict[str, Any]:
         n = lambda sql, *a: self.db.q(sql, a)[0]["n"]  # noqa: E731
         since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 7 * 86400))
-        seen = self._scope(c)
+        seen = visible_rows(c)
         return {
-            "projects": n(f"SELECT COUNT(*) n FROM projects WHERE {self._scope(c, 'id')}"),
+            "projects": n(f"SELECT COUNT(*) n FROM projects WHERE {visible_rows(c, 'id')}"),
             "mine": n(f"SELECT COUNT(*) n FROM outbox WHERE status='pending' AND assignee=? AND {seen}", c.user["username"]),
             "outbox_pending": n(f"SELECT COUNT(*) n FROM outbox WHERE status='pending' AND {seen}"),
             "outbox_failed": n(f"SELECT COUNT(*) n FROM outbox WHERE status='failed' AND {seen}"),
@@ -917,7 +919,7 @@ class App:
 
     def _filters(self, c: "Request", status_ok: tuple[str, ...] = (), search: tuple[str, ...] = (),
                  status_groups: dict[str, tuple[str, ...]] | None = None) -> tuple[list[str], list[Any]]:
-        where: list[str] = [self._scope(c)]
+        where: list[str] = [visible_rows(c)]
         params: list[Any] = []
         where_q, params_q = _search(c.query.get("q", ""), search)
         where += where_q
@@ -1002,7 +1004,7 @@ class App:
         pid = c.query.get("project_id", "")
         if pid and not pid.isdigit():
             raise ApiError(400, "project_id must be a number")
-        return needinfo.build(self.db, int(pid) if pid else None, c.query.get("who", "").strip(), c.query.get("stage", ""), visible=self._visible(c))
+        return needinfo.build(self.db, int(pid) if pid else None, c.query.get("who", "").strip(), c.query.get("stage", ""), visible=visible(c))
 
     def needinfo_remind(self, c: "Request") -> dict[str, Any]:
         """Queue and approve a reminder now for the selected open requests; publishing still goes through the worker (and dry run)."""
@@ -1236,13 +1238,13 @@ class App:
 
     # ---- projects ---------------------------------------------------------------------
     def project_get(self, c: "Request", pid: str) -> dict[str, Any]:
-        out = self.project_public(self._project(pid), reveal=self._can(c, int(pid), "admin"))
+        out = self.project_public(self._project(pid), reveal=can(c, int(pid), "admin"))
         out["worker_running"] = self.worker is not None and any(t.is_alive() for t in self.worker._threads)
         return out
 
     def _write_project(self, c: "Request", pid: int | None) -> dict[str, Any]:
         data = c.json()
-        if not _is_admin(c):
+        if not is_admin(c):
             old = self._project(str(pid))
             for slot, key in ((data, "token"), (data.get("tracker") or {}, "token"), (data.get("llm") or {}, "api_key"), (data, "webhook_secret")):
                 v = str(slot.get(key, ""))
@@ -1253,7 +1255,7 @@ class App:
             if c.user["role"] == "member":
                 self._check_member_reach(c, data, old)
         try:
-            new_id = self.db.save_project(data, pid, restricted=not _is_admin(c))
+            new_id = self.db.save_project(data, pid, restricted=not is_admin(c))
         except ValueError as exc:
             raise ApiError(400, str(exc)) from None
         p = self.db.get_project(new_id)
@@ -1366,7 +1368,7 @@ class App:
         except ValueError as exc:
             raise ApiError(400, str(exc)) from None
         slugs -= set(old["policy"]["cross_project_duplicates"])
-        slugs -= {p["slug"] for p in self.db.q(f"SELECT slug FROM projects WHERE {self._scope(c, 'id')}")}
+        slugs -= {p["slug"] for p in self.db.q(f"SELECT slug FROM projects WHERE {visible_rows(c, 'id')}")}
         if slugs:
             raise ApiError(403, f"you have no access to the project(s) {', '.join(sorted(slugs))}")
         team = data.get("team_id")
@@ -1397,13 +1399,13 @@ class App:
             if not isinstance(pid, int) or isinstance(pid, bool) or not 0 < pid < 2**63:
                 raise ApiError(400, "project_id must be a positive integer")
             p = self._project(str(pid))
-            if not _is_admin(c):
+            if not is_admin(c):
                 self._check_public(host, p)
             slot = p["tracker"] if tracker else p
             if not token and slot and same_forge(slot, "bugzilla", host):
                 token = slot["token"]
         adapter = BugzillaForgeAdapter(host=host, token=token, use_cli=False)
-        adapter.private = False if pid is not None and host_guarded(p, host, not _is_admin(c)) else None
+        adapter.private = False if pid is not None and host_guarded(p, host, not is_admin(c)) else None
         return {"products": _bugzilla_products(adapter)}
 
     def project_test(self, c: "Request", pid: str) -> dict[str, Any]:
@@ -1449,42 +1451,13 @@ class App:
         self.db.audit(c.user["username"], "enqueue", f"{p['slug']} {kind} #{ref}")
         return {"job_id": jobs.enqueue(self.db, p["id"], kind, ref)}
 
-    def _can(self, c: "Request", project_id: int, role: str) -> bool:
-        """The user's global role or their role on this project, whichever is higher, reaches `role`."""
-        have = max(ACCOUNT_ROLES.index(c.user["role"]), ACCOUNT_ROLES.index(self.db.member_roles(c.user["id"]).get(project_id, "member")))
-        return have >= ACCOUNT_ROLES.index(role)
-
-    # Lists that span projects and filter by _visible(), _scope() or _can(). A member gets 403 from every other endpoint
-    # outside its own projects, so a new list is closed to members until it filters and is added here.
-    MEMBER_LISTS = frozenset(("/api/dashboard", "/api/workflow", "/api/needinfo", "/api/projects", "/api/outbox", "/api/jobs", "/api/events",
-                              "/api/deliveries", "/api/stats/feedback", "/api/stats/trends", "/api/stats/process", "/api/stream",
-                              "/api/users", "/api/teams", "/api/presets"))
-
-    def _visible(self, c: "Request") -> list[int] | None:
-        """Ids of the projects a member may see; None: no restriction."""
-        return list(self.db.member_roles(c.user["id"])) if c.user["role"] == "member" else None
-
-    def _scope(self, c: "Request", col: str = "project_id") -> str:
-        """SQL condition keeping the rows of projects the user may see."""
-        ids = self._visible(c)
-        return "1" if ids is None else f"{col} IN ({','.join(map(str, ids))})"
-
     def _teams(self, c: "Request") -> list[dict[str, Any]]:
         """All teams; for a member only those owning a project it sees, without the names of their other projects."""
-        teams, ids = self.db.list_teams(), self._visible(c)
+        teams, ids = self.db.list_teams(), visible(c)
         if ids is None:
             return teams
-        slugs = {p["slug"] for p in self.db.q(f"SELECT slug FROM projects WHERE {self._scope(c, 'id')}")}
+        slugs = {p["slug"] for p in self.db.q(f"SELECT slug FROM projects WHERE {visible_rows(c, 'id')}")}
         return [{**t, "projects": seen} for t in teams if (seen := [s for s in t["projects"] if s in slugs])]
-
-    def path_project(self, path: str) -> int | None:
-        """Project a request path belongs to, for scoped roles."""
-        m = re.match(r"/api/projects/(\d+)(?:/|$)", path)
-        if m:
-            return int(m.group(1))
-        m = re.match(r"/api/(outbox|jobs)/(\d+)(?:/|$)", path)
-        row = self.db.one(f"SELECT project_id FROM {m.group(1)} WHERE id = ?", (int(m.group(2)),)) if m else None
-        return row["project_id"] if row else None
 
     PRESETS_FORMAT = "rrm-presets/1"
     PRESETS_IMPORT_MAX = 100
@@ -1643,20 +1616,6 @@ class App:
         self._audit_invite(c, c.user["username"], "invite_join", invite.row)
         return {"ok": True}
 
-    def scoped_ok(self, c: "Request", need: str) -> bool:
-        """A project role can lift the global one, except for deleting a project and creating one."""
-        if c.method == "DELETE" and re.fullmatch(r"/api/projects/\d+", c.path):
-            return False
-        if need == "viewer" and c.path in self.MEMBER_LISTS:
-            return True
-        if c.path == "/api/bugzilla/products":
-            pid = c.json().get("project_id")
-            return isinstance(pid, int) and not isinstance(pid, bool) and self._can(c, pid, need)
-        if c.path == "/api/outbox/bulk":  # each item is checked in the handler
-            return any(ROLES.index(r) >= ROLES.index(need) for r in self.db.member_roles(c.user["id"]).values())
-        pid = self.path_project(c.path)
-        return pid is not None and self._can(c, pid, need)
-
     def project_usage(self, c: "Request", pid: str) -> dict[str, Any]:
         p = self._project(pid)
         pol = p["policy"]
@@ -1736,7 +1695,7 @@ class App:
         if c.query.get("counts") == "1":
             # Quick views share the project, text search and date filter, but replace status and assignee.
             scope, args = _search(c.query.get("q", ""), search)
-            scope.append(self._scope(c))
+            scope.append(visible_rows(c))
             if c.query.get("project_id"):
                 scope.append("x.project_id = ?")
                 args.append(_int(c.query["project_id"], 0))
@@ -1923,7 +1882,7 @@ class App:
         for i in ids[:200]:
             try:
                 row = self.db.one("SELECT project_id FROM outbox WHERE id=?", (i,))
-                if row and not self._can(c, row["project_id"], "approver"):
+                if row and not can(c, row["project_id"], "approver"):
                     continue
                 if action == "label":  # add labels to pending/failed items, keeping what is already there
                     outbox.load(self.db, i, outbox.Undecided).revise(
@@ -1980,11 +1939,11 @@ class App:
             raise ApiError(400, "unknown action")
         user = self.db.one("SELECT id, username, role FROM users WHERE username = ?", (who,))
         row = self.db.one("SELECT project_id FROM outbox WHERE id=?", (oid,))
-        stub = type("SlackCall", (), {"user": user})()
-        if not user or not row or not self._can(stub, row["project_id"], "approver"):  # type: ignore[arg-type]
+        c.user = user
+        if not user or not row or not can(c, row["project_id"], "approver"):
             return {"response_type": "ephemeral", "replace_original": False, "text": f"{who} has no approver account in rrm."}
         try:
-            self._decide(stub, oid, action)  # type: ignore[arg-type]
+            self._decide(c, oid, action)
         except ApiError as exc:
             return {"response_type": "ephemeral", "replace_original": False, "text": str(exc)}
         return {"replace_original": True, "text": f"#{oid} {'approved' if action == 'approve' else 'dropped'} by {who}."}
@@ -2208,26 +2167,9 @@ def _bound(value: Any, name: str, end: bool) -> str:
     return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat()
 
 
-def _is_admin(c: "Request") -> bool:
-    return c.user["role"] == "admin"
-
-
-def required_role(method: str, path: str) -> str:
-    """Least role allowed to call this endpoint: viewers read, approvers also decide on the outbox, admins do the rest."""
-    if path in ("/api/session", "/api/password", "/api/logout", "/api/invite/join") or path.startswith("/api/me/"):
-        return "member"  # everyone manages their own account
-    if path.startswith(("/api/audit", "/api/channels", "/api/needinfo/export", "/api/needinfo/remind", "/api/needinfo/drop", "/api/needinfo/close", "/api/needinfo/reassign", "/api/needinfo/message", "/api/needinfo/snooze", "/api/needinfo/note")):
-        return "admin"
-    if re.fullmatch(r"/api/projects/\d+/invites", path):
-        return "admin"
-    if method in ("GET", "HEAD"):
-        return "viewer"
-    return "approver" if path.startswith("/api/outbox") else "admin"
-
-
 class Request:
     def __init__(self, handler: "Handler") -> None:
-        self.h = handler
+        self.h, self.db = handler, handler.app.db
         self.method = handler.command
         parsed = urlparse(handler.path)
         self.path = parsed.path
@@ -2298,30 +2240,26 @@ class Handler(BaseHTTPRequestHandler):
                 name, ctype = STATIC_FILES[req.path]
                 return self._send(200, (STATIC_DIR / name).read_bytes(), ctype)
             allowed_methods = set()
-            for method, pat, fn, auth in self.app.routes:
-                m = pat.match(req.path)
+            for route in self.app.routes:
+                m = route.pattern.match(req.path)
                 if not m:
                     continue
-                allowed_methods.add(method)
-                if method != self.command:
+                allowed_methods.add(route.method)
+                if route.method != self.command:
                     continue
-                bearer = req.headers.get("Authorization", "")
-                if auth:
+                if route.role != "public":
+                    bearer = req.headers.get("Authorization", "")
                     if bearer.startswith("Bearer rrm_"):
                         req.user, req.via_token = self.app.db.token_user(bearer[7:]), True
                     else:
                         req.user = self.app.db.session_user(req.cookie_token)
                     if not req.user:
                         raise ApiError(401, "authentication required")
-                else:
-                    req.user = self.app.db.session_user(req.cookie_token) if req.path == "/api/session" else None
-                if req.user:
-                    need = required_role(self.command, req.path)
-                    if ACCOUNT_ROLES.index(req.user["role"]) < ACCOUNT_ROLES.index(need) and not self.app.scoped_ok(req, need):
-                        raise ApiError(403, f"requires the {need} role")
+                    if not admits(req, route, m.groups()):
+                        raise ApiError(403, f"requires the {route.role} role")
                 if self.command != "GET" and req.path.startswith("/api/") and req.headers.get("X-Requested-With") != "rrm" and not req.via_token:
                     raise ApiError(403, "missing X-Requested-With header")  # CSRF guard; SameSite=Strict is the first layer
-                result = fn(req, *m.groups())
+                result = route.fn(req, *m.groups())
                 if isinstance(result, Stream):
                     return result.run(self)
                 if isinstance(result, Redirect):

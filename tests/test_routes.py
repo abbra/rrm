@@ -29,7 +29,7 @@ def test_each_route_admits_exactly_the_callers_in_the_table(web: Harness) -> Non
             web.db.set_member(mine["id"], name, name.removeprefix("project-"))
 
     # the checks run for real; only what they protect is replaced
-    web.app.routes[:] = [(m, pat, (lambda c, *a: {"reached": True}), *rest) for m, pat, _, *rest in web.app.routes]
+    web.app.routes[:] = [r._replace(fn=lambda c, *a: {"reached": True}) for r in web.app.routes]
     rows = []
     for method, pattern, *_ in web.app.routes:
         raw = pattern.pattern[1:-1]
