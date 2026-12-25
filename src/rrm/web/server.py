@@ -24,18 +24,19 @@ from urllib.parse import parse_qs, unquote
 from .. import urlguard
 from ..storage.sync import StoreBundle
 from .api.overview import Overview
-from .http import COOKIE, ApiError, Handler, Redirect, Request, Status, Text, csv_text, integer
+from .api.auth import Auth
+from .http import COOKIE, ApiError, Handler, Request, Status, Text, csv_text, integer
 from .access import Route, can, is_admin, visible, visible_rows
 from . import accounts, jobs, mail, needinfo, outbox, releasenotes, sarif, typestate
 from ..forges import BugzillaForgeAdapter, ForgeUnsupported, format_review_markdown
 from ..models import ReviewFinding, ReviewRecord
 from ..topics import TopicClassifier
-from . import totp, webauthn
+from . import totp
 from .budget import cost as budget_cost, priced as budget_priced
 from .db import ACCOUNT_ROLES, OUTBOX_STATUSES, ROLES, WebDB, now_iso
 from . import scim
-from .ldapauth import LDAP, LDAPDenied, LDAPError
-from .oidc import OIDC, OIDCError, STATE_TTL
+from .ldapauth import LDAP
+from .oidc import OIDC
 from .intake import handle_mail, handle_webhook, replay_webhook
 from .metrics import WebhookCounters
 from .webhooks import WebhookError, delivery_meta, replay_headers
@@ -53,7 +54,6 @@ BULK_REDELIVER_MAX = 200  # per request; the response says `more` when ignored d
 REPLAY_HOURLY_CAP = 1000  # replays per project per rolling hour; protects the queue from a runaway "redeliver all"
 MAX_STORED_PAYLOAD = 256 << 10  # larger accepted deliveries are logged but cannot be redelivered
 MAX_HOOK_BODY = 25 << 20  # GitHub caps webhook payloads at 25 MB
-LOGIN_WINDOW, LOGIN_MAX_FAILURES = 300, 10
 
 
 def _search(text: str, columns: tuple[str, ...]) -> tuple[list[str], list[Any]]:
@@ -65,7 +65,7 @@ def _search(text: str, columns: tuple[str, ...]) -> tuple[list[str], list[Any]]:
     return ["(" + " OR ".join(f"{col} LIKE ? ESCAPE '\\'" for col in columns) + ")"], [like] * len(columns)
 
 
-AREAS = (Overview,)
+AREAS = (Overview, Auth)
 
 
 class App:
@@ -82,8 +82,6 @@ class App:
         self.metrics_token, self.webhook_counts = metrics_token, WebhookCounters()
         self.closing = threading.Event()
         self.setup_token = secrets.token_urlsafe(16) if db.user_count() == 0 else ""
-        self._failures: dict[str, list[float]] = {}
-        self._lock = threading.Lock()
         self.routes: list[Route] = []
         self._register()
         for area in AREAS:
@@ -107,17 +105,6 @@ class App:
             if not trusted(hop):
                 return hop
         return peer
-
-    def _throttled(self, ip: str) -> bool:
-        with self._lock:
-            now = time.monotonic()
-            recent = [t for t in self._failures.get(ip, []) if now - t < LOGIN_WINDOW]
-            self._failures[ip] = recent
-            return len(recent) >= LOGIN_MAX_FAILURES
-
-    def _fail(self, ip: str) -> None:
-        with self._lock:
-            self._failures.setdefault(ip, []).append(time.monotonic())
 
     def project_public(self, p: dict[str, Any], *, counts: bool = True, reveal: bool = True) -> dict[str, Any]:
         llm = p["llm"]
@@ -161,17 +148,11 @@ class App:
     # ---- routes ---------------------------------------------------------------------
     def _register(self) -> None:
         r = self.route
-        r("GET", "/api/session", self.session, role="public")
-        r("POST", "/api/setup", self.setup, role="public")
         for method, handler in (("GET", self.scim_list), ("POST", self.scim_create)):
             r(method, r"/scim/v2/Users", handler, role="public")
         for method, handler in (("GET", self.scim_get), ("PUT", self.scim_replace), ("PATCH", self.scim_patch), ("DELETE", self.scim_delete)):
             r(method, r"/scim/v2/Users/([^/]+)", handler, role="public")
         r("GET", r"/scim/v2/ServiceProviderConfig", lambda c: self._scim(c, lambda: scim.service_provider_config()), role="public")
-        r("GET", "/api/oidc/login", self.oidc_login, role="public")
-        r("GET", "/api/oidc/callback", self.oidc_callback, role="public")
-        r("POST", "/api/login", self.login, role="public")
-        r("POST", "/api/logout", self.logout, role="member")
         r("GET", "/api/needinfo", self.needinfo_list, role="viewer", scope="filtered")
         r("GET", "/api/needinfo/export", self.needinfo_export, role="admin")
         r("POST", "/api/needinfo/remind", self.needinfo_remind, role="admin")
@@ -262,12 +243,6 @@ class App:
         r("GET", "/api/me/filters", self.filter_list, role="member")
         r("POST", "/api/me/filters", self.filter_save, role="member")
         r("DELETE", r"/api/me/filters/(\d+)", self.filter_delete, role="member")
-        r("GET", "/api/me/passkeys", self.passkey_list, role="member")
-        r("POST", "/api/me/passkeys/begin", self.passkey_begin, role="member")
-        r("POST", "/api/me/passkeys/finish", self.passkey_finish, role="member")
-        r("DELETE", r"/api/me/passkeys/(\d+)", self.passkey_delete, role="member")
-        r("POST", "/api/passkey/login/begin", self.passkey_login_begin, role="public")
-        r("POST", "/api/passkey/login/finish", self.passkey_login_finish, role="public")
         r("GET", "/api/me/totp", self.totp_status, role="member")
         r("POST", "/api/me/totp/setup", self.totp_setup, role="member")
         r("POST", "/api/me/totp/enable", self.totp_enable, role="member")
@@ -327,108 +302,12 @@ class App:
         return self._scim(c, lambda: (self.scim.delete(uid), Status(204, None))[1])
 
     # ---- auth -----------------------------------------------------------------------
-    def session(self, c: Request) -> dict[str, Any]:
-        c.user = self.db.session_user(c.cookie_token)  # public: it also tells the page that nobody is signed in
-        return {"authenticated": bool(c.user), "setup_required": bool(self.setup_token),
-                "username": c.user["username"] if c.user else "", "role": c.user["role"] if c.user else "", "public_url": self.public_url, "oidc": self.oidc is not None, "ldap": self.ldap is not None, "passkeys": bool(self.public_url),
-                "memberships": self.db.member_roles(c.user["id"]) if c.user else {}}
 
     def _login_response(self, c: Request, user: dict[str, Any]) -> dict[str, Any]:
         token = self.db.new_session(user["id"], c.ip, c.headers.get("User-Agent", ""))
         flags = "; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800" + ("; Secure" if self.secure_cookies else "")
         c.set_cookie = f"{COOKIE}={token}{flags}"
         return {"ok": True, "username": user["username"]}
-
-    STATE_COOKIE = "rrm_oidc"
-
-    def _oidc_redirect_uri(self) -> str:
-        if not self.oidc or not self.public_url:
-            raise ApiError(404, "single sign-on is not configured")
-        return f"{self.public_url}/api/oidc/callback"
-
-    def oidc_login(self, c: Request) -> Redirect:
-        redirect_uri = self._oidc_redirect_uri()
-        try:
-            url, rec = self.oidc.authorize_url(redirect_uri)  # type: ignore[union-attr]
-        except OIDCError as exc:
-            raise ApiError(502, str(exc)) from None
-        self.db.oidc_put(rec, STATE_TTL)
-        # Lax: the browser returns from the identity provider through a cross-site redirect
-        flags = f"; HttpOnly; SameSite=Lax; Path=/api/oidc; Max-Age={STATE_TTL}" + ("; Secure" if self.secure_cookies else "")
-        return Redirect(url, [f"{self.STATE_COOKIE}={rec['state']}{flags}"])
-
-    def oidc_callback(self, c: Request) -> Redirect:
-        redirect_uri = self._oidc_redirect_uri()
-        state = c.query.get("state", "")
-        jar = {k.strip(): v for k, _, v in (p.partition("=") for p in c.headers.get("Cookie", "").split(";"))}
-        rec = self.db.oidc_take(state) if state and hmac.compare_digest(jar.get(self.STATE_COOKIE, ""), state) else None
-        if not rec or c.query.get("error") or not c.query.get("code"):
-            self.db.audit("-", "login_failed", f"{c.ip} (single sign-on: {c.query.get('error') or 'bad state'})")
-            raise ApiError(400, "single sign-on failed; start again from the sign-in page")
-        try:
-            claims = self.oidc.claims(c.query["code"], rec, redirect_uri)  # type: ignore[union-attr]
-            user = accounts.sso(self.db, f"{self.oidc.issuer}|{claims['sub']}", OIDC.username(claims), self.oidc.role_for(claims),  # type: ignore[union-attr]
-                                    sync_role=bool(self.oidc.role_claim))  # type: ignore[union-attr]
-        except (OIDCError, ValueError) as exc:
-            self.db.audit("-", "login_failed", f"{c.ip} (single sign-on: {exc})")
-            raise ApiError(403, str(exc)) from None
-        self.db.audit(user["username"], "login", f"{c.ip} (single sign-on)")
-        self._login_response(c, user)
-        clear = f"{self.STATE_COOKIE}=; HttpOnly; SameSite=Lax; Path=/api/oidc; Max-Age=0"
-        return Redirect(self.public_url + "/", [c.set_cookie, clear])
-
-    def setup(self, c: Request) -> dict[str, Any]:
-        b = c.json()
-        with self._lock:
-            if not self.setup_token or not hmac.compare_digest(str(b.get("token", "")), self.setup_token):
-                raise ApiError(403, "invalid or expired setup token")
-            try:
-                uid = accounts.create(self.db, str(b.get("username", "")), str(b.get("password", "")))
-            except ValueError as exc:
-                raise ApiError(400, str(exc)) from None
-            self.setup_token = ""
-        self.db.audit(b["username"], "setup", "first admin created")
-        return self._login_response(c, {"id": uid, "username": b["username"].strip()})
-
-    def login(self, c: Request) -> dict[str, Any]:
-        b = c.json()
-        name = str(b.get("username", "")).strip().lower()[:64]
-        keys = (c.ip, f"user:{name}")  # per address and per account, so spreading guesses over many IPs does not help
-        if any(self._throttled(k) for k in keys):
-            raise ApiError(429, "too many failed logins; try again later")
-        user = self.db.check_login(str(b.get("username", "")), str(b.get("password", "")))
-        if not user and self.ldap:
-            user = self._ldap_login(c, str(b.get("username", "")), str(b.get("password", "")))
-        if not user:
-            for k in keys:
-                self._fail(k)
-            self.db.audit(str(b.get("username", ""))[:64], "login_failed", c.ip)
-            raise ApiError(401, "invalid username or password")
-        if user["totp_secret"] and not str(user["sso"] or "").startswith("ldap|"):  # the directory owns directory users' factors
-            code = str(b.get("code", ""))
-            if not code:
-                return {"totp_required": True}  # password was right; ask for the second factor
-            if not accounts.On(self.db, user).check(code):
-                for k in keys:
-                    self._fail(k)
-                self.db.audit(user["username"], "login_failed", f"{c.ip} (bad 2FA code)")
-                raise ApiError(401, "invalid authentication code")
-        self.db.audit(user["username"], "login", c.ip)
-        return self._login_response(c, user)
-
-    def _ldap_login(self, c: Request, username: str, password: str) -> dict[str, Any] | None:
-        """Directory sign-in for names that are not local password accounts (a local account is never taken over)."""
-        local = self.db.one("SELECT sso, provisioned FROM users WHERE username = ?", (username.strip().lower(),))
-        if local and not (str(local["sso"] or "").startswith("ldap|") or (local["provisioned"] and not local["sso"])):
-            return None
-        try:
-            dn, groups = self.ldap.authenticate(username, password)  # type: ignore[union-attr]
-            return accounts.sso(self.db, f"ldap|{dn.lower()}", username.strip().lower()[:64], self.ldap.role_for(groups), sync_role=bool(self.ldap.role_map))  # type: ignore[union-attr]
-        except LDAPDenied:
-            return None
-        except (LDAPError, ValueError) as exc:
-            self.db.audit(username.strip()[:64], "login_failed", f"{c.ip} (ldap: {exc})")
-            return None
 
     # ---- own account: two-factor and API tokens (session only, never via a bearer token) ----
     def _session_only(self, c: Request) -> None:
@@ -461,87 +340,6 @@ class App:
         if not self.db.x("DELETE FROM saved_filters WHERE id = ? AND user_id = ?", (int(fid), c.user["id"])).rowcount:
             raise ApiError(404, "no such filter")
         return self.filter_list(c)
-
-    PASSKEY_TTL = 300
-
-    def _rp(self) -> tuple[str, str]:
-        try:
-            return webauthn.rp_of(self.public_url)
-        except webauthn.WebAuthnError as exc:
-            raise ApiError(404, str(exc)) from None
-
-    def _challenge(self, purpose: str) -> str:
-        challenge = webauthn.b64u(secrets.token_bytes(32))
-        self.db.oidc_put({"state": challenge, "nonce": purpose, "verifier": ""}, self.PASSKEY_TTL)
-        return challenge
-
-    def _take_challenge(self, challenge: str, purpose: str) -> None:
-        rec = self.db.oidc_take(challenge)
-        if not rec or rec["nonce"] != purpose:
-            raise ApiError(400, "the passkey challenge expired; try again")
-
-    def passkey_list(self, c: Request) -> dict[str, Any]:
-        self._session_only(c)
-        return {"available": bool(self.public_url), "items": [{k: v for k, v in p.items() if k != "cred_id"} for p in self.db.passkeys(c.user["id"])]}
-
-    def passkey_begin(self, c: Request) -> dict[str, Any]:
-        self._session_only(c)
-        rp_id, _ = self._rp()
-        return {"challenge": self._challenge(f"reg:{c.user['id']}"), "rp": {"id": rp_id, "name": "rrm"},
-                "user": {"id": webauthn.b64u(str(c.user["id"]).encode()), "name": c.user["username"], "displayName": c.user["username"]},
-                "pubKeyCredParams": [{"type": "public-key", "alg": -7}], "timeout": 60000, "attestation": "none",
-                "authenticatorSelection": {"residentKey": "required", "userVerification": "preferred"},
-                "excludeCredentials": [{"type": "public-key", "id": p["cred_id"]} for p in self.db.passkeys(c.user["id"])]}
-
-    def passkey_finish(self, c: Request) -> dict[str, Any]:
-        self._session_only(c)
-        b = c.json()
-        rp_id, origin = self._rp()
-        try:
-            client = json.loads(webauthn.unb64u(str(b.get("clientDataJSON", ""))))
-            self._take_challenge(str(client.get("challenge", "")), f"reg:{c.user['id']}")
-            cred, x, y, count = webauthn.verify_registration(rp_id, origin, client["challenge"], b["clientDataJSON"], str(b.get("attestationObject", "")))
-            self.db.passkey_add(c.user["id"], webauthn.b64u(cred), x, y, count, str(b.get("name", "")))
-        except (webauthn.WebAuthnError, ValueError, KeyError, AttributeError) as exc:
-            raise ApiError(400, f"passkey registration failed: {exc}") from None
-        self.db.audit(c.user["username"], "passkey_add", str(b.get("name", ""))[:64])
-        return {"ok": True}
-
-    def passkey_delete(self, c: Request, pid: str) -> dict[str, Any]:
-        self._session_only(c)
-        if not self.db.passkey_delete(c.user["id"], int(pid)):
-            raise ApiError(404, "no such passkey")
-        self.db.audit(c.user["username"], "passkey_delete", pid)
-        return {"ok": True}
-
-    def passkey_login_begin(self, c: Request) -> dict[str, Any]:
-        rp_id, _ = self._rp()
-        if self._throttled(c.ip):
-            raise ApiError(429, "too many failed logins; try again later")
-        return {"challenge": self._challenge("login"), "rpId": rp_id, "timeout": 60000, "userVerification": "preferred", "allowCredentials": []}
-
-    def passkey_login_finish(self, c: Request) -> dict[str, Any]:
-        b = c.json()
-        rp_id, origin = self._rp()
-        if self._throttled(c.ip):
-            raise ApiError(429, "too many failed logins; try again later")
-        try:
-            row = self.db.one("SELECT p.*, u.username FROM passkeys p JOIN users u ON u.id = p.user_id WHERE p.cred_id = ? AND u.active = 1",
-                              (str(b.get("id", "")),))
-            if not row:
-                raise webauthn.WebAuthnError("unknown passkey")
-            client = json.loads(webauthn.unb64u(str(b.get("clientDataJSON", ""))))
-            self._take_challenge(str(client.get("challenge", "")), "login")
-            count = webauthn.verify_assertion(rp_id, origin, client["challenge"], (int(row["x"], 16), int(row["y"], 16)), row["sign_count"],
-                                              b["clientDataJSON"], str(b.get("authenticatorData", "")), str(b.get("signature", "")))
-        except (webauthn.WebAuthnError, ValueError, KeyError, AttributeError, ApiError) as exc:
-            self._fail(c.ip)
-            self.db.audit("-", "login_failed", f"{c.ip} (passkey: {getattr(exc, 'message', exc)})")
-            raise ApiError(401, "passkey sign-in failed") from None
-        self.db.x("UPDATE passkeys SET sign_count = ?, last_used_at = ? WHERE id = ?", (count, now_iso(), row["id"]))
-        user = self.db.one("SELECT * FROM users WHERE id = ?", (row["user_id"],))
-        self.db.audit(row["username"], "login", f"{c.ip} (passkey)")
-        return self._login_response(c, user)  # type: ignore[arg-type]  # a passkey is already two factors: no TOTP prompt
 
     def totp_status(self, c: Request) -> dict[str, Any]:
         self._session_only(c)
@@ -618,11 +416,6 @@ class App:
         if not self.db.revoke_session(c.user["id"], int(sid)):
             raise ApiError(404, "session not found")
         self.db.audit(c.user["username"], "session_revoke", sid)
-        return {"ok": True}
-
-    def logout(self, c: Request) -> dict[str, Any]:
-        self.db.end_session(c.cookie_token)
-        c.set_cookie = f"{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
         return {"ok": True}
 
     def user_create(self, c: Request) -> dict[str, Any]:
