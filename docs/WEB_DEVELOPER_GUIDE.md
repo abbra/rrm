@@ -111,7 +111,7 @@ Catalogues are in `static/i18n.js`, as `[English, translation]` pairs. A missing
 
 ### Add a policy key or workflow
 
-A policy key needs a default in `DEFAULT_POLICY`, validation in `policy.py`, a field in `app.js` (`POLICY_SECTIONS` or `MODEL_FIELDS`), translations, and a line in the [policy reference](#policy-reference). New workflows must meet the checklist in [WORKFLOWS.md](WORKFLOWS.md).
+A policy key needs a line in `FIELDS` (`policy.py`: its default and what it accepts), a field in `app.js` (`POLICY_SECTIONS` or `MODEL_FIELDS`), translations, and a line in the [policy reference](#policy-reference). New workflows must meet the checklist in [WORKFLOWS.md](WORKFLOWS.md).
 
 ## Run a server
 

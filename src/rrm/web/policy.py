@@ -5,122 +5,216 @@ from __future__ import annotations
 import copy
 import fnmatch
 import re
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Callable
 
 VERDICTS = ("approve", "comment", "request_changes")
 SEVERITIES = ("info", "low", "medium", "high", "critical")  # ascending
 
-DEFAULT_POLICY: dict[str, Any] = {
-    "review_prs": True,
-    "review_on_update": True,
-    "triage_issues": True,
-    "review_mode": "hybrid",
-    "window_days": 30,
-    "max_diff_bytes": 200_000,
-    "skip_draft_prs": True,
-    "ignore_authors": [],
-    "ignore_labels": [],
-    "suggest_reviewers": 0,  # 0: off; else name up to this many past contributors on matching topics in the review
-    "path_rules": "",  # one rule per line, `glob: guideline`: extra reviewer instructions for PRs touching matching files
-    "review_guidelines": "",  # free text added to the reviewer's prompt: house style, things to focus on
-    "ignore_patterns": [],  # finding pattern keys (e.g. "missing-tests") that are never reported for this project
-    "min_severity": "info",  # findings below this severity are dropped
-    "chunk_large_diffs": True,  # review diffs larger than one prompt file by file instead of truncating them
-    "review_commands": True,  # a maintainer comment `/rrm review` on a PR queues a fresh review
-    "mail_reply_cc": [],  # extra recipients of review replies to patches received by e-mail (the mailing list)
-    "assign_reviewers": False,  # when a review is published, also request the suggested reviewers (needs suggest_reviewers)
-    "cross_project_duplicates": [],  # slugs of other projects whose issues also count as duplicate candidates
-    "suppress_after_dismissals": 0,  # 0 = off; a pattern admins dismissed in this many reviews is left out of new ones
-    "check_linked_issues": False,  # flag linked issues that are already closed or look unrelated to the PR
-    "require_linked_issue": False,  # with check_linked_issues: also flag a PR that links no issue
-    "ci_context": False,  # tell the model which CI checks fail and mention failing/pending checks in the review
-    "patch_hygiene": False,  # note long/empty/fixup commit subjects, trailing whitespace and conflict markers
-    "require_signoff": False,  # with patch_hygiene: every commit needs a Signed-off-by trailer
-    "incremental_review": False,  # after a push, review only files whose diff changed and carry over earlier findings
-    "inline_comments": True,  # attach findings to the changed lines when the forge supports it
-    "pr_memory": True,  # note linked issues ("fixes #N") and similar earlier PRs in the review
-    "skip_paths": [],  # globs: a PR whose changed files ALL match is not reviewed (docs-only, generated code...)
-    "manual_paths": [],  # globs: a PR touching ANY matching file is never auto-published
-    "publish": {"pr_review": "manual", "issue_triage": "manual"},
+@dataclass(frozen=True)
+class Field:
+    """A policy key: its default, and a check that returns the cleaned value or raises ValueError saying what it must be."""
+
+    default: Any
+    check: Callable[[Any], Any]
+
+
+def flag(default: bool) -> Field:
+    def check(v: Any) -> bool:
+        if not isinstance(v, bool):
+            raise ValueError("must be a boolean")
+        return v
+    return Field(default, check)
+
+
+def choice(default: str, *allowed: str) -> Field:
+    def check(v: Any) -> str:
+        if v not in allowed:
+            raise ValueError(f"must be one of {', '.join(allowed)}")
+        return v
+    return Field(default, check)
+
+
+def whole(default: int | None, lo: int, hi: int, null: bool = False) -> Field:
+    def check(v: Any) -> int | None:
+        if v is None and null:
+            return None
+        if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+            raise ValueError(f"must be {'null or ' if null else ''}an integer between {lo} and {hi}")
+        return v
+    return Field(default, check)
+
+
+def number(default: float | None, lo: float, hi: float, null: bool = False) -> Field:
+    def check(v: Any) -> float | None:
+        if v is None and null:
+            return None
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi:
+            raise ValueError(f"must be {'null or ' if null else ''}a number between {lo} and {hi}")
+        return float(v)
+    return Field(default, check)
+
+
+def text(default: str, most: int = 0, needed: bool = False) -> Field:
+    def check(v: Any) -> str:
+        if not isinstance(v, str) or (needed and not v.strip()):
+            raise ValueError("must be a non-empty string" if needed else "must be a string (empty for none)")
+        if most and len(v) > most:
+            raise ValueError(f"must be text of at most {most} characters")
+        return v.strip()
+    return Field(default, check)
+
+
+def strings(*default: str, shape: str = "", pattern: str = "", most: int = 0, unique: bool = False,
+            fold: Callable[[str], str] = str) -> Field:
+    """A list of strings, also accepted as one comma-separated string. Each entry must match `pattern`, described by `shape`."""
+    def check(v: Any) -> list[str]:
+        if isinstance(v, str):
+            v = v.split(",")
+        if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+            raise ValueError("must be a list of strings")
+        out = [fold(x.strip()) for x in v if x.strip()]
+        if unique:
+            out = list(dict.fromkeys(out))
+        if most and len(out) > most:
+            raise ValueError(f"must have at most {most} entries")
+        for x in out:
+            if pattern and not re.fullmatch(pattern, x):
+                raise ValueError(f"entry {x[:60]!r} must look like {shape}")
+        return out
+    return Field(list(default), check)
+
+
+def verdicts(*default: str) -> Field:
+    names = strings(*default)
+
+    def check(v: Any) -> list[str]:
+        out = names.check(v)
+        if bad := [x for x in out if x not in VERDICTS]:
+            raise ValueError(f"contains unknown verdicts: {', '.join(bad)}")
+        return out
+    return Field(names.default, check)
+
+
+def _one_space(entry: str) -> str:
+    """`name:  a   b` -> `name: a b`; the name itself may contain colons."""
+    name, colon, rest = entry.rpartition(":")
+    return f"{name}: {' '.join(rest.split())}" if colon else entry
+
+
+def _path_rules(v: Any) -> str:
+    v = text("", most=4000).check(v)
+    for line in v.splitlines():
+        glob, _, guideline = line.partition(":")
+        if line.strip() and not (glob.strip() and guideline.strip()):
+            raise ValueError(f"line needs the form `glob: guideline`: {line.strip()[:60]}")
+    return v
+
+
+def _publish(v: Any) -> dict[str, str]:
+    if not isinstance(v, dict):
+        raise ValueError("must be an object")
+    merged = {**FIELDS["publish"].default, **v}
+    if set(merged) != {"pr_review", "issue_triage"} or any(m not in ("manual", "auto") for m in merged.values()):
+        raise ValueError("must set pr_review and issue_triage to 'manual' or 'auto'")
+    return merged
+
+
+# Everything the server knows about a key is its line here; the browser has its label and help (static/, POLICY_SECTIONS).
+FIELDS: dict[str, Field] = {
+    "review_prs": flag(True),
+    "review_on_update": flag(True),
+    "triage_issues": flag(True),
+    "review_mode": choice("hybrid", "context", "tools", "hybrid"),
+    "window_days": whole(30, 1, 3650),
+    "max_diff_bytes": whole(200_000, 1000, 10_000_000),
+    "skip_draft_prs": flag(True),
+    "ignore_authors": strings(fold=str.lower),
+    "ignore_labels": strings(fold=str.lower),
+    "suggest_reviewers": whole(0, 0, 10),  # 0: off; else name up to this many past contributors on matching topics in the review
+    "path_rules": Field("", _path_rules),  # one rule per line, `glob: guideline`: extra reviewer instructions for PRs touching matching files
+    "review_guidelines": text("", most=4000),  # free text added to the reviewer's prompt: house style, things to focus on
+    "ignore_patterns": strings(fold=str.lower),  # finding pattern keys (e.g. "missing-tests") that are never reported for this project
+    "min_severity": choice("info", *SEVERITIES),  # findings below this severity are dropped
+    "chunk_large_diffs": flag(True),  # review diffs larger than one prompt file by file instead of truncating them
+    "review_commands": flag(True),  # a maintainer comment `/rrm review` on a PR queues a fresh review
+    "mail_reply_cc": strings(),  # extra recipients of review replies to patches received by e-mail (the mailing list)
+    "assign_reviewers": flag(False),  # when a review is published, also request the suggested reviewers (needs suggest_reviewers)
+    "cross_project_duplicates": strings(),  # slugs of other projects whose issues also count as duplicate candidates
+    "suppress_after_dismissals": whole(0, 0, 1000),  # 0 = off; a pattern admins dismissed in this many reviews is left out of new ones
+    "check_linked_issues": flag(False),  # flag linked issues that are already closed or look unrelated to the PR
+    "require_linked_issue": flag(False),  # with check_linked_issues: also flag a PR that links no issue
+    "ci_context": flag(False),  # tell the model which CI checks fail and mention failing/pending checks in the review
+    "patch_hygiene": flag(False),  # note long/empty/fixup commit subjects, trailing whitespace and conflict markers
+    "require_signoff": flag(False),  # with patch_hygiene: every commit needs a Signed-off-by trailer
+    "incremental_review": flag(False),  # after a push, review only files whose diff changed and carry over earlier findings
+    "inline_comments": flag(True),  # attach findings to the changed lines when the forge supports it
+    "pr_memory": flag(True),  # note linked issues ("fixes #N") and similar earlier PRs in the review
+    "skip_paths": strings(),  # globs: a PR whose changed files ALL match is not reviewed (docs-only, generated code...)
+    "manual_paths": strings(),  # globs: a PR touching ANY matching file is never auto-published
+    "publish": Field({"pr_review": "manual", "issue_triage": "manual"}, _publish),
     # Conservative: the bot may comment or request changes, but never approve on its own.
-    "allowed_verdicts": ["comment", "request_changes"],
-    "auto_publish_verdicts": ["approve", "comment"],
-    "duplicate_threshold": 0.6,
-    "auto_publish_min_confidence": 0.9,
-    "auto_close_min_confidence": 0.97,  # closing a duplicate automatically needs more certainty than commenting
-    "daily_llm_calls": None,  # None: unlimited; else LLM calls per UTC day, then jobs wait for midnight
-    "daily_llm_tokens": None,
-    "sla_hours": 0,
-    "digest": "off",  # off | daily | weekly: a summary of queue, decisions, SLA and cost sent to the digest channels
-    "approvals_required": 1,  # distinct approvers needed before a pending result is published
-    "close_approvals_required": 1,  # the same for results that close an issue (four-eyes); above 1 they are never auto-published
-    "assign_to": [],  # usernames; a new pending result goes to the one with the fewest pending items
-    "escalate_to": [],  # usernames; a result still pending after escalate_after_hours is handed to one of them
-    "escalate_after_hours": 0,
-    "track_replies": False,  # the PR author's "fixed" / "won't fix" comment updates the memory of the last review
-    "link_prs_to_issues": False,  # a triaged issue gets a note naming reviewed PRs that say they fix it or resemble it
-    "pr_label_rules": [],  # "label:glob|glob": a PR touching a matching file gets the label when its review is published
-    "second_model": "",  # model name (same provider and key) that reviews again; only findings both agree on are kept
-    "lenses": [],  # built-in lenses (correctness, security, tests, api-compat, performance, maintainability) or installed skills; each reviews the PR from its angle
-    "lens_preflight": [],  # "skill: script [args]": a script of that skill runs before the lens's first model round and its output is given to the model as fact
-    "lens_models": [],  # "lens: model": that lens runs on this model (same provider and key) instead of the project's
-    "synthesis_model": "",  # model for the dedup and synthesis passes; empty: the project's
-    "lens_synthesis": True,  # with lenses: also merge duplicate findings and write the summary with the model (two more calls)
-    "suggested_changes": False,  # ask for one-click ```suggestion fixes on line comments (GitHub, GitLab; Forgejo shows them as code)
-    "repo_context": False,  # also show the model the changed files as they are at the PR head (and likely test files)
-    "repo_context_bytes": 24000,
-    "llm_price_in": 0.0,
-    "llm_price_out": 0.0,
-    "llm_prices": [],  # "model: price_in price_out" per million tokens, for models that cost differently from the two prices above
-    "daily_llm_cost": None,
-    "auto_publish_max_findings": None,  # None: no limit; else PR reviews with more findings wait for a human
-    "duplicate_action": "comment",
-    "duplicate_label": "duplicate",
-    "triage_labels": False,
-    "label_vocabulary": [],  # non-empty: model-suggested labels must come from this list
-    "ask_missing_info": False,  # ask reporters for what a bug report lacks
-    "needs_info_label": "needs-info",
-    "needinfo_flag": False,  # Bugzilla: also set the needinfo flag on the reporter when information is missing
-    "labels_from_history": False,
-    "comment_on_non_duplicates": False,
-    "dry_run": False,
-    "poll_minutes": 0,  # 0: rely on webhooks; else also list open PRs/issues this often (for servers the forge cannot reach)
-    "sync_hours": 0,  # 0: only manual sync; else re-sync the issue memory this often (checked on the hourly tick)
-    "triage_statuses": [],  # Bugzilla: polling triages only bugs in these statuses (e.g. NEW, UNCONFIRMED); empty: every open bug
-    "triage_assignees": [],  # Bugzilla: only bugs assigned to one of these logins (the default owner means "unassigned"); empty: anyone
-    "poll_batch": 10,  # most issues one poll queues for triage; the rest wait for the next poll (bounds model cost)
-    "stale_days": 0,  # 0: never nudge; else propose a reminder on open issues idle this long
-    "stale_message": "This issue has had no activity for {days} days. Is it still relevant? If so, please add an update; otherwise it may be closed.",
-    "stale_label": "stale",
-    "needinfo_remind_days": 0,  # Bugzilla needinfo: propose a reminder when the reporter has not answered after this many days (0: never)
-    "needinfo_remind_message": "We are still waiting for the information requested above ({days} days so far). Without it this bug may be closed as incomplete.",
-    "needinfo_close_days": 0,  # propose closing (INCOMPLETE) this many days after the reminder was published (0: never)
-    "needinfo_close_message": "Closing as incomplete: the requested information was not provided within {days} days of the reminder. Please reopen with the details if this still happens.",
-    "stale_close_days": 0,  # 0: never; else propose closing an issue idle this long (after it was nudged)
-    "stale_close_message": "Closing this issue after {days} days without activity. Feel free to reopen it if it is still relevant.",
-    "spam_action": "off",  # off | label | close: what to propose for issues that look like spam
-    "spam_label": "spam",
-    "priority_rules": [],  # "label:keyword|keyword" rules; the first whose keyword appears in a new issue adds its label
-    "retention_days": None,  # None: server default (--retention-days); 0: keep forever
+    "allowed_verdicts": verdicts("comment", "request_changes"),
+    "auto_publish_verdicts": verdicts("approve", "comment"),
+    "duplicate_threshold": number(0.6, 0, 1),
+    "auto_publish_min_confidence": number(0.9, 0, 1),
+    "auto_close_min_confidence": number(0.97, 0, 1),  # closing a duplicate automatically needs more certainty than commenting
+    "daily_llm_calls": whole(None, 0, 10**10, null=True),  # None: unlimited; else LLM calls per UTC day, then jobs wait for midnight
+    "daily_llm_tokens": whole(None, 0, 10**10, null=True),
+    "sla_hours": whole(0, 0, 8760),
+    "digest": choice("off", "off", "daily", "weekly"),  # off | daily | weekly: a summary of queue, decisions, SLA and cost sent to the digest channels
+    "approvals_required": whole(1, 1, 5),  # distinct approvers needed before a pending result is published
+    "close_approvals_required": whole(1, 1, 5),  # the same for results that close an issue (four-eyes); above 1 they are never auto-published
+    "assign_to": strings(),  # usernames; a new pending result goes to the one with the fewest pending items
+    "escalate_to": strings(),  # usernames; a result still pending after escalate_after_hours is handed to one of them
+    "escalate_after_hours": whole(0, 0, 8760),
+    "track_replies": flag(False),  # the PR author's "fixed" / "won't fix" comment updates the memory of the last review
+    "link_prs_to_issues": flag(False),  # a triaged issue gets a note naming reviewed PRs that say they fix it or resemble it
+    "pr_label_rules": strings(shape="label:glob|glob", pattern=r"[^:]*[^:\s][^:]*:.*[^|\s].*"),  # "label:glob|glob": a PR touching a matching file gets the label when its review is published
+    "second_model": text("", most=100),  # model name (same provider and key) that reviews again; only findings both agree on are kept
+    "lenses": strings(shape="a name of lowercase letters, digits and dashes", pattern=r"[a-z0-9-]{1,64}", most=12, unique=True),  # built-in lenses (correctness, security, tests, api-compat, performance, maintainability) or installed skills; each reviews the PR from its angle
+    "lens_preflight": strings(shape="skill: script [args]", pattern=r"(?=.{1,500}$)[a-z0-9-]{1,64}: *\S.*", most=20),  # "skill: script [args]": a script of that skill runs before the lens's first model round and its output is given to the model as fact
+    "lens_models": strings(shape="lens: model", pattern=r"(?=.{1,200}$)[a-z0-9-]{1,64}: *\S+", most=12, fold=lambda e: re.sub(r": *", ": ", e, count=1)),  # "lens: model": that lens runs on this model (same provider and key) instead of the project's
+    "synthesis_model": text("", most=100),  # model for the dedup and synthesis passes; empty: the project's
+    "lens_synthesis": flag(True),  # with lenses: also merge duplicate findings and write the summary with the model (two more calls)
+    "suggested_changes": flag(False),  # ask for one-click ```suggestion fixes on line comments (GitHub, GitLab; Forgejo shows them as code)
+    "repo_context": flag(False),  # also show the model the changed files as they are at the PR head (and likely test files)
+    "repo_context_bytes": whole(24_000, 1000, 200_000),
+    "llm_price_in": number(0.0, 0, 10**6),
+    "llm_price_out": number(0.0, 0, 10**6),
+    "llm_prices": strings(shape="model: price_in price_out", pattern=r"(?=.{1,200}$)\S+: *\d+(\.\d+)? +\d+(\.\d+)?", most=50, fold=_one_space),  # "model: price_in price_out" per million tokens, for models that cost differently from the two prices above
+    "daily_llm_cost": number(None, 0, 10**6, null=True),
+    "auto_publish_max_findings": whole(None, 0, 1000, null=True),  # None: no limit; else PR reviews with more findings wait for a human
+    "duplicate_action": choice("comment", "comment", "comment_label", "comment_close"),
+    "duplicate_label": text("duplicate", needed=True),
+    "triage_labels": flag(False),
+    "label_vocabulary": strings(unique=True),  # non-empty: model-suggested labels must come from this list
+    "ask_missing_info": flag(False),  # ask reporters for what a bug report lacks
+    "needs_info_label": text("needs-info"),
+    "needinfo_flag": flag(False),  # Bugzilla: also set the needinfo flag on the reporter when information is missing
+    "labels_from_history": flag(False),
+    "comment_on_non_duplicates": flag(False),
+    "dry_run": flag(False),
+    "poll_minutes": whole(0, 0, 1440),  # 0: rely on webhooks; else also list open PRs/issues this often (for servers the forge cannot reach)
+    "sync_hours": whole(0, 0, 8760),  # 0: only manual sync; else re-sync the issue memory this often (checked on the hourly tick)
+    "triage_statuses": strings(fold=str.upper),  # Bugzilla: polling triages only bugs in these statuses (e.g. NEW, UNCONFIRMED); empty: every open bug
+    "triage_assignees": strings(),  # Bugzilla: only bugs assigned to one of these logins (the default owner means "unassigned"); empty: anyone
+    "poll_batch": whole(10, 1, 100),  # most issues one poll queues for triage; the rest wait for the next poll (bounds model cost)
+    "stale_days": whole(0, 0, 3650),  # 0: never nudge; else propose a reminder on open issues idle this long
+    "stale_message": text("This issue has had no activity for {days} days. Is it still relevant? If so, please add an update; otherwise it may be closed.", needed=True),
+    "stale_label": text("stale"),
+    "needinfo_remind_days": whole(0, 0, 3650),  # Bugzilla needinfo: propose a reminder when the reporter has not answered after this many days (0: never)
+    "needinfo_remind_message": text("We are still waiting for the information requested above ({days} days so far). Without it this bug may be closed as incomplete.", needed=True),
+    "needinfo_close_days": whole(0, 0, 3650),  # propose closing (INCOMPLETE) this many days after the reminder was published (0: never)
+    "needinfo_close_message": text("Closing as incomplete: the requested information was not provided within {days} days of the reminder. Please reopen with the details if this still happens.", needed=True),
+    "stale_close_days": whole(0, 0, 3650),  # 0: never; else propose closing an issue idle this long (after it was nudged)
+    "stale_close_message": text("Closing this issue after {days} days without activity. Feel free to reopen it if it is still relevant.", needed=True),
+    "spam_action": choice("off", "off", "label", "close"),  # off | label | close: what to propose for issues that look like spam
+    "spam_label": text("spam", needed=True),
+    "priority_rules": strings(shape="label:keyword|keyword", pattern=r"[^:]*[^:\s][^:]*:.*[^|\s].*"),  # "label:keyword|keyword" rules; the first whose keyword appears in a new issue adds its label
+    "retention_days": whole(None, 0, 36_500, null=True),  # None: server default (--retention-days); 0: keep forever
 }
-
-_BOOLS = ("review_prs", "review_on_update", "triage_issues", "skip_draft_prs", "triage_labels", "labels_from_history",
-          "comment_on_non_duplicates", "dry_run", "pr_memory", "assign_reviewers", "check_linked_issues", "require_linked_issue", "ci_context", "patch_hygiene", "require_signoff", "incremental_review", "inline_comments", "chunk_large_diffs", "lens_synthesis", "review_commands", "ask_missing_info", "needinfo_flag", "repo_context", "suggested_changes", "link_prs_to_issues", "track_replies")
-_ENUMS = {
-    "review_mode": ("context", "tools", "hybrid"),
-    "duplicate_action": ("comment", "comment_label", "comment_close"),
-    "min_severity": SEVERITIES,
-    "spam_action": ("off", "label", "close"),
-    "digest": ("off", "daily", "weekly"),
-}
-
-
-def _str_list(value: Any, field: str) -> list[str]:
-    if isinstance(value, str):
-        value = [v for v in (x.strip() for x in value.split(",")) if v]
-    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-        raise ValueError(f"policy.{field} must be a list of strings")
-    return [v.strip() for v in value if v.strip()]
+DEFAULT_POLICY: dict[str, Any] = {key: field.default for key, field in FIELDS.items()}
 
 
 # The policy keys a model preset sets: how reviews are run and priced, not what they do.
@@ -159,114 +253,17 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
     raw = raw or {}
     if not isinstance(raw, dict):
         raise ValueError("policy must be an object")
+    if unknown := next((key for key in raw if key not in FIELDS), None):
+        raise ValueError(f"unknown policy field: {unknown}")
     out = copy.deepcopy(DEFAULT_POLICY)
     for key, value in raw.items():
-        if key not in DEFAULT_POLICY:
-            raise ValueError(f"unknown policy field: {key}")
-        out[key] = value
-    for key in _BOOLS:
-        if not isinstance(out[key], bool):
-            raise ValueError(f"policy.{key} must be a boolean")
-    for key, allowed in _ENUMS.items():
-        if out[key] not in allowed:
-            raise ValueError(f"policy.{key} must be one of {', '.join(allowed)}")
-    for key, lo, hi in (("window_days", 1, 3650), ("suggest_reviewers", 0, 10), ("max_diff_bytes", 1_000, 10_000_000), ("stale_days", 0, 3650), ("stale_close_days", 0, 3650), ("needinfo_remind_days", 0, 3650), ("needinfo_close_days", 0, 3650), ("sync_hours", 0, 8760), ("poll_minutes", 0, 1440), ("poll_batch", 1, 100), ("sla_hours", 0, 8760), ("repo_context_bytes", 1000, 200000), ("approvals_required", 1, 5), ("close_approvals_required", 1, 5)):
-        if isinstance(out[key], bool) or not isinstance(out[key], int) or not lo <= out[key] <= hi:
-            raise ValueError(f"policy.{key} must be an integer between {lo} and {hi}")
-    rd = out["retention_days"]
-    if rd is not None and (isinstance(rd, bool) or not isinstance(rd, int) or not 0 <= rd <= 36500):
-        raise ValueError("policy.retention_days must be null or an integer between 0 and 36500")
-    for key in ("daily_llm_calls", "daily_llm_tokens"):
-        v = out[key]
-        if v is not None and (isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 10**10):
-            raise ValueError(f"policy.{key} must be null or a non-negative integer")
-    for key in ("llm_price_in", "llm_price_out", "daily_llm_cost"):
-        v = out[key]
-        if v is None and key == "daily_llm_cost":
-            continue
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 10**6:
-            raise ValueError(f"policy.{key} must be a non-negative number" + (" or null" if key == "daily_llm_cost" else ""))
-        out[key] = float(v)
-    out["llm_prices"] = [e.strip() for e in out["llm_prices"]]
-    if len(out["llm_prices"]) > 50 or not all(len(e) <= 200 and re.fullmatch(r"\S+: *\d+(\.\d+)? +\d+(\.\d+)?", e) for e in out["llm_prices"]):
-        raise ValueError("policy.llm_prices must be at most 50 entries of the form `model: price_in price_out`")
-    out["llm_prices"] = [f"{e.rpartition(':')[0]}: {' '.join(e.rpartition(':')[2].split())}" for e in out["llm_prices"]]
-    sd = out["suppress_after_dismissals"]
-    if isinstance(sd, bool) or not isinstance(sd, int) or not 0 <= sd <= 1000:
-        raise ValueError("policy.suppress_after_dismissals must be an integer between 0 and 1000")
-    mf = out["auto_publish_max_findings"]
-    if mf is not None and (isinstance(mf, bool) or not isinstance(mf, int) or not 0 <= mf <= 1000):
-        raise ValueError("policy.auto_publish_max_findings must be null or an integer between 0 and 1000")
-    for key in ("duplicate_threshold", "auto_publish_min_confidence", "auto_close_min_confidence"):
-        v = out[key]
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:
-            raise ValueError(f"policy.{key} must be a number between 0 and 1")
-        out[key] = float(v)
-    for key in ("ignore_authors", "ignore_labels", "skip_paths", "manual_paths", "ignore_patterns", "cross_project_duplicates", "mail_reply_cc", "priority_rules", "pr_label_rules", "triage_statuses", "triage_assignees", "allowed_verdicts", "auto_publish_verdicts", "label_vocabulary", "lenses", "lens_preflight", "lens_models", "llm_prices"):
-        out[key] = _str_list(out[key], key)
-    out["triage_statuses"] = [s.upper() for s in out["triage_statuses"]]
-    out["lenses"] = list(dict.fromkeys(out["lenses"]))
-    if len(out["lenses"]) > 12 or not all(re.fullmatch(r"[a-z0-9-]{1,64}", n) for n in out["lenses"]):
-        raise ValueError("policy.lenses must be at most 12 names of lowercase letters, digits and dashes")
-    if len(out["lens_preflight"]) > 20 or not all(len(e) <= 500 and re.fullmatch(r"[a-z0-9-]{1,64}: *\S.*", e) for e in out["lens_preflight"]):
-        raise ValueError("policy.lens_preflight must be at most 20 entries of the form `skill: script [args]`")
-    if len(out["lens_models"]) > 12 or not all(len(e) <= 200 and re.fullmatch(r"[a-z0-9-]{1,64}: *\S+", e) for e in out["lens_models"]):
-        raise ValueError("policy.lens_models must be entries of the form `lens: model`")
-    out["lens_models"] = [f"{e.split(':', 1)[0]}: {e.split(':', 1)[1].strip()}" for e in out["lens_models"]]
-    if any(e.split(":")[0] not in out["lenses"] for e in out["lens_models"]):
-        raise ValueError("policy.lens_models may only name lenses listed in policy.lenses")
-    if not isinstance(out["synthesis_model"], str) or len(out["synthesis_model"]) > 100:
-        raise ValueError("policy.synthesis_model must be a model name of at most 100 characters (empty for none)")
-    out["synthesis_model"] = out["synthesis_model"].strip()
-    if any(e.split(":")[0] not in out["lenses"] for e in out["lens_preflight"]):
-        raise ValueError("policy.lens_preflight may only name skills listed in policy.lenses")
-    for key in ("allowed_verdicts", "auto_publish_verdicts"):
-        bad = [v for v in out[key] if v not in VERDICTS]
-        if bad:
-            raise ValueError(f"policy.{key} contains unknown verdicts: {', '.join(bad)}")
-    out["label_vocabulary"] = list(dict.fromkeys(x.strip() for x in out["label_vocabulary"] if x.strip()))
-    if not isinstance(out["needs_info_label"], str):
-        raise ValueError("policy.needs_info_label must be a string (empty for none)")
-    out["needs_info_label"] = out["needs_info_label"].strip()
-    out["ignore_patterns"] = [p.lower() for p in out["ignore_patterns"]]
-    if not isinstance(out["review_guidelines"], str) or len(out["review_guidelines"]) > 4000:
-        raise ValueError("policy.review_guidelines must be text of at most 4000 characters")
-    out["review_guidelines"] = out["review_guidelines"].strip()
-    if not isinstance(out["path_rules"], str) or len(out["path_rules"]) > 4000:
-        raise ValueError("policy.path_rules must be text of at most 4000 characters")
-    out["path_rules"] = out["path_rules"].strip()
-    if not isinstance(out["second_model"], str) or len(out["second_model"]) > 100:
-        raise ValueError("policy.second_model must be a model name of at most 100 characters (empty for none)")
-    out["second_model"] = out["second_model"].strip()
-    for line in out["path_rules"].splitlines():
-        if line.strip() and not (":" in line and line.split(":", 1)[0].strip() and line.split(":", 1)[1].strip()):
-            raise ValueError(f"policy.path_rules line needs the form `glob: guideline`: {line.strip()[:60]}")
-    out["ignore_authors"] = [a.lower() for a in out["ignore_authors"]]
-    out["ignore_labels"] = [a.lower() for a in out["ignore_labels"]]
-    pub = out["publish"]
-    if not isinstance(pub, dict):
-        raise ValueError("policy.publish must be an object")
-    merged = dict(DEFAULT_POLICY["publish"])
-    merged.update(pub)
-    if set(merged) != {"pr_review", "issue_triage"} or any(m not in ("manual", "auto") for m in merged.values()):
-        raise ValueError("policy.publish must set pr_review and issue_triage to 'manual' or 'auto'")
-    out["publish"] = merged
-    if not isinstance(out["duplicate_label"], str) or not out["duplicate_label"].strip():
-        raise ValueError("policy.duplicate_label must be a non-empty string")
-    out["duplicate_label"] = out["duplicate_label"].strip()
-    if not isinstance(out["stale_message"], str) or not out["stale_message"].strip():
-        raise ValueError("policy.stale_message must be a non-empty string")
-    if not isinstance(out["stale_label"], str):
-        raise ValueError("policy.stale_label must be a string (empty for none)")
-    out["stale_label"] = out["stale_label"].strip()
-    for key in ("stale_close_message", "spam_label", "needinfo_remind_message", "needinfo_close_message"):
-        if not isinstance(out[key], str) or not out[key].strip():
-            raise ValueError(f"policy.{key} must be a non-empty string")
-    for key, shape in (("priority_rules", "label:keyword|keyword"), ("pr_label_rules", "label:glob|glob")):
-        for rule in out[key]:
-            label, _, words = rule.partition(":")
-            if not label.strip() or not [w for w in words.split("|") if w.strip()]:
-                raise ValueError(f"policy.{key} entry {rule!r} must look like {shape}")
+        try:
+            out[key] = FIELDS[key].check(value)
+        except ValueError as exc:
+            raise ValueError(f"policy.{key} {exc}") from None
+    for key, names in (("lens_models", "lenses"), ("lens_preflight", "skills")):
+        if any(e.split(":")[0] not in out["lenses"] for e in out[key]):
+            raise ValueError(f"policy.{key} may only name {names} listed in policy.lenses")
     return out
 
 
