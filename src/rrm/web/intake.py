@@ -7,7 +7,7 @@ from typing import Any, Mapping
 
 import hashlib
 
-from . import mail, replies, trace
+from . import jobs, mail, replies, trace
 from .db import WebDB
 from .webhooks import WebhookError, WebhookEvent, parse_event, verify_signature
 
@@ -62,6 +62,11 @@ def _decide(project: dict[str, Any], ev: WebhookEvent) -> tuple[str, str, str]:
 
 
 def _process(db: WebDB, project: dict[str, Any], ev: WebhookEvent) -> dict[str, Any]:
+    with db.tx():  # an event without its job would be lost: the forge's next try is a duplicate
+        return _record(db, project, ev)
+
+
+def _record(db: WebDB, project: dict[str, Any], ev: WebhookEvent) -> dict[str, Any]:
     status, reason, job_kind = _decide(project, ev)
     if job_kind == "review_pr" and ev.kind == "command" and db.one(
             "SELECT 1 FROM jobs WHERE project_id=? AND kind='review_pr' AND ref=? AND status IN ('queued','running')",
@@ -74,7 +79,7 @@ def _process(db: WebDB, project: dict[str, Any], ev: WebhookEvent) -> dict[str, 
         payload = {"issue": ev.issue} if ev.issue else {"full": True} if ev.kind == "command" else dict(ev.extra)
         if trace.current.get():
             payload["trace"] = trace.current.get()
-        out["job_id"] = db.enqueue_job(project["id"], job_kind, ev.ref, payload)
+        out["job_id"] = jobs.enqueue(db, project["id"], job_kind, ev.ref, payload)
         db.link_event_job(project["id"], ev.delivery_id, out["job_id"])
     return out
 

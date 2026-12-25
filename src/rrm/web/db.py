@@ -26,7 +26,6 @@ SLUG_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-")
 FORGES = ("github", "gitlab", "forgejo", "bitbucket", "bugzilla", "gerrit", "azure")
 OUTBOX_STATUSES = ("pending", "approved", "publishing", "published", "dropped", "failed")
 DELIVERY_KEEP = 500
-MAX_ATTEMPTS = 3
 ROLES = ('viewer', 'approver', 'admin')  # ascending privilege
 ACCOUNT_ROLES = ('member', *ROLES)  # an account's own role; a member sees only the projects it has a role on
 
@@ -846,41 +845,7 @@ class WebDB:
         n["sessions"] = self.x("DELETE FROM sessions WHERE expires_at < ?", (now_iso(),)).rowcount
         return n
 
-    # ---- jobs --------------------------------------------------------------------
-    def enqueue_job(self, project_id: int, kind: str, ref: str = "", payload: dict[str, Any] | None = None) -> int:
-        """Queue a job; an identical queued job (same project/kind/ref) is reused and its payload refreshed."""
-        with self._lock:
-            dup = self.one("SELECT id FROM jobs WHERE project_id=? AND kind=? AND ref=? AND status='queued'",
-                           (project_id, kind, ref))
-            if dup:
-                self.x("UPDATE jobs SET payload_json=? WHERE id=?", (json.dumps(payload or {}), dup["id"]))
-                return dup["id"]
-            return self.x(
-                "INSERT INTO jobs(project_id, kind, ref, payload_json, run_after, created_at) VALUES (?,?,?,?,?,?)",
-                (project_id, kind, ref, json.dumps(payload or {}), now_iso(), now_iso()),
-            ).lastrowid  # type: ignore[return-value]
-
-    def claim_job(self, job_id: int | None = None) -> dict[str, Any] | None:
-        # The status guard in the UPDATE makes the claim atomic across processes sharing the file, not just threads.
-        while True:
-            row = self.one("SELECT * FROM jobs WHERE status='queued' AND run_after <= ? AND (? IS NULL OR id=?) "
-                           "ORDER BY priority DESC, id LIMIT 1", (now_iso(), job_id, job_id))
-            if not row:
-                return None
-            if self.x("UPDATE jobs SET status='running', attempts=attempts+1, started_at=?, owner=? WHERE id=? AND status='queued'",
-                      (now_iso(), self.instance, row["id"])).rowcount:
-                row["payload"] = json.loads(row.pop("payload_json"))
-                row["attempts"] += 1
-                return row
-
-    def finish_job(self, job_id: int, error: str = "", *, retry_in: int | None = None) -> None:
-        if error and retry_in is not None:
-            run_after = (datetime.now(timezone.utc) + timedelta(seconds=retry_in)).replace(microsecond=0).isoformat()
-            self.x("UPDATE jobs SET status='queued', error=?, run_after=? WHERE id=?", (error, run_after, job_id))
-        else:
-            self.x("UPDATE jobs SET status=?, error=?, finished_at=? WHERE id=?",
-                   ("failed" if error else "done", error, now_iso(), job_id))
-
+    # ---- job logs (jobs themselves: jobs.py) ----------------------------------------
     JOB_LOG_LINES = 300  # per job (all attempts); later lines are dropped
     JOB_LOG_CHARS = 4000
 
@@ -1124,13 +1089,11 @@ class WebDB:
 
     def reap_orphans(self) -> int:
         """Return jobs and publications claimed by dead (or unknown) instances to the queue."""
-        from . import outbox  # noqa: PLC0415
+        from . import jobs, outbox  # noqa: PLC0415
 
         with self.tx():
             alive = [r["id"] for r in self.q("SELECT id FROM instances WHERE beat >= ?", (time.time() - self.INSTANCE_TTL,))]
-            marks = ",".join("?" * len(alive))
-            jobs = self.x(f"UPDATE jobs SET status='queued' WHERE status='running' AND owner NOT IN ({marks})", alive).rowcount
-            return jobs + outbox.release_orphans(self, alive)
+            return jobs.release_orphans(self, alive) + outbox.release_orphans(self, alive)
 
     def lease(self, name: str, ttl: float) -> bool:
         """Scheduled work that must not run on two instances at once: free, expired, or already ours."""

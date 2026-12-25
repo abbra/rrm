@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from .. import urlguard
 from ..storage.sync import StoreBundle
-from . import mail, needinfo, openapi, outbox, releasenotes, sarif, workflow
+from . import jobs, mail, needinfo, openapi, outbox, releasenotes, sarif, typestate, workflow
 from ..forges import BugzillaForgeAdapter, ForgeUnsupported, format_review_markdown
 from ..models import ReviewFinding, ReviewRecord
 from ..topics import TopicClassifier
@@ -955,21 +955,21 @@ class App:
         job["logs"] = self.db.job_logs(job["id"])
         return job
 
+    def _job(self, jid: str, state: type[jobs.S], refusal: str, act: Callable[[jobs.S], Any]) -> None:
+        try:
+            act(jobs.load(self.db, int(jid), state))
+        except (typestate.NotFound, typestate.WrongState):
+            raise ApiError(409, refusal) from None
+
     def job_retry(self, c: "Request", jid: str) -> dict[str, Any]:
-        cur = self.db.x("UPDATE jobs SET status='queued', attempts=0, error='', run_after=?, finished_at='' "
-                        "WHERE id=? AND status IN ('failed','cancelled')", (now_iso(), int(jid)))
-        if not cur.rowcount:
-            raise ApiError(409, "only failed or cancelled jobs can be retried")
+        self._job(jid, jobs.Retryable, "only failed or cancelled jobs can be retried", lambda j: j.retry())
         self.db.audit(c.user["username"], "job_retry", jid)
         return self.db.one("SELECT id, project_id, kind, ref, status, attempts, error, created_at, started_at, finished_at "
                            "FROM jobs WHERE id=?", (int(jid),)) or {}
 
     def job_cancel(self, c: "Request", jid: str) -> dict[str, Any]:
         # shortcut: a running job cannot be interrupted (handlers are synchronous); cancel it before it starts
-        cur = self.db.x("UPDATE jobs SET status='cancelled', finished_at=?, error='cancelled by ' || ? "
-                        "WHERE id=? AND status='queued'", (now_iso(), c.user["username"], int(jid)))
-        if not cur.rowcount:
-            raise ApiError(409, "only queued jobs can be cancelled")
+        self._job(jid, jobs.Queued, "only queued jobs can be cancelled", lambda j: j.cancel(c.user["username"]))
         self.db.audit(c.user["username"], "job_cancel", jid)
         return {"id": int(jid), "status": "cancelled"}
 
@@ -985,9 +985,7 @@ class App:
         prio = c.json().get("priority")
         if isinstance(prio, bool) or not isinstance(prio, int) or not -100 <= prio <= 100:
             raise ApiError(400, "priority must be an integer between -100 and 100")
-        cur = self.db.x("UPDATE jobs SET priority=? WHERE id=? AND status='queued'", (prio, int(jid)))
-        if not cur.rowcount:
-            raise ApiError(409, "only queued jobs can be reprioritised")
+        self._job(jid, jobs.Queued, "only queued jobs can be reprioritised", lambda j: j.prioritise(prio))
         self.db.audit(c.user["username"], "job_priority", f"{jid} priority={prio}")
         return {"id": int(jid), "priority": prio}
 
@@ -1174,7 +1172,7 @@ class App:
             for r in rows:
                 try:
                     outbox.load(self.db, r["id"], outbox.Pending).drop(c.user["username"])
-                except (outbox.NotFound, outbox.WrongState):
+                except (typestate.NotFound, typestate.WrongState):
                     continue  # decided meanwhile
                 self.db.audit(c.user["username"], "outbox_drop", str(r["id"]))
                 dropped += 1
@@ -1431,12 +1429,12 @@ class App:
     def project_sync(self, c: "Request", pid: str) -> dict[str, Any]:
         p = self._project(pid)
         self.db.audit(c.user["username"], "project_sync", p["slug"])
-        return {"job_id": self.db.enqueue_job(p["id"], "sync_issues")}
+        return {"job_id": jobs.enqueue(self.db, p["id"], "sync_issues")}
 
     def project_poll(self, c: "Request", pid: str) -> dict[str, Any]:
         p = self._project(pid)
         self.db.audit(c.user["username"], "project_poll", p["slug"])
-        return {"job_id": self.db.enqueue_job(p["id"], "poll_project")}
+        return {"job_id": jobs.enqueue(self.db, p["id"], "poll_project")}
 
     def project_enqueue(self, c: "Request", pid: str) -> dict[str, Any]:
         p, b = self._project(pid), c.json()
@@ -1444,7 +1442,7 @@ class App:
         if kind not in ("review_pr", "triage_issue") or not ref.isdigit():
             raise ApiError(400, "kind must be review_pr|triage_issue and ref a number")
         self.db.audit(c.user["username"], "enqueue", f"{p['slug']} {kind} #{ref}")
-        return {"job_id": self.db.enqueue_job(p["id"], kind, ref)}
+        return {"job_id": jobs.enqueue(self.db, p["id"], kind, ref)}
 
     def _can(self, c: "Request", project_id: int, role: str) -> bool:
         """The user's global role or their role on this project, whichever is higher, reaches `role`."""
@@ -1934,7 +1932,7 @@ class App:
                 else:
                     self._decide(c, i, action)
                 done += 1
-            except (ApiError, outbox.NotFound, outbox.WrongState):
+            except (ApiError, typestate.NotFound, typestate.WrongState):
                 continue  # already decided by someone else; report only what changed
         return {"updated": done}
 
@@ -2339,9 +2337,9 @@ class Handler(BaseHTTPRequestHandler):
             if allowed_methods:
                 raise ApiError(405, "method not allowed")
             raise ApiError(404, "not found")
-        except outbox.NotFound as exc:
+        except typestate.NotFound as exc:
             self._json(404, {"error": str(exc)})
-        except outbox.WrongState as exc:
+        except typestate.WrongState as exc:
             self._json(409, {"error": str(exc)})
         except ApiError as exc:
             if req.path.startswith("/scim/"):

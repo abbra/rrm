@@ -5,62 +5,31 @@
        +------drop----------+  +----approve--- failed   (failed can also be dropped)
        v
     dropped
-
-A state only has the methods that are legal in it, so the type checker finds a wrong step. Each method reads the row
-again inside its transaction and raises `WrongState` when somebody else moved the item since it was loaded.
 """
 from __future__ import annotations
 
 import json
-from contextlib import contextmanager
-from dataclasses import dataclass
-from typing import Any, Callable, ClassVar, Iterator, TypeVar
+from typing import Any, Callable, TypeVar
 
 from .db import WebDB, now_iso
+from .typestate import NotFound, Row, Stored, WrongState
 
-Row = dict[str, Any]
 CONTENT = ("body", "labels", "close", "duplicate_of", "verdict", "detail")  # what an approver reads and agrees to
-
-
-class NotFound(LookupError):
-    def __init__(self) -> None:
-        super().__init__("outbox item not found")
-
-
-class WrongState(ValueError):
-    """The item is not in a state that allows this change."""
 
 
 class AlreadyVoted(WrongState):
     pass
 
 
-@dataclass(frozen=True)
-class Item:
-    db: WebDB
-    row: Row
-    status: ClassVar[str] = ""
+class Item(Stored):
+    table, what = "outbox", "outbox item"
 
-    @property
-    def id(self) -> int:
-        return self.row["id"]
-
-    @contextmanager
-    def _current(self, *also: str) -> Iterator[Row]:
-        """The row as it is now, locked until the block ends; the item must still be in this state (or in one of `also`)."""
-        with self.db.tx():
-            row = self.db.get_outbox(self.id)
-            if not row:
-                raise NotFound
-            if row["status"] not in (self.status, *also):
-                raise WrongState(f"item is {row['status']}, no longer {self.status}")
-            yield row
+    def _read(self) -> Row | None:
+        return self.db.get_outbox(self.id)
 
     def _write(self, **columns: Any) -> Row:
-        stored = {k + "_json" if k in ("labels", "detail", "result") else k:
-                  json.dumps(v) if k in ("labels", "detail", "result") else v for k, v in columns.items()}
-        self.db.x(f"UPDATE outbox SET {', '.join(f'{c}=?' for c in stored)} WHERE id=?", (*stored.values(), self.id))
-        return self.db.get_outbox(self.id)  # type: ignore[return-value]
+        return super()._write(**{k + "_json" if k in ("labels", "detail", "result") else k:
+                                 json.dumps(v) if k in ("labels", "detail", "result") else v for k, v in columns.items()})
 
     def _annotate(self, **notes: Any) -> Row:
         """Set (or with None remove) facts in `detail` that are no part of the approved content."""
@@ -180,7 +149,7 @@ def load(db: WebDB, item_id: int, state: type[S]) -> S:
     """The item, which must be in `state` (or in one of the states below it)."""
     row = db.get_outbox(item_id)
     if not row:
-        raise NotFound
+        raise NotFound("outbox item not found")
     item = STATES[row["status"]](db, row)
     if not isinstance(item, state):
         raise WrongState(f"item is {row['status']} and can no longer be changed" if state is not Failed

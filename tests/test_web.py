@@ -19,9 +19,9 @@ from typing import Any
 
 import pytest
 
-from helpers import BAD_DIFF, FakeIdP, Harness, MockForge, issue_payload, login_as, make_project, pr_payload
+from helpers import BAD_DIFF, FakeIdP, Harness, MockForge, end_job, issue_payload, login_as, make_project, pr_payload
 from rrm.topics import TopicClassifier
-from rrm.web import worker as worker_mod
+from rrm.web import jobs, worker as worker_mod
 from rrm.web.db import WebDB, now_iso
 from rrm.web.policy import normalize_policy
 from rrm.web.server import App, make_server
@@ -551,9 +551,9 @@ def test_redeliver_selected_replays_only_chosen_deliveries(web: Harness) -> None
     # d0 and d2 chosen (duplicated id tolerated); the rejected delivery has no stored payload; 9999 does not exist
     status, out = web.req("POST", url, {"delivery_ids": [ids["d2"], ids["d0"], ids["d0"], ids["bad"], 9999]})
     assert status == 200 and (out["replayed"], out["queued"], out["skipped"]) == (2, 2, 2)
-    jobs = web.req("GET", "/api/jobs")[1]
-    assert jobs["total"] == 2
-    assert sorted(j["ref"] for j in jobs["items"]) == ["10", "12"]  # d1 (PR 11) was not selected
+    queued = web.req("GET", "/api/jobs")[1]
+    assert queued["total"] == 2
+    assert sorted(j["ref"] for j in queued["items"]) == ["10", "12"]  # d1 (PR 11) was not selected
     replays = [r["delivery_id"] for r in web.req("GET", "/api/deliveries?outcome=queued")[1]["items"]]
     assert sorted(x.split("~")[0] for x in replays) == ["d0", "d2"]
     assert "webhook_redeliver_selected" in [a["action"] for a in web.req("GET", "/api/audit")[1]["items"]]
@@ -586,10 +586,10 @@ def test_redeliver_selected_rejects_foreign_ids_and_bad_input(web: Harness, monk
 
 def test_redeliver_failed_replays_deliveries_whose_job_failed(web: Harness) -> None:
     p = make_project(web)
-    jobs = {n: web.hook(p, "pull_request", pr_payload(n), f"d{n}")[1]["job_id"] for n in (1, 2, 3)}
-    web.db.finish_job(jobs[1], "boom")
-    web.db.finish_job(jobs[2], "boom")
-    web.db.finish_job(jobs[3])  # succeeded: not replayed
+    started = {n: web.hook(p, "pull_request", pr_payload(n), f"d{n}")[1]["job_id"] for n in (1, 2, 3)}
+    end_job(web.db, started[1], "boom")
+    end_job(web.db, started[2], "boom")
+    end_job(web.db, started[3])  # succeeded: not replayed
     url = f"/api/projects/{p['id']}/redeliver-failed"
     status, out = web.req("POST", url)
     assert status == 200 and (out["replayed"], out["queued"], out["more"]) == (2, 2, False)
@@ -598,7 +598,7 @@ def test_redeliver_failed_replays_deliveries_whose_job_failed(web: Harness) -> N
     assert web.req("POST", url)[1]["replayed"] == 0  # the replays are queued, not failed, and the originals are covered
     # a replay that fails again is itself replayable, once; the original is not retried alongside it
     replay_job = next(j["id"] for j in queued["items"] if j["ref"] == "1")
-    web.db.finish_job(replay_job, "boom again")
+    end_job(web.db, replay_job, "boom again")
     assert web.req("POST", url)[1]["replayed"] == 1
     assert sorted(j["ref"] for j in web.req("GET", "/api/jobs?status=queued")[1]["items"]) == ["1", "2"]
     ids = [r["delivery_id"] for r in web.req("GET", "/api/deliveries")[1]["items"] if "~replay" in r["delivery_id"]]
@@ -612,7 +612,7 @@ def test_redeliver_failed_is_capped_and_guarded(web: Harness, monkeypatch: pytes
     monkeypatch.setattr(server, "BULK_REDELIVER_MAX", 2)
     p = make_project(web)
     for n in (1, 2, 3):
-        web.db.finish_job(web.hook(p, "pull_request", pr_payload(n), f"d{n}")[1]["job_id"], "boom")
+        end_job(web.db, web.hook(p, "pull_request", pr_payload(n), f"d{n}")[1]["job_id"], "boom")
     url = f"/api/projects/{p['id']}/redeliver-failed"
     assert web.req("POST", url, csrf=False)[0] == 403
     out = web.req("POST", url)[1]
@@ -650,7 +650,7 @@ def test_redeliver_all_pages_through_every_original_payload(web: Harness, monkey
         web.hook(p, "pull_request", pr_payload(n), f"d{n}")
     web.hook(p, "pull_request", pr_payload(9), "bad", secret=secrets.token_urlsafe(24))  # no stored payload
     for jid in [j["id"] for j in web.req("GET", "/api/jobs")[1]["items"]]:
-        web.db.finish_job(jid)  # all done, so replays create fresh jobs
+        end_job(web.db, jid)  # all done, so replays create fresh jobs
     url = f"/api/projects/{p['id']}/redeliver-all"
     first = web.req("POST", url, {})[1]
     assert (first["replayed"], first["queued"]) == (2, 2) and first["next_after"]
@@ -686,7 +686,7 @@ def _range_fixture(web: Harness) -> tuple[dict[str, Any], str]:
         web.hook(p, "pull_request", pr_payload(n), f"d{n}")
         web.db.x("UPDATE deliveries SET received_at=? WHERE delivery_id=?", (ts, f"d{n}"))
     for jid in [j["id"] for j in web.req("GET", "/api/jobs")[1]["items"]]:
-        web.db.finish_job(jid)
+        end_job(web.db, jid)
     return p, f"/api/projects/{p['id']}/redeliver-range"
 
 
@@ -1273,7 +1273,7 @@ def test_redeliver_dry_run_changes_nothing_and_replay_cap_applies(web: Harness, 
     for n in (1, 2, 3):
         web.hook(p, "pull_request", pr_payload(n), f"d{n}")
     for jid in [j["id"] for j in web.req("GET", "/api/jobs")[1]["items"]]:
-        web.db.finish_job(jid)
+        end_job(web.db, jid)
     deliveries = len(web.req("GET", f"/api/deliveries?project_id={p['id']}")[1]["items"])
     base = f"/api/projects/{p['id']}/"
     for action, body in (("redeliver-all", {}), ("redeliver-range", {"since": "2000-01-01"}),
@@ -1342,10 +1342,10 @@ def test_path_rules_skip_review_or_force_manual_approval(web: Harness) -> None:
 def test_review_of_an_outdated_push_is_discarded(web: Harness) -> None:
     p = make_project(web)
     web.hook(p, "pull_request", pr_payload(), "d1")
-    old = web.db.claim_job()  # the worker is busy with the first push...
+    old = jobs.claim(web.db)  # the worker is busy with the first push...
     web.hook(p, "pull_request", pr_payload(action="synchronize"), "d2")  # ...when a second one arrives
     web.worker._run_job(old)
-    row = web.db.one("SELECT status, error FROM jobs WHERE id = ?", (old["id"],))
+    row = web.db.one("SELECT status, error FROM jobs WHERE id = ?", (old.id,))
     assert row["status"] == "done" and "superseded" in row["error"]
     assert web.req("GET", "/api/outbox?status=all")[1]["total"] == 0
     web.drain()  # the newer job produces the one review
@@ -1400,27 +1400,27 @@ def test_pr_memory_links_issues_and_finds_similar_prs() -> None:
 
 def test_jobs_can_be_prioritised_cancelled_and_retried(web: Harness) -> None:
     p = make_project(web)
-    first = web.db.enqueue_job(p["id"], "review_pr", "1")
-    second = web.db.enqueue_job(p["id"], "review_pr", "2")
+    first = jobs.enqueue(web.db, p["id"], "review_pr", "1")
+    second = jobs.enqueue(web.db, p["id"], "review_pr", "2")
     assert web.req("POST", f"/api/jobs/{second}/priority", {"priority": 5})[0] == 200
     assert web.req("POST", f"/api/jobs/{second}/priority", {"priority": 500})[0] == 400
-    assert web.db.claim_job()["id"] == second  # jumps the queue
+    assert jobs.claim(web.db).id == second  # jumps the queue
     assert web.req("POST", f"/api/jobs/{second}/cancel")[0] == 409  # already running
     assert web.req("POST", f"/api/jobs/{first}/cancel")[0] == 200
-    assert web.db.claim_job() is None
+    assert jobs.claim(web.db) is None
     assert web.req("GET", "/api/jobs?status=cancelled")[1]["total"] == 1
     assert web.req("POST", f"/api/jobs/{first}/priority", {"priority": 1})[0] == 409
     assert web.req("POST", f"/api/jobs/{first}/retry")[0] == 200
-    assert web.db.claim_job()["id"] == first
+    assert jobs.claim(web.db).id == first
 
 
 def test_manually_run_only_selected_ready_job_with_project_authorization(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
     p = make_project(web)
     other = web.req("POST", "/api/projects", {"slug": "other", "name": "Other", "forge": "github", "repo": "acme/other"})[1]
-    first = web.db.enqueue_job(p["id"], "review_pr", "1")
-    selected = web.db.enqueue_job(p["id"], "review_pr", "2")
-    foreign = web.db.enqueue_job(other["id"], "review_pr", "3")
-    delayed = web.db.enqueue_job(p["id"], "review_pr", "4")
+    first = jobs.enqueue(web.db, p["id"], "review_pr", "1")
+    selected = jobs.enqueue(web.db, p["id"], "review_pr", "2")
+    foreign = jobs.enqueue(web.db, other["id"], "review_pr", "3")
+    delayed = jobs.enqueue(web.db, p["id"], "review_pr", "4")
     web.db.x("UPDATE jobs SET run_after='2999-01-01T00:00:00+00:00' WHERE id=?", (delayed,))
     approved = web.db.add_outbox(p["id"], None, "issue_triage", "5", body="Approved")
     web.db.x("UPDATE outbox SET status='approved' WHERE id=?", (approved,))
@@ -1466,7 +1466,7 @@ def test_scheduled_sync_queues_once_per_interval(web: Harness) -> None:
     _, off = web.req("POST", "/api/projects", {"slug": "off", "name": "Off", "forge": "github", "repo": "acme/off"})  # sync_hours 0
     assert web.worker.schedule_syncs() == 1
     assert web.worker.schedule_syncs() == 0  # one is already queued
-    web.db.finish_job(web.db.claim_job()["id"])
+    jobs.claim(web.db).done()
     assert web.worker.schedule_syncs() == 0  # finished, but less than 6 h ago
     web.db.x("UPDATE jobs SET created_at='2000-01-01T00:00:00+00:00' WHERE project_id=?", (p["id"],))
     assert web.worker.schedule_syncs() == 1
@@ -2359,7 +2359,7 @@ def test_bugzilla_polling_triages_existing_matches_in_batches_without_a_baseline
     assert web.worker.poll_project(project) == 1  # the remaining match, nothing twice
     assert web.worker.poll_project(project) == 0
     assert [j["ref"] for j in web.db.q("SELECT ref FROM jobs WHERE kind='triage_issue' ORDER BY id")] == ["13", "12", "11"]
-    job = web.db.enqueue_job(p["id"], "poll_project")
+    job = jobs.enqueue(web.db, p["id"], "poll_project")
     web.drain()
     assert web.db.one("SELECT status, error FROM jobs WHERE id=?", (job,))["error"] == "queued 0 for review"
 
@@ -3024,7 +3024,7 @@ def test_databases_written_by_older_versions_open_and_work(fixture: Path, tmp_pa
     assert db.q("SELECT id FROM outbox WHERE project_id = ?", (project["id"],))
     assert db.check_login("alice", password)
     db.create_user("bob", secrets.token_urlsafe(24), "viewer")
-    assert db.enqueue_job(project["id"], "pr_review", "8")
+    assert jobs.enqueue(db, project["id"], "pr_review", "8")
 
 
 def test_outbound_urls_refuse_other_schemes_metadata_addresses_and_unsafe_redirects(monkeypatch: pytest.MonkeyPatch) -> None:
