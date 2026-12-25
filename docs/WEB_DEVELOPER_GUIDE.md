@@ -98,7 +98,7 @@ CI (`.github/workflows/test.yml`) runs the suite on Python 3.11–3.13, the synt
 
 ### Translate
 
-Catalogues are in `static/i18n.js`, keyed by the English text. A missing entry stays English.
+Catalogues are in `static/i18n.js`, as `[English, translation]` pairs. A missing entry stays English.
 
 - `h()` translates text, `placeholder`, `title` and `aria-label` by itself. Use `t('{n} selected', { n })` for values: one entry per whole sentence.
 - `de`, `fr` and `es` must cover the same strings; a test checks this. For a new language, add a catalogue and a `LANGS` entry.
