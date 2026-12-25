@@ -1944,7 +1944,7 @@ class App:
             return {"response_type": "ephemeral", "replace_original": False, "text": f"{who} has no approver account in rrm."}
         try:
             self._decide(c, oid, action)
-        except ApiError as exc:
+        except (ApiError, typestate.NotFound, typestate.WrongState) as exc:
             return {"response_type": "ephemeral", "replace_original": False, "text": str(exc)}
         return {"replace_original": True, "text": f"#{oid} {'approved' if action == 'approve' else 'dropped'} by {who}."}
 

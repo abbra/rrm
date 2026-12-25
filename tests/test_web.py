@@ -3546,6 +3546,8 @@ def test_slack_buttons_decide_queue_items_for_verified_approvers_only(web: Harne
     s, out = _slack_call(web, key, "admin", "drop", oid)
     assert s == 200 and "dropped by admin" in out["text"]
     assert web.req("GET", f"/api/outbox/{oid}")[1]["status"] == "dropped"
+    s, out = _slack_call(web, key, "admin", "approve", oid)  # Slack shows the reason only with a 200
+    assert s == 200 and out["replace_original"] is False and "dropped" in out["text"]
     # buttons are attached to the Slack message only when the callback can be verified
     sent = []
     monkeypatch.setattr("rrm.web.notify.urlguard.urlopen", lambda req, timeout=None: sent.append(json.loads(req.data)) or __import__("contextlib").nullcontext())
