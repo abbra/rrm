@@ -47,7 +47,7 @@ The *outbox* is what the UI calls the review queue. Nothing reaches a forge with
 | Startup and HTTP | `serve.py`, `server.py` (the application and its areas), `api/` (routes and handlers, one module per area), `http.py` (requests, responses, dispatch), `access.py` (roles and project access), `openapi.py`, `trace.py` (request ids) |
 | State | `db.py`, `schema.py`, `projects.py`, `connect.py` (a project's forge, tracker, model and memory), `typestate.py`, `outbox.py`, `jobs.py`, `secretbox.py`, `backup.py`, `rotate.py`, `erase.py` |
 | Intake | `intake.py`, `webhooks.py`, `mail.py`, `sarif.py`, `replies.py` |
-| Processing | `worker.py`, `triage.py`, `policy.py`, `budget.py`, `incremental.py`, `consensus.py`, `repoctx.py`, `hygiene.py`, `inline.py`, `routing.py`, `releasenotes.py` |
+| Processing | `worker.py` (loop and schedule), `jobrun.py` (one run of a job), `review.py`, `issues.py` (the jobs), `triage.py`, `policy.py`, `budget.py`, `incremental.py`, `consensus.py`, `repoctx.py`, `hygiene.py`, `inline.py`, `routing.py`, `releasenotes.py` |
 | Views over state | `workflow.py`, `followups.py`, `needinfo.py`, `metrics.py` |
 | Accounts and sign-in | `accounts.py`, `oidc.py`, `ldapauth.py`, `scim.py`, `totp.py`, `webauthn.py`, `github_app.py` (forge credentials) |
 | Outgoing | `publish.py` (approved items), `notify.py` |

@@ -1,54 +1,29 @@
-"""Background worker: runs review/triage jobs into the outbox and publishes approved outbox items."""
+"""Background worker: the loop that claims jobs and approved items, and the work that runs on a schedule."""
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
-import dataclasses
 import logging
 import threading
 import time
 import traceback
 import urllib.error
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from ..forges import ForgeUnsupported, format_review_markdown
-import json
-from ..ingestors.submission_parser import extract_diff_files
-from ..models import ForumItem, ReviewFinding, Submission
-from ..lenses import resolve_lenses
-from ..reviewer import ReviewEngine
-from ..skills import ScriptRun, load_skills
-from ..storage.sync import StoreBundle
+from ..forges import ForgeUnsupported
 from ..topics import TopicClassifier
-from . import backup, connect, consensus, followups, jobs, needinfo, outbox, publish, replies, repoctx, sarif
-
-from .db import WebDB, now_iso
-from .metrics import TimedLLM, Timings
-from .notify import Notifier
-from .inline import inline_comments
-from .routing import check_linked_issues, issue_prs_note, linked_issues, prs_for_issue, memory_note, reviewers_note, similar_prs, suggest_reviewers
-from .. import injection
-from .policy import dismissed_patterns, effective_verdict, filter_findings, matches_any, path_guidelines, pr_labels, should_auto_publish
-from . import budget
+from . import backup, budget, connect, followups, issues, jobs, needinfo, outbox, publish, review, trace
 from .budget import BudgetExceeded
-from .typestate import NotFound, WrongState
-from .triage import issue_to_forum_item, looks_like_spam, priority_label, triage_comment, triage_issue
-from . import hygiene, incremental, trace
+from .db import WebDB
 from .intake import _process
+from .jobrun import JobRun, JobSkipped
+from .metrics import Timings
+from .notify import Notifier
+from .typestate import NotFound, WrongState
 from .webhooks import WebhookEvent
 
-SUGGESTION_RULE = ("When the fix is to replace exactly the one line a finding points at (`line`), end that finding's `suggestion` with a fenced block "
-                   "```suggestion\n<the complete new text of that line, same indentation>\n``` and use it only then.")
-
 log = logging.getLogger("rrm.web.worker")
-
-
-class JobSkipped(Exception):
-    """Job finished without producing output; the message is kept as a note."""
-
-
-_FINDING_FIELDS = {f.name for f in dataclasses.fields(ReviewFinding)}
 
 
 class _JobLogHandler(logging.Handler):
@@ -69,6 +44,13 @@ class _JobLogHandler(logging.Handler):
             self.db.add_job_log(job_id, record.levelname, msg)
         except Exception:  # noqa: BLE001  (a log line must never fail the job)
             self.handleError(record)
+
+
+HANDLERS: dict[str, Callable[[JobRun], str]] = {  # each returns the note to keep with the job
+    "review_pr": review.review_pr, "comment_reply": review.comment_reply,
+    "triage_issue": issues.triage, "ingest_issue": issues.ingest_issue, "sync_issues": issues.sync_issues,
+    "poll_project": lambda run: f"queued {run.worker.poll_project(run.project, manual=True)} for review",
+}
 
 
 class Worker:
@@ -345,8 +327,6 @@ class Worker:
         return False
 
     # ---- jobs -----------------------------------------------------------------------
-    def _llm(self, project: dict[str, Any], model: str = "") -> TimedLLM:
-        return TimedLLM(connect.project_llm(project, model), self.timings, project["slug"], (self.db, project))
 
     def _run_job(self, run: jobs.Running) -> None:
         job = run.row
@@ -355,13 +335,11 @@ class Worker:
         self._job_log.local.job_id = job["id"]
         trace.current.set((job["payload"] or {}).get("trace") or trace.new())  # the webhook's request id when there is one
         log.info("started %s %s (attempt %s)", job["kind"], job["ref"], job["attempts"])
-        handler = {"review_pr": self._review_pr, "triage_issue": self._triage_issue,
-                   "ingest_issue": self._ingest_issue, "comment_reply": self._comment_reply, "sync_issues": self._sync_issues,
-                   "poll_project": self._poll_project}.get(job["kind"])
+        handler = HANDLERS.get(job["kind"])
         try:
             if not project or not handler:
                 raise JobSkipped("project deleted or unknown job kind")
-            outcome, text = "done", handler(project, job)
+            outcome, text = "done", handler(JobRun(self, project, job))
         except BudgetExceeded as exc:  # not a failure: wait for the budget to reset
             outcome, text, retry_in = "deferred", str(exc), exc.retry_in
         except (JobSkipped, ForgeUnsupported) as exc:
@@ -383,268 +361,3 @@ class Worker:
             self._job_log.local.job_id = None
             if project:
                 self.timings.job(project["slug"], job["kind"], outcome, took)
-
-    def _queue(self, project: dict[str, Any], job: dict[str, Any], kind: str, ref: str, *, verdict: str = "",
-               confidence: float | None = None, body: str, title: str, url: str, labels: list[str] | None = None,
-               close: bool = False, duplicate_of: str = "", detail: dict[str, Any], auto: bool) -> int:
-        # A newer result replaces older undecided ones for the same target.
-        auto = auto and not (close and project["policy"]["close_approvals_required"] > 1)
-        with self.db.tx():
-            outbox.supersede(self.db, project["id"], kind, ref)
-            item = outbox.add(self.db, project["id"], job["id"], kind, ref, title=title, url=url, verdict=verdict,
-                              confidence=confidence, body=body, labels=labels, close=close,
-                              duplicate_of=duplicate_of, detail=detail)
-            who = "" if auto else outbox.least_loaded(self.db, project["policy"]["assign_to"])
-            if auto:
-                item.approve_by_policy()
-            elif who:
-                item.assign(who)
-        if not auto:
-            if who:
-                title = f"{title or ref} (assigned to {who})"
-            self.notifier.emit("outbox_pending", project, f"[{project['slug']}] {kind.replace('_', ' ')} waiting for approval",
-                               f"{title or ref}\nVerdict: {verdict or '-'}\n{url}", {"outbox_id": item.id, "ref": ref, "url": url})
-        return item.id
-
-    def _superseded(self, job: dict[str, Any]) -> bool:
-        """A newer job for the same target is waiting, i.e. a push arrived while this one ran (or was retrying)."""
-        return bool(self.db.one("SELECT 1 FROM jobs WHERE project_id=? AND kind=? AND ref=? AND status='queued' AND id>?",
-                                (job["project_id"], job["kind"], job["ref"], job["id"])))
-
-    def _review_pr(self, project: dict[str, Any], job: dict[str, Any]) -> str:
-        policy = project["policy"]
-        if self._superseded(job):
-            raise JobSkipped("superseded by a newer push")
-        cfg = connect.project_config(self.root, project)
-        classifier = TopicClassifier(cfg.topic_rules)
-        mail_in = job["payload"].get("mail")
-        if mail_in:
-            files = extract_diff_files(mail_in["diff"])
-            text = f"{mail_in['subject']}\n{mail_in['description']}"
-            submission = Submission(submission_id=job["ref"], source_kind="mail_patch", title=mail_in["subject"],
-                                    author_name=mail_in["name"], author_email=mail_in["from"], created_at=now_iso(),
-                                    diff_text=mail_in["diff"], description=mail_in["description"], files_changed=files,
-                                    topics=classifier.classify(paths=files, text=text, labels=[]))
-        else:
-            submission = connect.project_adapter(project).fetch_submission(job["ref"], classifier)
-        log.info("fetched PR %s: %r, %d files, %d diff bytes", job["ref"], submission.title,
-                 len(submission.files_changed), len(submission.diff_text))
-        if len(submission.diff_text.encode()) > policy["max_diff_bytes"]:
-            raise JobSkipped(f"diff larger than max_diff_bytes ({policy['max_diff_bytes']})")
-        files = list(submission.files_changed)
-        carried: list[dict[str, Any]] = []
-        full_diff = submission.diff_text
-        file_hashes = incremental.file_hashes(submission.diff_text)
-        if policy["incremental_review"] and not job["payload"].get("full") and not mail_in:
-            prev = self.db.one("SELECT detail_json FROM outbox WHERE project_id=? AND kind='pr_review' AND target_ref=? "
-                               "AND status IN ('pending','approved','published') ORDER BY id DESC LIMIT 1", (project["id"], job["ref"]))
-            plan = incremental.plan(json.loads(prev["detail_json"]) if prev else None, submission.diff_text)
-            if plan:
-                changed, carried = plan
-                if not changed:
-                    raise JobSkipped("no file changed since the last review")
-                submission = dataclasses.replace(submission, diff_text=incremental.only(submission.diff_text, changed),
-                                                 files_changed=[f for f in files if f in changed])
-        if files and policy["skip_paths"] and all(matches_any(f, policy["skip_paths"]) for f in files):
-            raise JobSkipped("every changed file matches policy.skip_paths")
-        ci: list[dict[str, str]] = []
-        guidelines = policy["review_guidelines"]
-        analysis = self.db.one("SELECT results_json FROM analysis WHERE project_id = ? AND ref = ?", (project["id"], job["ref"]))
-        found = sarif.prompt_text(json.loads(analysis["results_json"]), files) if analysis else ""
-        if found:
-            guidelines = (guidelines + "\n\n" if guidelines else "") + found
-        if policy["suggested_changes"]:
-            guidelines = (guidelines + "\n\n" if guidelines else "") + SUGGESTION_RULE
-        scoped = path_guidelines(policy["path_rules"], files)
-        if scoped:
-            guidelines = (guidelines + "\n\n" if guidelines else "") + scoped
-        if policy["ci_context"] and not mail_in:
-            try:
-                ci = connect.project_adapter(project).fetch_ci(job["ref"])
-            except (NotImplementedError, ForgeUnsupported):
-                pass
-            except Exception as exc:  # CI is extra context; a flaky status API must not fail the review
-                log.warning("CI results for %s unavailable: %s", job["ref"], exc)
-            failing = [c["name"] for c in ci if c["state"] == "failure"]
-            if failing:
-                guidelines = (guidelines + "\n\n" if guidelines else "") + "These CI checks fail on this PR: " + ", ".join(failing) + ". Take that into account."
-        context = repoctx.build(connect.project_adapter(project), job["ref"], files, policy["repo_context_bytes"]) if policy["repo_context"] and not mail_in else ""
-        lenses = resolve_lenses(policy["lenses"], load_skills(list(self.skills_dirs)), policy["lens_preflight"]) if policy["lenses"] else None
-        run = ScriptRun(self.skills_cwd, {"TABA_REVIEW_MODE": "pull-request", "TABA_DIFF_BASE": submission.base_ref, "TABA_DIFF_HEAD": submission.head_ref,
-                                          "RRM_PROJECT": project["slug"], "RRM_FORGE": project["forge"], "RRM_REF": str(job["ref"])},
-                        self.skill_timeout, self.preflight_timeout)
-        with StoreBundle(cfg) as bundle:
-            record = ReviewEngine(bundle, self._llm(project)).review(
-                submission, mode=policy["review_mode"], window_days=policy["window_days"],
-                guidelines=guidelines, chunk=policy["chunk_large_diffs"], context=context, lenses=lenses, run=run,
-                lens_clients={e.split(":", 1)[0]: self._llm(project, e.split(":", 1)[1].strip()) for e in policy["lens_models"]},
-                synthesis_client=self._llm(project, policy["synthesis_model"]) if policy["synthesis_model"] else None,
-                concurrency=self.lens_concurrency, synthesis=policy["lens_synthesis"],
-                thread_init=lambda: setattr(self._job_log.local, "job_id", job["id"]))
-            unconfirmed: list[ReviewFinding] = []
-            if policy["second_model"]:
-                second = ReviewEngine(bundle, self._llm(project, policy["second_model"])).review(
-                    submission, mode=policy["review_mode"], window_days=policy["window_days"], persist=False,
-                    guidelines=guidelines, chunk=policy["chunk_large_diffs"], context=context)
-                confirmed, unconfirmed, agreed = consensus.confirm(record, second)
-                record = dataclasses.replace(record, findings=confirmed, verdict=agreed)
-            suggested = (suggest_reviewers(bundle, submission, exclude=policy["ignore_authors"], limit=policy["suggest_reviewers"])
-                         if policy["suggest_reviewers"] else [])
-            issues = linked_issues(submission) if policy["pr_memory"] or policy["check_linked_issues"] else []
-            link_problems = (check_linked_issues(bundle, submission, issues, required=policy["require_linked_issue"])
-                             if policy["check_linked_issues"] else [])
-            related = similar_prs(bundle, submission, threshold=policy["duplicate_threshold"]) if policy["pr_memory"] else []
-        if self._superseded(job):  # the review is of an outdated head; the queued job will redo it
-            raise JobSkipped("superseded by a newer push while reviewing")
-        kept = filter_findings(policy, record.findings)
-        muted: dict[str, int] = {}
-        if policy["suppress_after_dismissals"]:
-            past = [json.loads(r["detail_json"]) for r in self.db.q(
-                "SELECT detail_json FROM outbox WHERE project_id=? AND kind='pr_review' AND detail_json LIKE '%\"dismissed\": [\"%' "
-                "ORDER BY id DESC LIMIT 500", (project["id"],))]
-            muted = dismissed_patterns(past, policy["suppress_after_dismissals"])
-            kept = [f for f in kept if f.pattern_key not in muted]
-        verdict = effective_verdict(policy, "approve" if record.findings and not kept else record.verdict)  # all of them were ignorable
-        summary = record.summary
-        if carried:
-            kept = kept + [ReviewFinding(**{k: v for k, v in f.items() if k in _FINDING_FIELDS}) for f in carried]
-            rank = {"approve": 0, "comment": 1, "request_changes": 2}
-            verdict = effective_verdict(policy, max((verdict, "comment"), key=lambda v: rank.get(v, 1)))  # open findings keep it from approving
-            summary = f"Incremental review of {len(submission.files_changed)} changed file(s); {len(carried)} earlier finding(s) on unchanged files carried over. {summary}"
-        elif len(submission.files_changed) < len(files):
-            summary = f"Incremental review of {len(submission.files_changed)} changed file(s). {summary}"
-        record = dataclasses.replace(record, verdict=verdict, findings=kept, summary=summary)
-        problems = ((hygiene.check_diff(full_diff) if mail_in else hygiene.run(connect.project_adapter(project), job["ref"], full_diff, policy))
-                    if policy["patch_hygiene"] else [])
-        tripwires = injection.scan(submission.title, submission.description, injection.added_lines(submission.diff_text))
-        notes = (memory_note(issues, related) + reviewers_note(suggested) + hygiene.note(problems) + hygiene.ci_note(ci) + hygiene.linked_note(link_problems)
-                 + (f"\n\n_Left out because admins keep dismissing them: {', '.join(sorted(muted))}._" if muted else ""))
-        self._queue(
-            project, job, "pr_review", job["ref"], verdict=verdict, body=format_review_markdown(record) + notes, labels=pr_labels(policy["pr_label_rules"], files),
-            title=submission.title, url=submission.url,
-            detail={"review_id": record.review_id, "summary": record.summary, "file_hashes": file_hashes, "carried_over": len(carried),
-                    "findings": [dataclasses.asdict(f) for f in record.findings], "inline": inline_comments(record.findings, submission.diff_text) if policy["inline_comments"] else [],
-                    "model": record.model, "mode": record.mode, "notes": notes, "dismissed": [],
-                    "mail": {k: mail_in[k] for k in ("from", "subject", "message_id")} if mail_in else None, "hygiene": problems, "ci": ci, "suppressed_patterns": muted, "unconfirmed": [dataclasses.asdict(f) for f in unconfirmed], "paths": files, "linked_problems": link_problems, "suggested_reviewers": suggested, "linked_issues": issues, "similar_prs": related, "injection": tripwires},
-            auto=should_auto_publish(policy, "pr_review", verdict=verdict, findings=len(record.findings), paths=files) and not tripwires and not unconfirmed,
-        )
-        return ""
-
-    def _ingest_issue(self, project: dict[str, Any], job: dict[str, Any]) -> str:
-        cfg = connect.project_config(self.root, project)
-        item = self._issue_from_job(project, job, TopicClassifier(cfg.topic_rules))
-        with StoreBundle(cfg) as bundle:
-            bundle.forums.upsert_many([item])
-        out = followups.release_needinfo(self.db, project, item)
-        followups.retire(self.db, project, item)
-        return out
-
-    def _issue_from_job(self, project: dict[str, Any], job: dict[str, Any], classifier: TopicClassifier) -> ForumItem:
-        issue = job["payload"].get("issue")
-        if issue:
-            topics = classifier.classify(text=f"{issue['title']}\n{issue['body']}", labels=issue["labels"])
-            return issue_to_forum_item(connect.issue_view(project)["forge"], issue, topics)
-        return connect.issue_adapter(project).fetch_issue(job["ref"], classifier)
-
-    @staticmethod
-    def _history_labels(bundle: StoreBundle, item: Any) -> list[str]:
-        """Topic labels from the author's track record, only when the issue's own text matched no topic."""
-        if set(item.topics) - {"general"}:  # "general" is the classifier's no-match fallback
-            return []
-        profile = bundle.contributors.get_profile(item.author)
-        return [f"topic:{t}" for t in (profile.expertise_topics[:2] if profile else [])]
-
-    def _other_projects_issues(self, project: dict[str, Any], item: ForumItem) -> list[ForumItem]:
-        """Similar issues of the projects named in policy.cross_project_duplicates, with ids rewritten to `slug#N`."""
-        out: list[ForumItem] = []
-        for slug in project["policy"]["cross_project_duplicates"]:
-            other = self.db.one("SELECT id FROM projects WHERE slug=?", (slug,))
-            if not other or other["id"] == project["id"]:
-                continue
-            try:
-                with StoreBundle(connect.project_config(self.root, self.db.get_project(other["id"]))) as b:
-                    found = b.fanout_search("forums", f"{item.title} {item.body[:500]}", limit=10)
-            except Exception as exc:  # another project's store must not stop this triage
-                log.warning("cross-project search in %s failed: %s", slug, exc)
-                continue
-            out += [dataclasses.replace(f, external_id=f"{slug}#{f.external_id}") for f in found if f.source_kind.endswith("_issue")]
-        return out
-
-    def _triage_issue(self, project: dict[str, Any], job: dict[str, Any]) -> str:
-        policy = project["policy"]
-        cfg = connect.project_config(self.root, project)
-        item = self._issue_from_job(project, job, TopicClassifier(cfg.topic_rules))
-        if item.status == "closed":
-            raise JobSkipped("issue already closed")
-        why_spam = looks_like_spam(item) if policy["spam_action"] != "off" else ""
-        if why_spam:
-            close = policy["spam_action"] == "close"
-            self._queue(project, job, "issue_triage", job["ref"], verdict="spam", body="", title=item.title, url=item.url,
-                        labels=[policy["spam_label"]], close=close, detail={"summary": f"Looks like spam: {why_spam}"}, auto=False)
-            return ""
-        with StoreBundle(cfg) as bundle:
-            res = triage_issue(bundle, self._llm(project), item, threshold=policy["duplicate_threshold"],
-                               use_topic_labels=policy["triage_labels"], vocabulary=policy["label_vocabulary"],
-                               check_missing=policy["ask_missing_info"], extra=self._other_projects_issues(project, item))
-            bundle.forums.upsert_many([item])  # remember it only after matching so it cannot match itself
-            history = self._history_labels(bundle, item) if policy["labels_from_history"] else []
-            related_prs = prs_for_issue(bundle, item, threshold=policy["duplicate_threshold"]) if policy["link_prs_to_issues"] else []
-        pr_note = issue_prs_note(related_prs)
-        dup_title = next((c["title"] for c in res.candidates if c["external_id"] == res.duplicate_of), "")
-        labels: list[str] = list(res.suggested_labels) if policy["triage_labels"] else []
-        labels += [x for x in history if x not in labels]
-        prio = priority_label(policy["priority_rules"], item)
-        if prio and prio not in labels:
-            labels.append(prio)
-        tripwires = injection.scan(item.title, item.body)
-        close = ask = False
-        if res.is_duplicate:
-            body = triage_comment(res, dup_title) + pr_note
-            if policy["duplicate_action"] in ("comment_label", "comment_close"):
-                labels.insert(0, policy["duplicate_label"])
-            close = policy["duplicate_action"] == "comment_close"
-        elif policy["comment_on_non_duplicates"] or res.missing_info or res.technical_review:
-            body = triage_comment(res, "") + pr_note
-            if res.missing_info and policy["needs_info_label"]:
-                labels.append(policy["needs_info_label"])
-            ask = bool(res.missing_info and policy["needinfo_flag"] and connect.issue_view(project)["forge"] == "bugzilla" and item.author)
-        elif labels or pr_note:
-            body = pr_note.strip()
-        else:
-            raise JobSkipped("no duplicate found and no labels to apply")
-        self._queue(
-            project, job, "issue_triage", job["ref"], verdict="duplicate" if res.is_duplicate else "ok",
-            confidence=res.confidence, body=body, title=item.title, url=item.url, labels=labels, close=close,
-            duplicate_of=res.duplicate_of if res.is_duplicate else "",
-            detail={"summary": res.summary, "reasoning": res.reasoning, "technical_review": res.technical_review, "candidates": res.candidates,
-                    "suggested_labels": res.suggested_labels, "missing_info": res.missing_info, "injection": tripwires, "related_prs": related_prs,
-                    **({"needinfo": item.author} if ask else {})},
-            auto=should_auto_publish(policy, "issue_triage", confidence=res.confidence, is_duplicate=res.is_duplicate)
-                 and not tripwires and not res.technical_review,
-        )
-        return ""
-
-    def _comment_reply(self, project: dict[str, Any], job: dict[str, Any]) -> str:
-        """The PR author said "fixed" or "won't fix": mark the findings of the last published review in the memory."""
-        outcome = replies.classify((job["payload"] or {}).get("text", ""))
-        last = self.db.one("SELECT detail_json FROM outbox WHERE project_id=? AND kind='pr_review' AND target_ref=? AND status='published' ORDER BY id DESC LIMIT 1",
-                           (project["id"], job["ref"]))
-        if not outcome or not last:
-            raise JobSkipped("no published review of this PR to attach the reply to")
-        detail = json.loads(last["detail_json"] or "{}")
-        ids = [f["finding_id"] for f in detail.get("findings", []) if f["finding_id"] not in detail.get("dismissed", [])]
-        with StoreBundle(connect.project_config(self.root, project)) as bundle:
-            for fid in ids:
-                bundle.reviews.set_finding_status(fid, outcome)
-        self.db.audit("webhook", f"reply_{outcome}", f"{project['slug']} #{job['ref']} {len(ids)} findings")
-        return ""
-
-    def _poll_project(self, project: dict[str, Any], job: dict[str, Any]) -> str:
-        return f"queued {self.poll_project(project, manual=True)} for review"
-
-    def _sync_issues(self, project: dict[str, Any], job: dict[str, Any]) -> str:
-        cfg = connect.project_config(self.root, project)
-        items = connect.issue_adapter(project).fetch_issues(TopicClassifier(cfg.topic_rules), state="all", limit=200)
-        with StoreBundle(cfg) as bundle:
-            n = bundle.forums.upsert_many(items)
-        return f"synced {n} issues into memory only; use Poll now to queue open ones for review"
