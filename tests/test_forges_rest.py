@@ -4,83 +4,17 @@ from __future__ import annotations
 
 import json
 import secrets
-import threading
 import urllib.parse
-from urllib.parse import parse_qs, urlparse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
 from typing import Any
 
 import pytest
 
+from helpers import MockForge, adapter
 from rrm.forges import create_forge_adapter
 from rrm.topics import TopicClassifier
 
 DIFF = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n x = 1\n+y = 2\n"
-
-
-class MockForge:
-    """Records every request; replies from a path->body table (JSON, or text for the diff)."""
-
-    def __init__(self) -> None:
-        self.token = secrets.token_urlsafe(24)
-        self.requests: list[dict[str, Any]] = []
-        self.responses: dict[tuple[str, str], Any] = {
-            ("GET", "/rest/parameters"): {"parameters": {"defaultpriority": "P3"}},
-        }
-        self.failures: list[tuple[int, dict[str, str]]] = []  # consumed first, one per request
-        outer = self
-
-        class H(BaseHTTPRequestHandler):
-            def log_message(self, *a: Any) -> None:
-                pass
-
-            def _serve(self) -> None:
-                n = int(self.headers.get("Content-Length") or 0)
-                raw = self.rfile.read(n) if n else b""
-                outer.requests.append({"method": self.command, "path": self.path, "headers": dict(self.headers),
-                                       "json": json.loads(raw) if raw else None})
-                if outer.failures:
-                    code, hdrs = outer.failures.pop(0)
-                    self.send_response(code)
-                    for k, v in hdrs.items():
-                        self.send_header(k, v)
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                key = (self.command, self.path.split("?")[0])
-                if key not in outer.responses:
-                    self.send_response(404)
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                body = outer.responses[key]
-                if callable(body):  # dynamic reply computed from the query string
-                    body = body(parse_qs(urlparse(self.path).query))
-                data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-
-            do_GET = do_POST = do_PUT = do_PATCH = _serve
-
-        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
-        threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
-        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
-
-    def sent(self) -> list[tuple[str, str, Any]]:
-        return [(r["method"], r["path"], r["json"]) for r in self.requests]
-
-
-@pytest.fixture
-def mock():
-    m = MockForge()
-    yield m
-    m.srv.shutdown()
-
-
-def adapter(forge: str, mock: MockForge, repo: str):
-    return create_forge_adapter(forge, repo=repo, host=mock.url, token=mock.token, use_cli=False)
 
 
 def test_github_pr_and_issue_operations_end_to_end(mock: MockForge) -> None:
@@ -372,7 +306,6 @@ def test_bitbucket_retired_issue_api_is_a_clear_permanent_error(mock: MockForge)
 @pytest.mark.parametrize("forge,repo,update", [("github", "acme/demo", "PATCH"), ("forgejo", "acme/demo", "PATCH"),
                                                ("gitlab", "acme/demo", "PUT"), ("bitbucket", "acme/demo", "PUT")])
 def test_register_webhook_creates_then_updates_in_place(mock: MockForge, forge: str, repo: str, update: str) -> None:
-    from urllib.parse import urlparse
     secret, new_secret = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
     a = adapter(forge, mock, repo)
     path = urlparse(a._hooks_api()).path
