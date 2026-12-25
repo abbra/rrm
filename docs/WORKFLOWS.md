@@ -34,8 +34,8 @@ Every workflow defines each stage, even if a stage is "not applicable" (say so i
 Each row names where it lives. Tick all that apply; state in the commit message which do not and why.
 
 ### 1. Policy
-- [ ] Keys in `DEFAULT_POLICY` (`src/rrm/web/policy.py`) with a comment on the unit and the meaning of `0` or empty. Default is **off**.
-- [ ] Validation: bool keys in `_BOOLS`, ranges in the numeric tuple, non-empty text keys in the message loop.
+- [ ] Keys in `FIELDS` (`src/rrm/web/policy.py`), each with its default and check, and a comment on the unit and the meaning of `0` or empty. Default is **off**.
+- [ ] A rule that involves two keys goes at the end of `normalize_policy`.
 - [ ] Field entries in `app.js` (`POLICY_SECTIONS`); the browser reads the defaults from the server. Fields are `[key, type, label, help]`; help says the unit and what `0` does.
 - [ ] Old rows keep working: `db._project_row` merges `DEFAULT_POLICY` under stored policies. A migration is needed only for new columns.
 
