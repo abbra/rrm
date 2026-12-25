@@ -21,7 +21,7 @@ import pytest
 
 from helpers import BAD_DIFF, FakeIdP, Harness, MockForge, end_job, issue_payload, login_as, make_project, pr_payload
 from rrm.topics import TopicClassifier
-from rrm.web import jobs, worker as worker_mod
+from rrm.web import accounts, jobs, worker as worker_mod
 from rrm.web.db import WebDB, now_iso
 from rrm.web.policy import normalize_policy
 from rrm.web.server import App, make_server
@@ -792,7 +792,7 @@ def test_roles_limit_what_each_user_may_do(web: Harness) -> None:
 
 
 def test_admin_manages_roles_and_keeps_one_admin(web: Harness) -> None:
-    web.db.create_user("bob", web.password, "viewer")
+    accounts.create(web.db, "bob", web.password, "viewer")
     users = {u["username"]: u for u in web.req("GET", "/api/users")[1]["items"]}
     assert users["bob"]["role"] == "viewer"
     assert web.req("PUT", f"/api/users/{users['bob']['id']}", {"role": "approver"})[0] == 200
@@ -805,12 +805,12 @@ def test_admin_manages_roles_and_keeps_one_admin(web: Harness) -> None:
     assert web.db.one("SELECT 1 FROM users WHERE username='carol'") is None
     assert web.req("POST", "/api/users", {"username": "carol", "password": web.password, "role": "member"})[0] == 200
     # with a second admin the first may be demoted by them, but the last admin can never go
-    web.db.set_role(users["bob"]["id"], "admin")
-    web.db.set_role(users["admin"]["id"], "viewer")
+    accounts.load(web.db, users["bob"]["id"]).set_role("admin")
+    accounts.load(web.db, users["admin"]["id"]).set_role("viewer")
     with pytest.raises(ValueError):
-        web.db.set_role(users["bob"]["id"], "viewer")
+        accounts.load(web.db, users["bob"]["id"]).set_role("viewer")
     with pytest.raises(ValueError):
-        web.db.delete_user(users["bob"]["id"])
+        accounts.load(web.db, users["bob"]["id"]).delete()
 
 
 def test_users_table_migrates_role_column_as_admin(tmp_path: Path) -> None:
@@ -873,7 +873,7 @@ def test_two_factor_login_flow(web: Harness) -> None:
 
 
 def test_failed_logins_lock_the_account(web: Harness) -> None:
-    web.db.create_user("victim", web.password, "viewer")
+    accounts.create(web.db, "victim", web.password, "viewer")
     web.cookie = ""
     for i in range(11):
         s = web.req("POST", "/api/login", {"username": "Victim", "password": secrets.token_urlsafe(24)},
@@ -909,7 +909,7 @@ def test_backup_restore_roundtrip(tmp_path: Path) -> None:
     src, dst, arc = tmp_path / "src", tmp_path / "dst", tmp_path / "b.tar.gz"
     (src / "projects" / "p").mkdir(parents=True)
     db = WebDB(src / "web.db")
-    db.create_user("u", secrets.token_urlsafe(24))
+    accounts.create(db, "u", secrets.token_urlsafe(24))
     key = secrets.token_urlsafe(24)
     (src / "secret.key").write_text(key)
     import sqlite3
@@ -1424,9 +1424,9 @@ def test_manually_run_only_selected_ready_job_with_project_authorization(web: Ha
     web.db.x("UPDATE jobs SET run_after='2999-01-01T00:00:00+00:00' WHERE id=?", (delayed,))
     approved = web.db.add_outbox(p["id"], None, "issue_triage", "5", body="Approved")
     web.db.x("UPDATE outbox SET status='approved' WHERE id=?", (approved,))
-    web.db.create_user("scoped", web.password, "viewer")
+    accounts.create(web.db, "scoped", web.password, "viewer")
     assert web.req("PUT", f"/api/projects/{p['id']}/members", {"username": "scoped", "role": "admin"})[0] == 200
-    web.db.create_user("viewer", web.password, "viewer")
+    accounts.create(web.db, "viewer", web.password, "viewer")
     admin_cookie = web.cookie
     started, release = threading.Event(), threading.Event()
 
@@ -1559,7 +1559,7 @@ def test_openapi_lists_every_route_with_auth_and_role(web: Harness) -> None:
 
 
 def test_sessions_can_be_listed_and_revoked_but_only_your_own(web: Harness) -> None:
-    web.db.create_user("eve", web.password, "viewer")
+    accounts.create(web.db, "eve", web.password, "viewer")
 
     def login(name: str) -> str:
         web.cookie = ""
@@ -1576,7 +1576,7 @@ def test_sessions_can_be_listed_and_revoked_but_only_your_own(web: Harness) -> N
     assert web.req("DELETE", f"/api/me/sessions/{victim}")[0] == 200
     assert web.req("DELETE", f"/api/me/sessions/{victim}")[0] == 404
 
-    web.db.create_user("mallory", web.password, "viewer")
+    accounts.create(web.db, "mallory", web.password, "viewer")
     mine = login("mallory")
     web.cookie = second
     theirs = web.req("GET", "/api/me/sessions")[1]["items"]
@@ -1916,7 +1916,7 @@ def test_project_roles_lift_a_user_on_that_project_only(web: Harness) -> None:
         web.hook(proj, "pull_request", pr_payload(n), d)
     web.drain()
     items = {i["project_id"]: i["id"] for i in web.req("GET", "/api/outbox?status=pending")[1]["items"]}
-    web.db.create_user("carol", web.password, "viewer")
+    accounts.create(web.db, "carol", web.password, "viewer")
     s, out = web.req("PUT", f"/api/projects/{a['id']}/members", {"username": "carol", "role": "approver"})
     assert s == 200 and out["items"] == [{"username": "carol", "role": "approver"}]
     admin_cookie = web.cookie
@@ -2092,7 +2092,7 @@ def test_oidc_sign_in_provisions_a_user_and_rejects_bad_tokens(web: Harness) -> 
         assert status == 403 and not session, alg
     idp.header = {"alg": "RS256", "kid": "k1"}
     # a local account is never taken over by a matching e-mail address
-    web.db.create_user("local@corp.example", web.password, "admin")
+    accounts.create(web.db, "local@corp.example", web.password, "admin")
     status, _, session = _sso_flow(web, idp, email="local@corp.example", sub="u4")
     assert status == 403 and not session
 
@@ -2828,7 +2828,7 @@ def test_scim_provisions_deactivates_and_never_touches_other_accounts(web: Harne
 
     uid = made["id"]
     cookie = web.cookie
-    web.db.sso_user("oidc|carol", "carol", "viewer")  # first sign-in adopts the provisioned account instead of failing
+    accounts.sso(web.db, "oidc|carol", "carol", "viewer")  # first sign-in adopts the provisioned account instead of failing
     assert web.db.one("SELECT sso FROM users WHERE username='carol'")["sso"] == "oidc|carol"
     web.db.x("INSERT INTO sessions(token_hash, user_id, created_at, expires_at) VALUES ('h', ?, ?, '9999')", (uid, now_iso()))
     patch = {"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], "Operations": [{"op": "replace", "path": "active", "value": False}]}
@@ -2836,7 +2836,7 @@ def test_scim_provisions_deactivates_and_never_touches_other_accounts(web: Harne
     assert code == 200 and body["active"] is False
     assert web.db.one("SELECT COUNT(*) n FROM sessions WHERE user_id=?", (uid,))["n"] == 0
     with pytest.raises(ValueError):
-        web.db.sso_user("oidc|carol", "carol", "viewer")
+        accounts.sso(web.db, "oidc|carol", "carol", "viewer")
     patch["Operations"][0]["value"] = "True"  # Azure AD sends strings
     assert call("PATCH", f"/Users/{uid}", patch)[1]["active"] is True
     assert call("DELETE", f"/Users/{uid}")[0] == 204
@@ -2980,7 +2980,7 @@ def test_saved_queue_filters_are_private_validated_and_upserted(web: Harness) ->
     assert web.req("POST", "/api/me/filters", {"name": "x", "filter": {"q": 5}})[0] == 400
     assert web.req("POST", "/api/me/filters", {"name": "", "filter": f})[0] == 400
     fid = out["items"][0]["id"]
-    web.db.create_user("eve", web.password, "viewer")
+    accounts.create(web.db, "eve", web.password, "viewer")
     admin = web.cookie
     web.cookie = ""
     assert web.req("POST", "/api/login", {"username": "eve", "password": web.password})[0] == 200
@@ -3023,7 +3023,7 @@ def test_databases_written_by_older_versions_open_and_work(fixture: Path, tmp_pa
     assert db.get_project(project["id"])["name"] == "Old 2"
     assert db.q("SELECT id FROM outbox WHERE project_id = ?", (project["id"],))
     assert db.check_login("alice", password)
-    db.create_user("bob", secrets.token_urlsafe(24), "viewer")
+    accounts.create(db, "bob", secrets.token_urlsafe(24), "viewer")
     assert jobs.enqueue(db, project["id"], "pr_review", "8")
 
 
@@ -3356,7 +3356,7 @@ def _finding_statuses(web: Harness, p: dict[str, Any], fids: list[str]) -> set[s
 
 def test_new_results_are_assigned_round_robin_and_escalate_when_stale(web: Harness) -> None:
     for name in ("ann", "bob", "eve"):
-        web.db.create_user(name, secrets.token_urlsafe(24), "approver")
+        accounts.create(web.db, name, secrets.token_urlsafe(24), "approver")
     p = make_project(web, assign_to=["ann", "bob", "ghost"], escalate_to=["eve"], escalate_after_hours=2)
     for n in (1, 2, 3):
         web.hook(p, "pull_request", pr_payload(n), f"a{n}")
@@ -3379,7 +3379,7 @@ def test_new_results_are_assigned_round_robin_and_escalate_when_stale(web: Harne
 
 
 def test_quorum_needs_distinct_approvers_and_resets_on_edit(web: Harness) -> None:
-    web.db.create_user("bob", web.password, "approver")
+    accounts.create(web.db, "bob", web.password, "approver")
     p = make_project(web, approvals_required=2)
     web.hook(p, "pull_request", pr_payload(), "q1")
     web.drain()
@@ -3397,7 +3397,7 @@ def test_quorum_needs_distinct_approvers_and_resets_on_edit(web: Harness) -> Non
 
 
 def test_a_vote_for_a_comment_does_not_count_for_closing_as_duplicate(web: Harness) -> None:
-    web.db.create_user("bob", web.password, "approver")
+    accounts.create(web.db, "bob", web.password, "approver")
     p = make_project(web, approvals_required=2, duplicate_action="comment_close")
     ids = [web.db.add_outbox(p["id"], None, "issue_triage", ref, title="t", body="x", detail={"candidates": [{"external_id": "7", "title": "old", "url": ""}]})
            for ref in ("8", "9")]
@@ -3441,7 +3441,7 @@ def test_digest_is_sent_once_per_period_and_summarises_the_project(web: Harness,
 
 def test_teams_own_projects_with_quota_budget_and_member_roles(web: Harness) -> None:
     from rrm.web.budget import BudgetExceeded, check
-    web.db.create_user("tina", web.password, "viewer")
+    accounts.create(web.db, "tina", web.password, "viewer")
     s, team = web.req("POST", "/api/teams", {"name": "platform", "max_projects": 1, "daily_llm_tokens": 1000})
     assert s == 200 and team["projects"] == []
     assert web.req("POST", "/api/teams", {"name": "platform"})[0] == 400  # names are unique
@@ -3481,7 +3481,7 @@ def test_event_feed_resumes_from_the_cursor_and_is_admin_only(web: Harness) -> N
     assert [i["detail"] for i in more["items"]] == ["x"] and more["next"] > first["next"]
     assert web.req("GET", f"/api/audit/feed?after={more['next']}")[1]["items"] == []
     assert web.req("GET", "/api/audit/feed?after=x")[0] == 400
-    web.db.create_user("vic", web.password, "viewer")
+    accounts.create(web.db, "vic", web.password, "viewer")
     web.req("POST", "/api/login", {"username": "vic", "password": web.password})
     assert web.req("GET", "/api/audit/feed")[0] == 403
 
@@ -3539,7 +3539,7 @@ def test_slack_buttons_decide_queue_items_for_verified_approvers_only(web: Harne
     oid = web.req("GET", "/api/outbox")[1]["items"][0]["id"]
     assert _slack_call(web, key, "admin", "drop", oid, sig="v0=bad")[0] == 401
     assert _slack_call(web, key, "admin", "drop", oid, ts=1)[0] == 401  # replayed
-    web.db.create_user("viewer1", web.password, "viewer")
+    accounts.create(web.db, "viewer1", web.password, "viewer")
     s, out = _slack_call(web, key, "viewer1", "drop", oid)
     assert s == 200 and "no approver" in out["text"]
     assert web.req("GET", f"/api/outbox/{oid}")[1]["status"] == "pending"
@@ -3595,7 +3595,7 @@ def test_cli_client_lists_and_decides_queue_items_with_an_api_token(web: Harness
 
 
 def test_workflow_shows_stage_counts_and_what_needs_the_user(web: Harness) -> None:
-    web.db.create_user("eve", secrets.token_urlsafe(24), "approver")
+    accounts.create(web.db, "eve", secrets.token_urlsafe(24), "approver")
     p = make_project(web, assign_to=["eve"], escalate_to=["eve"], escalate_after_hours=2, sla_hours=1, approvals_required=2)
     for n in (1, 2):
         web.hook(p, "pull_request", pr_payload(n), f"w{n}")
@@ -3688,7 +3688,7 @@ def test_bugzilla_product_discovery_rejects_bad_urls_and_requires_project_admin(
     for fields in ({"project_id": True}, {"tracker": "false"}, {"token": "env:BUGZILLA_API_KEY"}):
         assert web.req("POST", url, {**body, **fields})[0] == 400
     p = make_project(web)
-    web.db.create_user("carol", web.password, "viewer")
+    accounts.create(web.db, "carol", web.password, "viewer")
     assert web.req("PUT", f"/api/projects/{p['id']}/members", {"username": "carol", "role": "admin"})[0] == 200
     _login_as_existing(web, "carol")
     assert web.req("POST", url, body)[0] == 403
@@ -4663,11 +4663,11 @@ def test_single_use_invite_admits_one_of_many_at_once(web: Harness) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
     p = make_project(web)
-    invite = web.db.invite(_invite(web, p["id"]))
+    invite = accounts.find_invite(web.db, _invite(web, p["id"]))
 
     def sign_up(n: int) -> bool:
         try:
-            return bool(web.db.accept_invite(invite, f"u{n}", web.password))
+            return bool(invite.accept(f"u{n}", web.password))
         except LookupError:
             return False
     with ThreadPoolExecutor(8) as pool:

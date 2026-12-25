@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .. import urlguard
-from . import trace
+from . import accounts, trace
 from .db import WebDB
 from .ldapauth import LDAP, parse_role_map
 from .oidc import OIDC
@@ -76,7 +76,7 @@ def serve(data_dir: str | Path, *, host: str, port: int, public_url: str = "", w
     db = WebDB(root / "web.db", load_box(root))
     password = os.environ.get("RRM_ADMIN_PASSWORD", "")
     if admin_user and password and db.user_count() == 0:
-        db.create_user(admin_user, password)
+        accounts.create(db, admin_user, password)
         logging.getLogger("rrm.web").info("created admin user %r from --admin-user/RRM_ADMIN_PASSWORD", admin_user)
     worker = Worker(db, root, retention_days=retention_days, audit_retention_days=audit_retention_days,
                     backup_dir=backup_dir, backup_hours=backup_hours, backup_keep=backup_keep, backup_command=backup_command,
