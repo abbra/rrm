@@ -77,3 +77,12 @@ def visible_rows(c: Request, col: str = "project_id") -> str:
     """SQL condition keeping the rows of projects the user may see."""
     ids = visible(c)
     return "1" if ids is None else f"{col} IN ({','.join(map(str, ids))})"
+
+
+def visible_teams(c: Request) -> list[dict[str, Any]]:
+    """All teams; for a member only those owning a project it sees, without the names of their other projects."""
+    teams, ids = c.db.list_teams(), visible(c)
+    if ids is None:
+        return teams
+    slugs = {p["slug"] for p in c.db.q(f"SELECT slug FROM projects WHERE {visible_rows(c, 'id')}")}
+    return [{**t, "projects": seen} for t in teams if (seen := [s for s in t["projects"] if s in slugs])]

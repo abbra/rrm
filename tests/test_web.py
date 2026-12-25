@@ -1261,8 +1261,8 @@ def test_live_update_stream_pushes_on_change_and_requires_login(web: Harness) ->
         assert resp.readline() == b"data: {}\n"  # a write woke the stream
 
 
-def test_stream_slots_are_capped(web: Harness) -> None:
-    web.app.MAX_STREAMS = 0
+def test_stream_slots_are_capped(web: Harness, monkeypatch) -> None:
+    monkeypatch.setattr("rrm.web.api.overview.Overview.MAX_STREAMS", 0)
     assert web.req("GET", "/api/stream")[0] == 503
 
 
