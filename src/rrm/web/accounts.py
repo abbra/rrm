@@ -17,7 +17,7 @@ from . import totp
 from .db import ACCOUNT_ROLES, ROLES, WebDB, _token_hash, hash_password, now_iso
 from .typestate import NotFound, Row, Stored, WrongState
 
-NO_PASSWORD = "scrypt$00$00"  # matches no password
+NO_SIGN_IN = "scrypt$00$00"  # matches no password
 RECOVERY_CODES = 10
 
 
@@ -146,7 +146,7 @@ def provision(db: WebDB, username: str, role: str, *, active: bool, external_id:
     """An account from an identity provider (SCIM). It has no password; the first single sign-on adopts it."""
     _check_role(role)
     _check_name(username)
-    return _insert(db, username, NO_PASSWORD, role, provisioned=1, active=int(active), external_id=external_id[:128])
+    return _insert(db, username, NO_SIGN_IN, role, provisioned=1, active=int(active), external_id=external_id[:128])
 
 
 def sso(db: WebDB, subject: str, username: str, role: str, sync_role: bool = False) -> Row:
@@ -160,7 +160,7 @@ def sso(db: WebDB, subject: str, username: str, role: str, sync_role: bool = Fal
             _check_role(role)
             _check_name(username)
             try:
-                return load(db, _insert(db, username, NO_PASSWORD, role, sso=subject)).row
+                return load(db, _insert(db, username, NO_SIGN_IN, role, sso=subject)).row
             except NameTaken:
                 raise ValueError(f"a local user named {username!r} already exists; ask an administrator") from None
         account = _account(db, u)
