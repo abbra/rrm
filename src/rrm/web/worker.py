@@ -21,7 +21,7 @@ from ..reviewer import ReviewEngine
 from ..skills import ScriptRun, load_skills
 from ..storage.sync import StoreBundle
 from ..topics import TopicClassifier
-from . import backup, connect, consensus, followups, jobs, needinfo, outbox, replies, repoctx, sarif
+from . import backup, connect, consensus, followups, jobs, needinfo, outbox, publish, replies, repoctx, sarif
 
 from .db import WebDB, now_iso
 from .metrics import TimedLLM, Timings
@@ -34,7 +34,7 @@ from . import budget
 from .budget import BudgetExceeded
 from .typestate import NotFound, WrongState
 from .triage import issue_to_forum_item, looks_like_spam, priority_label, triage_comment, triage_issue
-from . import hygiene, incremental, mail, trace
+from . import hygiene, incremental, trace
 from .intake import _process
 from .webhooks import WebhookEvent
 
@@ -336,7 +336,7 @@ class Worker:
         """Publish one approved item, else run one job. True when something was processed."""
         item = outbox.claim_next(self.db)
         if item:
-            self._publish(item)
+            publish.publish(self.db, self.notifier, item)
             return True
         job = jobs.claim(self.db)
         if job:
@@ -648,80 +648,3 @@ class Worker:
         with StoreBundle(cfg) as bundle:
             n = bundle.forums.upsert_many(items)
         return f"synced {n} issues into memory only; use Poll now to queue open ones for review"
-
-    # ---- publishing -----------------------------------------------------------------
-    def _publish(self, claimed: outbox.Publishing) -> None:
-        item = claimed.row
-        project = self.db.get_project(item["project_id"])
-        result: dict[str, Any] = dict(item["result"] or {})
-        done: list[str] = list(result.get("done", []))
-        try:
-            if not project:
-                raise RuntimeError("project deleted")
-            if project["policy"]["dry_run"]:
-                result["dry_run"] = True
-            elif item["kind"] == "pr_review" and (item["detail"] or {}).get("mail"):
-                m = item["detail"]["mail"]
-                if "mail" not in done:
-                    subj = m["subject"] if m["subject"].lower().startswith("re:") else f"Re: {m['subject']}"
-                    mail.send([m["from"], *project["policy"]["mail_reply_cc"]], subj, item["body"], in_reply_to=m["message_id"])
-                    result["mail"] = {"to": [m["from"], *project["policy"]["mail_reply_cc"]]}
-                    done.append("mail")
-            else:
-                adapter = connect.project_adapter(project) if item["kind"] == "pr_review" else connect.issue_adapter(project)
-                ref = item["target_ref"]
-                if item["kind"] == "pr_review":
-                    if "review" not in done:
-                        inline = [c for c in (item["detail"] or {}).get("inline", []) if c["finding_id"] not in (item["detail"] or {}).get("dismissed", [])]
-                        if inline:
-                            result["review"] = adapter.post_review_inline(ref, item["body"], item["verdict"], inline)
-                        else:
-                            result["review"] = adapter.post_review_body(ref, item["body"], item["verdict"])
-                        done.append("review")
-                    if item["labels"] and "labels" not in done:
-                        try:
-                            result["labels"] = adapter.add_pr_labels(ref, item["labels"])
-                        except Exception as exc:  # the review is out; a label the forge refuses is not worth a retry loop
-                            result["labels_error"] = f"{type(exc).__name__}: {exc}"
-                        done.append("labels")
-                    who = [s["handle"] for s in (item["detail"] or {}).get("suggested_reviewers", [])]
-                    if project["policy"]["assign_reviewers"] and who and "reviewers" not in done:
-                        try:
-                            result["reviewers"] = adapter.request_reviewers(ref, who)
-                        except Exception as exc:  # the review is out; an unassignable user is not worth a retry loop
-                            result["reviewers_error"] = f"{type(exc).__name__}: {exc}"
-                        done.append("reviewers")
-                else:  # each step is recorded so a retry after a partial failure never double-comments
-                    if item["body"].strip() and "comment" not in done:
-                        result["comment"] = adapter.post_issue_comment(ref, item["body"])
-                        done.append("comment")
-                    who = (item["detail"] or {}).get("needinfo")
-                    if who and "needinfo" not in done:
-                        try:
-                            result["needinfo"] = adapter.request_info(ref, who)
-                        except Exception as exc:  # the comment already asks; a flag the tracker refuses is not worth a retry loop
-                            result["needinfo_error"] = f"{type(exc).__name__}: {exc}"
-                        done.append("needinfo")
-                    if item["labels"] and "labels" not in done:
-                        result["labels"] = adapter.add_issue_labels(ref, item["labels"])
-                        done.append("labels")
-                    if item["close"] and "close" not in done:
-                        res_kw = {"resolution": item["detail"]["resolution"]} if (item["detail"] or {}).get("resolution") else {}
-                        result["close"] = adapter.close_issue(ref, duplicate_of=item["duplicate_of"], **res_kw)
-                        done.append("close")
-            result["done"] = done
-            claimed.published(result)
-            self.db.audit("worker", "publish", f"outbox {item['id']} -> {item['kind']} #{item['target_ref']}")
-            if project:
-                self.notifier.emit("published", project, f"[{project['slug']}] published {item['kind'].replace('_', ' ')} #{item['target_ref']}",
-                                   item["target_url"], {"outbox_id": item["id"], "ref": item["target_ref"], "url": item["target_url"]})
-        except Exception as exc:
-            log.warning("publish of outbox %s failed: %s", item["id"], exc)
-            result["done"] = done
-            try:
-                claimed.failed(result, f"{type(exc).__name__}: {exc}")
-            except (NotFound, WrongState):
-                return  # deleted with its project, or finished by another instance
-            if project:
-                self.notifier.emit("publish_failed", project, f"[{project['slug']}] publishing #{item['target_ref']} failed",
-                                   f"{type(exc).__name__}: {exc}", {"outbox_id": item["id"], "ref": item["target_ref"]})
