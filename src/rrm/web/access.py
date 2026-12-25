@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Callable, NamedTuple
 from .db import ACCOUNT_ROLES
 
 if TYPE_CHECKING:
-    from .server import Request
+    from .http import Request
 
 # How a role on a project can stand in for the global one:
 SCOPES = (

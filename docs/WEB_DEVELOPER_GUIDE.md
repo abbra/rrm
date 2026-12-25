@@ -44,7 +44,7 @@ The *outbox* is what the UI calls the review queue. Nothing reaches a forge with
 
 | Area | Files |
 |---|---|
-| Startup and HTTP | `serve.py`, `server.py` (routes, handlers), `access.py` (roles and project access), `openapi.py`, `trace.py` (request ids) |
+| Startup and HTTP | `serve.py`, `server.py` (routes, handlers), `http.py` (requests, responses, dispatch), `access.py` (roles and project access), `openapi.py`, `trace.py` (request ids) |
 | State | `db.py`, `schema.py`, `projects.py`, `typestate.py`, `outbox.py`, `jobs.py`, `secretbox.py`, `backup.py`, `rotate.py`, `erase.py` |
 | Intake | `intake.py`, `webhooks.py`, `mail.py`, `sarif.py`, `replies.py` |
 | Processing | `worker.py`, `triage.py`, `policy.py`, `budget.py`, `incremental.py`, `consensus.py`, `repoctx.py`, `hygiene.py`, `inline.py`, `routing.py`, `releasenotes.py` |
@@ -93,7 +93,7 @@ CI (`.github/workflows/test.yml`) runs the suite on Python 3.11–3.13, the synt
 
 - No build step and no dependencies: plain ES2020 in `static/app.js`.
 - All data is attacker-controlled. Build DOM only with `h()`, never from HTML strings. No inline styles or scripts; the CSP forbids them.
-- A static file is served only if it is listed in `STATIC_FILES` (`server.py`).
+- A static file is served only if it is listed in `STATIC_FILES` (`http.py`).
 - Reuse `pageHead`, `table`, `dialog`, `emptyState`, `wizard` and `settingsForm`.
 - Hiding a control is not authorization. The server must refuse the request.
 - Keep existing URLs working.
