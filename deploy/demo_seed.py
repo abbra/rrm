@@ -4,6 +4,7 @@ Usage: python deploy/demo_seed.py DATA_DIR [--history-only | --more]   (then: rr
 --history-only adds just the already-decided items to a data dir that already has the demo project.
 --more adds jobs, events, deliveries, audit entries and more queue items (for looking at long lists).
 """
+import secrets
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -116,7 +117,7 @@ if history_only:
 if db.list_projects():
     sys.exit("data dir already has projects; refusing to seed")
 pid = db.save_project({"slug": "demo", "name": "Demo project", "forge": "github", "repo": "acme/widgets",
-                       "webhook_secret": "demo-webhook-secret-123456"})
+                       "webhook_secret": secrets.token_hex(16)})
 core = db.save_team({"name": "Core", "max_projects": 3, "daily_llm_tokens": 200000})
 db.save_team({"name": "Docs", "max_projects": 1})
 db.save_preset({"name": "Thorough", "description": "Three lenses, a strong model for security, cheap merge", "llm": {"provider": "anthropic", "model": "claude-sonnet-4"},
@@ -125,9 +126,9 @@ db.save_preset({"name": "Thorough", "description": "Three lenses, a strong model
 db.save_preset({"name": "Local", "description": "Ollama on this machine, free", "llm": {"provider": "ollama", "model": "llama3:8b", "base_url": "http://127.0.0.1:11434"},
                 "policy": {"lenses": [], "llm_price_in": 0, "llm_price_out": 0}})
 db.save_project({"team_id": core}, pid)
-db.save_channel({"name": "slack-reviews", "kind": "slack", "target": "https://hooks.slack.com/services/T000/B000/demo", "secret": "",
+db.save_channel({"name": "slack-reviews", "kind": "slack", "target": "https://hooks.slack.com/services/demo", "secret": "",
                  "events": ["outbox_pending", "escalated"], "project_id": None, "enabled": True})
-db.save_channel({"name": "jira-ops", "kind": "jira", "target": "https://example.atlassian.net/OPS", "secret": "demo@example.org:demo-token",
+db.save_channel({"name": "jira-ops", "kind": "jira", "target": "https://example.atlassian.net/OPS", "secret": f"demo@example.org:{secrets.token_hex(16)}",
                  "events": ["sla_breach", "job_failed"], "project_id": pid, "enabled": True})
 db.add_outbox(pid, None, "issue_triage", "42", title="Crash when saving empty widget", url="https://github.com/acme/widgets/issues/42",
               verdict="duplicate", confidence=0.91, body="This looks like a duplicate of #17.\n\nClosing in favour of it.",

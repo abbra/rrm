@@ -6,15 +6,16 @@ set -eu
 CT=$(command -v podman || command -v docker)
 cd "$(dirname "$0")/.."
 PORT=${PORT:-18090}
+PASSWORD=$(openssl rand -hex 12)
 $CT build --format docker -t rrm-web-smoke -f "${CONTAINERFILE:-deploy/Containerfile}" . >/dev/null
 $CT rm -f rrm-smoke >/dev/null 2>&1 || true
 trap '$CT rm -f rrm-smoke >/dev/null 2>&1' EXIT
-$CT run -d --name rrm-smoke -p 127.0.0.1:$PORT:8080 -e RRM_ADMIN_PASSWORD=smoke-password-1 rrm-web-smoke \
+$CT run -d --name rrm-smoke -p 127.0.0.1:$PORT:8080 -e RRM_ADMIN_PASSWORD="$PASSWORD" rrm-web-smoke \
   rrm --data-dir /data web serve --host 0.0.0.0 --port 8080 --admin-user admin >/dev/null
 for i in $(seq 30); do curl -sf http://127.0.0.1:$PORT/healthz >/dev/null && break; sleep 1; done
 curl -sf http://127.0.0.1:$PORT/healthz >/dev/null
 J='-H X-Requested-With:rrm -H Content-Type:application/json'
-curl -sf -c /tmp/rrm-smoke.jar $J -d '{"username":"admin","password":"smoke-password-1"}' http://127.0.0.1:$PORT/api/login >/dev/null
+curl -sf -c /tmp/rrm-smoke.jar $J -d "{\"username\":\"admin\",\"password\":\"$PASSWORD\"}" http://127.0.0.1:$PORT/api/login >/dev/null
 SECRET=$(curl -sf -b /tmp/rrm-smoke.jar $J -d '{"slug":"smoke","name":"Smoke","forge":"github","repo":"o/r"}' http://127.0.0.1:$PORT/api/projects \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["webhook_secret"])')
 BODY='{"zen":"ok"}'
