@@ -53,7 +53,7 @@ The *outbox* is what the UI calls the review queue. Nothing reaches a forge with
 | Outgoing | `publish.py` (approved items), `notify.py` |
 | Evaluation | `tuning.py`, `backtest.py`, `evaluate.py`, `evalreview.py` |
 | Command line | `client.py`, `provision.py` |
-| UI | `static/`: `app.js` (frame and routes), one module per page (`overview.js`, `queue.js`, `projects.js`, `newproject.js`, `project.js`, `needinfo.js`, `jobs.js`, `users.js`, `account.js`, `channels.js`, `audit.js`), and what they share: `ui.js` (DOM and tables), `forms.js` (wizards), `policy.js` (policy fields), `connect.js` (forge fields), `auth.js`, `live.js`, `api.js`, `state.js`, `i18n.js`, `style.css` |
+| UI | `static/`: `app.js` (frame and routes), one module per page (`overview.js`, `queue.js` and `item.js` (one item), `projects.js`, `newproject.js`, `project.js`, `needinfo.js`, `jobs.js`, `users.js`, `account.js`, `channels.js`, `audit.js`), and what they share: `ui.js` (DOM and tables), `forms.js` (wizards), `policy.js` (policy fields), `connect.js` (forge fields), `auth.js`, `live.js`, `api.js`, `state.js`, `i18n.js`, `style.css` |
 
 ## Develop
 
