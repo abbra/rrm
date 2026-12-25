@@ -37,7 +37,7 @@ Each row names where it lives. Tick all that apply; state in the commit message 
 - [ ] Keys in `FIELDS` (`src/rrm/web/policy.py`), each with its default and check, and a comment on the unit and the meaning of `0` or empty. Default is **off**.
 - [ ] A rule that involves two keys goes at the end of `normalize_policy`.
 - [ ] Field entries in `app.js` (`POLICY_SECTIONS`); the browser reads the defaults from the server. Fields are `[key, type, label, help]`; help says the unit and what `0` does.
-- [ ] Old rows keep working: `db._project_row` merges `DEFAULT_POLICY` under stored policies. A migration is needed only for new columns.
+- [ ] Old rows keep working: `db._project_row` merges `DEFAULT_POLICY` under stored policies. New tables and columns are a step appended to `STEPS` in `schema.py`.
 
 ### 2. Backend
 - [ ] Adapter methods on `ForgeAdapter` with an unsupported default, implemented per forge that supports it (`src/rrm/forges.py`).
