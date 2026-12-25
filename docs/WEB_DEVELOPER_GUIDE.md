@@ -76,8 +76,8 @@ Open <http://127.0.0.1:8080>. `deploy/demo_seed.py --more` adds long lists.
 ```sh
 python -m pytest tests -q                                   # everything
 python -m pytest tests/test_web.py tests/test_browser.py    # the web app
-ruff check --select F src tests deploy                      # undefined and unused names
-npx eslint@9 src/rrm/web/static                             # the same for the browser code
+ruff check src tests deploy                                 # undefined and unused names; functions with too many branches
+npx eslint@9 src/rrm/web/static                             # undefined and unused names in the browser code
 ```
 
 - `tests/helpers.py` has what several test modules need: `Harness` starts a real server on a free port, `MockForge` answers like a forge. The fixtures are in `tests/conftest.py`.

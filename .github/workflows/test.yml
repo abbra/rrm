@@ -15,7 +15,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: pip install pytest ruff==0.17.8 .
-      - run: ruff check --select F src tests deploy  # undefined and unused names
+      - run: ruff check src tests deploy  # rules in pyproject.toml
       - run: npx --yes eslint@9.39.5 src/rrm/web/static
       - run: python -m pytest tests -q  # tests/test_browser.py runs on the runner's Chrome
   secrets:

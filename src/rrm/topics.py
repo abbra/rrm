@@ -61,7 +61,7 @@ class TopicClassifier:
     def __init__(self, rules: list[TopicRule] | None = None) -> None:
         self.rules = rules or []
 
-    def classify(
+    def classify(  # noqa: C901  one step after the other, no shared state
         self,
         *,
         paths: list[str] | None = None,

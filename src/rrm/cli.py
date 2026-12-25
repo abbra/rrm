@@ -369,7 +369,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
 
-def _run(args: argparse.Namespace) -> int:
+def _run(args: argparse.Namespace) -> int:  # noqa: C901  one branch per command
     if args.command == "init":
         cfg = RRMConfig(data_dir=args.data_dir, project_id=args.project_id, origin_id=args.origin_id)
         cfg.save()
