@@ -240,9 +240,9 @@ def test_delivery_log_is_bounded_and_never_exposes_payload(web: Harness, monkeyp
 
 
 def test_oversized_webhook_is_logged_as_rejected(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    from rrm.web import server
+    from rrm.web.api import webhooks
 
-    monkeypatch.setattr(server, "MAX_HOOK_BODY", 10)
+    monkeypatch.setattr(webhooks, "MAX_HOOK_BODY", 10)
     p = make_project(web)
     assert web.hook(p, "pull_request", pr_payload(), "big")[0] == 413
     row = web.req("GET", "/api/deliveries")[1]["items"][0]
@@ -454,13 +454,13 @@ def test_redeliver_replays_stored_payload_under_current_policy(web: Harness) -> 
 
 
 def test_redeliver_refuses_unreplayable_deliveries(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    from rrm.web import server
+    from rrm.web.api import webhooks
 
     p = make_project(web)
     web.hook(p, "pull_request", pr_payload(), "ok")
     web.hook(p, "pull_request", pr_payload(), "ok")  # duplicate
     web.hook(p, "pull_request", pr_payload(), "bad", secret=secrets.token_urlsafe(24))  # rejected: unauthenticated body
-    monkeypatch.setattr(server, "MAX_STORED_PAYLOAD", 5)
+    monkeypatch.setattr(webhooks, "MAX_STORED_PAYLOAD", 5)
     web.hook(p, "pull_request", pr_payload(), "big")
     items = web.req("GET", "/api/deliveries")[1]["items"]
     assert [(r["delivery_id"], r["outcome"], r["has_payload"]) for r in items] == [
@@ -520,9 +520,9 @@ def test_redeliver_ignored_replays_only_eligible_deliveries(web: Harness) -> Non
 
 
 def test_redeliver_ignored_is_capped_and_guarded(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    from rrm.web import server
+    from rrm.web.api import webhooks
 
-    monkeypatch.setattr(server, "BULK_REDELIVER_MAX", 2)
+    monkeypatch.setattr(webhooks, "BULK_REDELIVER_MAX", 2)
     p = make_project(web, review_prs=False)
     for i in range(3):
         web.hook(p, "pull_request", pr_payload(), f"d{i}")
@@ -560,7 +560,7 @@ def test_redeliver_selected_replays_only_chosen_deliveries(web: Harness) -> None
 
 
 def test_redeliver_selected_rejects_foreign_ids_and_bad_input(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    from rrm.web import server
+    from rrm.web.api import webhooks
 
     a = make_project(web, review_prs=False)
     _, b = web.req("POST", "/api/projects", {"slug": "other", "name": "Other", "forge": "github", "repo": "acme/other",
@@ -574,7 +574,7 @@ def test_redeliver_selected_rejects_foreign_ids_and_bad_input(web: Harness, monk
     assert web.req("GET", "/api/jobs")[1]["total"] == 0
     for bad in ({}, {"delivery_ids": []}, {"delivery_ids": "1"}, {"delivery_ids": [1, "2"]}, {"delivery_ids": [True]}):
         assert web.req("POST", url, bad)[0] == 400, bad
-    monkeypatch.setattr(server, "BULK_REDELIVER_MAX", 2)
+    monkeypatch.setattr(webhooks, "BULK_REDELIVER_MAX", 2)
     assert web.req("POST", url, {"delivery_ids": [1, 2, 3]})[0] == 400
     assert web.req("POST", url, {"delivery_ids": [theirs]}, csrf=False)[0] == 403
     assert web.req("POST", "/api/projects/999/redeliver-selected", {"delivery_ids": [1]})[0] == 404
@@ -607,9 +607,9 @@ def test_redeliver_failed_replays_deliveries_whose_job_failed(web: Harness) -> N
 
 
 def test_redeliver_failed_is_capped_and_guarded(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    from rrm.web import server
+    from rrm.web.api import webhooks
 
-    monkeypatch.setattr(server, "BULK_REDELIVER_MAX", 2)
+    monkeypatch.setattr(webhooks, "BULK_REDELIVER_MAX", 2)
     p = make_project(web)
     for n in (1, 2, 3):
         end_job(web.db, web.hook(p, "pull_request", pr_payload(n), f"d{n}")[1]["job_id"], "boom")
@@ -642,9 +642,9 @@ def test_events_table_migrates_job_id_column(tmp_path: Path) -> None:
 
 
 def test_redeliver_all_pages_through_every_original_payload(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    from rrm.web import server
+    from rrm.web.api import webhooks
 
-    monkeypatch.setattr(server, "BULK_REDELIVER_MAX", 2)
+    monkeypatch.setattr(webhooks, "BULK_REDELIVER_MAX", 2)
     p = make_project(web)
     for n in (1, 2, 3):
         web.hook(p, "pull_request", pr_payload(n), f"d{n}")
@@ -709,10 +709,10 @@ def test_redeliver_range_selects_by_received_time(web: Harness) -> None:
 
 
 def test_redeliver_range_pages_and_validates(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    from rrm.web import server
+    from rrm.web.api import webhooks
 
     p, url = _range_fixture(web)
-    monkeypatch.setattr(server, "BULK_REDELIVER_MAX", 2)
+    monkeypatch.setattr(webhooks, "BULK_REDELIVER_MAX", 2)
     body = {"since": "2026-03-01", "until": "2026-03-03"}
     first = web.req("POST", url, body)[1]
     assert first["replayed"] == 2 and first["next_after"]
@@ -1267,7 +1267,7 @@ def test_stream_slots_are_capped(web: Harness, monkeypatch) -> None:
 
 
 def test_redeliver_dry_run_changes_nothing_and_replay_cap_applies(web: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    from rrm.web import server
+    from rrm.web.api import webhooks
 
     p = make_project(web)
     for n in (1, 2, 3):
@@ -1284,7 +1284,7 @@ def test_redeliver_dry_run_changes_nothing_and_replay_cap_applies(web: Harness, 
     assert web.req("GET", "/api/jobs?status=queued")[1]["items"] == []
     assert "webhook_redeliver_all" not in [a["action"] for a in web.req("GET", "/api/audit")[1]["items"]]
 
-    monkeypatch.setattr(server, "REPLAY_HOURLY_CAP", 2)
+    monkeypatch.setattr(webhooks, "REPLAY_HOURLY_CAP", 2)
     out = web.req("POST", base + "redeliver-all", {})[1]
     assert out["replayed"] == 2 and out["capped"] is True
     again = web.req("POST", base + "redeliver-all", {})[1]
