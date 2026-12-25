@@ -1,16 +1,20 @@
 """WebAuthn passkeys (W3C Web Authentication level 2), stdlib only.
 
-# shortcut: ES256 (P-256) credentials only, which every platform authenticator and security key offers; attestation is
-# not checked (format "none" is requested, so there is nothing to trust); pure-Python ECDSA verification (about a
-# millisecond). Add RS256/EdDSA when a deployment needs authenticators that lack ES256."""
+ML-DSA is offered first, if the openssl on this server can check it, then ES256 (P-256), which every authenticator has.
+ES256 is checked in pure Python (about a millisecond), so passkeys work without openssl.
+
+# shortcut: attestation is not checked (format "none" is requested, so there is nothing to trust). Add RS256/EdDSA when a
+# deployment needs authenticators that lack ES256."""
 from __future__ import annotations
 
 import base64
 import hashlib
 import json
 import struct
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlparse
+
+from . import jws
 
 P = 2**256 - 2**224 + 2**192 + 2**96 - 1
 A = P - 3
@@ -19,6 +23,16 @@ N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
 G = (0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
      0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5)
 Point = tuple[int, int] | None
+ES256 = -7
+ML_DSA = {-49: "ML-DSA-65", -48: "ML-DSA-44", -50: "ML-DSA-87"}  # COSE number -> name, in the order we ask browsers to prefer
+
+
+class PublicKey(NamedTuple):
+    """As stored: ES256 has x and y in hexadecimal, ML-DSA has pub in base64url."""
+    alg: str
+    x: str = ""
+    y: str = ""
+    pub: str = ""
 
 
 class WebAuthnError(Exception):
@@ -124,6 +138,36 @@ def cbor(buf: bytes, pos: int = 0, depth: int = 0) -> tuple[Any, int]:
     raise WebAuthnError("unsupported CBOR")
 
 
+def algorithms() -> list[int]:
+    """What a new passkey may use. Registering proves nothing about the signature, so offer only what sign-in can check."""
+    return [*(number for number, alg in ML_DSA.items() if jws.supported(alg)), ES256]
+
+
+def _public_key(cose: Any) -> PublicKey:
+    if not isinstance(cose, dict):
+        raise WebAuthnError("invalid credential public key")
+    if cose.get(1) == 2 and cose.get(3) == ES256 and cose.get(-1) == 1 and isinstance(cose.get(-2), bytes) and isinstance(cose.get(-3), bytes):
+        x, y = int.from_bytes(cose[-2], "big"), int.from_bytes(cose[-3], "big")
+        if on_curve(x, y):
+            return PublicKey("ES256", x=f"{x:x}", y=f"{y:x}")
+    elif cose.get(1) == 7 and cose.get(3) in algorithms() and isinstance(cose.get(-1), bytes):
+        alg = ML_DSA.get(cose[3], "")
+        if alg and len(cose[-1]) == jws.key_size(alg):
+            return PublicKey(alg, pub=b64u(cose[-1]))
+    else:
+        raise WebAuthnError("this server does not support the passkey's algorithm")
+    raise WebAuthnError("invalid credential public key")
+
+
+def _signed(key: PublicKey, data: bytes, signature: bytes) -> bool:
+    if key.alg == "ES256":
+        return ecdsa_verify((int(key.x, 16), int(key.y, 16)), hashlib.sha256(data).digest(), *der_signature(signature))
+    try:
+        return jws.verify(key.alg, {"kty": "AKP", "alg": key.alg, "pub": key.pub}, data, signature)
+    except jws.CannotCheck as exc:
+        raise WebAuthnError(str(exc)) from None
+
+
 # ---- ceremonies -------------------------------------------------------------------------
 def rp_of(public_url: str) -> tuple[str, str]:
     """(relying-party id, origin) from the configured public URL."""
@@ -155,8 +199,8 @@ def _auth_data(auth: bytes, rp_id: str) -> tuple[int, int]:
     return flags, struct.unpack(">I", auth[33:37])[0]
 
 
-def verify_registration(rp_id: str, origin: str, challenge: str, client_data_json: str, attestation_object: str) -> tuple[bytes, int, int, int]:
-    """-> (credential id, public key x, y, sign count)."""
+def verify_registration(rp_id: str, origin: str, challenge: str, client_data_json: str, attestation_object: str) -> tuple[bytes, PublicKey, int]:
+    """-> (credential id, public key, sign count)."""
     _client(client_data_json, "webauthn.create", challenge, origin)
     att, _ = cbor(unb64u(attestation_object))
     auth = att.get("authData") if isinstance(att, dict) else None
@@ -167,24 +211,18 @@ def verify_registration(rp_id: str, origin: str, challenge: str, client_data_jso
         raise WebAuthnError("no credential in the response")
     n = struct.unpack(">H", auth[53:55])[0]
     cred_id = auth[55:55 + n]
-    key, _ = cbor(auth, 55 + n)
-    if not (isinstance(key, dict) and key.get(1) == 2 and key.get(3) == -7 and key.get(-1) == 1
-            and isinstance(key.get(-2), bytes) and isinstance(key.get(-3), bytes)):
-        raise WebAuthnError("only ES256 (P-256) passkeys are supported")
-    x, y = int.from_bytes(key[-2], "big"), int.from_bytes(key[-3], "big")
-    if not cred_id or not on_curve(x, y):
-        raise WebAuthnError("invalid credential public key")
-    return cred_id, x, y, count
+    if not cred_id:
+        raise WebAuthnError("no credential in the response")
+    return cred_id, _public_key(cbor(auth, 55 + n)[0]), count
 
 
-def verify_assertion(rp_id: str, origin: str, challenge: str, pub: tuple[int, int], stored_count: int,
+def verify_assertion(rp_id: str, origin: str, challenge: str, key: PublicKey, stored_count: int,
                      client_data_json: str, authenticator_data: str, signature: str) -> int:
     """-> the new sign count. Raises WebAuthnError unless the signature, challenge, origin and RP all check out."""
     client = _client(client_data_json, "webauthn.get", challenge, origin)
     auth = unb64u(authenticator_data)
     _, count = _auth_data(auth, rp_id)
-    r, s = der_signature(unb64u(signature))
-    if not ecdsa_verify(pub, hashlib.sha256(auth + hashlib.sha256(client).digest()).digest(), r, s):
+    if not _signed(key, auth + hashlib.sha256(client).digest(), unb64u(signature)):
         raise WebAuthnError("bad signature")
     if (count or stored_count) and count <= stored_count:
         raise WebAuthnError("authenticator counter did not advance (cloned key?)")

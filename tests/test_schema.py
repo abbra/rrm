@@ -46,6 +46,16 @@ def test_a_later_step_runs_once_and_a_failed_one_leaves_the_file_as_it_was(tmp_p
     assert "colour" in shape(conn)["teams"]
 
 
+def test_passkeys_from_before_ml_dsa_stay_es256() -> None:
+    conn = sqlite3.connect(":memory:")
+    schema._first(conn)
+    conn.execute("INSERT INTO passkeys(user_id, cred_id, x, y, name, created_at) VALUES (1, 'c', 'aa', 'bb', 'laptop', '')")
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
+    schema.upgrade(conn)
+    assert conn.execute("SELECT alg, x, y, pub FROM passkeys").fetchall() == [("ES256", "aa", "bb", "")]
+
+
 def test_two_processes_may_open_an_old_file_at_once(tmp_path: Path) -> None:
     from concurrent.futures import ThreadPoolExecutor
 

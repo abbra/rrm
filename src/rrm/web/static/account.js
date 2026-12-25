@@ -3,7 +3,7 @@ import { t } from './i18n.js';
 import { shell } from './state.js';
 import { askText, badge, btn, copy, dialog, field, guard, h, inp, pageHead, table, toast, when } from './ui.js';
 import { api } from './api.js';
-import { b64u } from './auth.js';
+import { askPasskey, b64u } from './auth.js';
 import { notifyToggle } from './live.js';
 
 export async function viewAccount() {
@@ -27,8 +27,8 @@ export async function viewAccount() {
 
 async function passkeyAdd(name) {
   const o = await api('POST', '/api/me/passkeys/begin');
-  const cred = await navigator.credentials.create({ publicKey: { ...o, challenge: b64u.dec(o.challenge),
-    user: { ...o.user, id: b64u.dec(o.user.id) }, excludeCredentials: o.excludeCredentials.map((e) => ({ ...e, id: b64u.dec(e.id) })) } });
+  const cred = await askPasskey(() => navigator.credentials.create({ publicKey: { ...o, challenge: b64u.dec(o.challenge),
+    user: { ...o.user, id: b64u.dec(o.user.id) }, excludeCredentials: o.excludeCredentials.map((e) => ({ ...e, id: b64u.dec(e.id) })) } }));
   await api('POST', '/api/me/passkeys/finish', { name, clientDataJSON: b64u.enc(cred.response.clientDataJSON),
     attestationObject: b64u.enc(cred.response.attestationObject) });
 }
@@ -75,7 +75,7 @@ async function securityPanels() {
   if (pk.available && window.PublicKeyCredential) {
     const pname = inp('text', '', { placeholder: 'e.g. laptop' });
     cards.push([h('h2', null, 'Passkeys'), h('p', { class: 'muted' }, 'Sign in without a password; a passkey replaces the two-factor code.'),
-      table(['Name', 'Added', 'Last used', ''], pk.items.map((p) => [p.name, when(p.created_at), p.last_used_at ? when(p.last_used_at) : 'never',
+      table(['Name', 'Algorithm', 'Added', 'Last used', ''], pk.items.map((p) => [p.name, p.alg, when(p.created_at), p.last_used_at ? when(p.last_used_at) : 'never',
         btn('Remove', async () => {
           if (!await dialog(t('Remove passkey "{name}"?', { name: p.name }), { body: 'It can no longer be used to sign in.', ok: 'Remove passkey', danger: true })) return;
           await api('DELETE', `/api/me/passkeys/${p.id}`);

@@ -1,4 +1,4 @@
-"""Checks the signature of a signed token (JWS) against a public key from the issuer's key set (JWK).
+"""Checks the signature of a signed token (JWS) against a public key (JWK) from the issuer's key set. Also used for ML-DSA passkeys.
 
 All public-key algorithms of the IANA JOSE registry: RS*, PS*, ES* (RFC 7518), ES256K (RFC 8812), Ed25519 and Ed448
 (RFC 8037, RFC 9864) and ML-DSA (RFC 9964). RS* is plain integer arithmetic; the rest goes through the `openssl` binary.
@@ -32,6 +32,21 @@ _NULL = b"\x05\x00"
 
 class CannotCheck(Exception):
     """The signature may be fine, but this server's openssl cannot tell."""
+
+
+def supported(alg: str) -> bool:
+    """Whether the openssl on this server can check this algorithm (one of the AKP or OKP ones)."""
+    kty, _, key_size, signature_size = _RAW[alg]
+    key = base64.urlsafe_b64encode(bytes(key_size)).decode()
+    try:
+        verify(alg, {"kty": kty, "alg": alg, "crv": alg, "pub": key, "x": key}, b"x", bytes(signature_size))  # OpenSSL 3.5 refuses empty data
+    except CannotCheck:
+        return False
+    return True
+
+
+def key_size(alg: str) -> int:
+    return _RAW[alg][2]
 
 
 def b64decode(text: str) -> bytes:

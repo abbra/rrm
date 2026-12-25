@@ -201,7 +201,7 @@ Open your account from the user menu.
 - **Desktop notification**: tells you about new results while the rrm tab is in the background. It needs an open rrm tab.
 - **Change your password**
 - **Two-factor authentication**: scan the code with any authenticator app. Keep the ten recovery codes somewhere safe; they are shown once and each works once.
-- **Passkeys**: sign in with your device or a security key instead of a password.
+- **Passkeys**: sign in with your device or a security key instead of a password. The list shows the algorithm of each one: `ML-DSA` passkeys are safe against quantum computers, `ES256` ones are not. The browser picks ML-DSA when it, your device and the server support it. A passkey keeps its algorithm; to change it, remove the passkey here and on the device, then add it again.
 - **API tokens**: for scripts and the command line. A token can do what you can do and is shown once.
 - **Signed-in sessions**: sign out other browsers.
 

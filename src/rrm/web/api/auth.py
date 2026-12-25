@@ -203,7 +203,7 @@ class Auth(Area):
                 raise webauthn.WebAuthnError("unknown passkey")
             client = json.loads(webauthn.unb64u(str(b.get("clientDataJSON", ""))))
             self._take_challenge(str(client.get("challenge", "")), "login")
-            count = webauthn.verify_assertion(rp_id, origin, client["challenge"], (int(row["x"], 16), int(row["y"], 16)), row["sign_count"],
+            count = webauthn.verify_assertion(rp_id, origin, client["challenge"], webauthn.PublicKey(row["alg"], row["x"], row["y"], row["pub"]), row["sign_count"],
                                               b["clientDataJSON"], str(b.get("authenticatorData", "")), str(b.get("signature", "")))
         except (webauthn.WebAuthnError, ValueError, KeyError, AttributeError, ApiError) as exc:
             self._fail(c.ip)
@@ -223,7 +223,7 @@ class Auth(Area):
         rp_id, _ = self._rp()
         return {"challenge": self._challenge(f"reg:{c.user['id']}"), "rp": {"id": rp_id, "name": "rrm"},
                 "user": {"id": webauthn.b64u(str(c.user["id"]).encode()), "name": c.user["username"], "displayName": c.user["username"]},
-                "pubKeyCredParams": [{"type": "public-key", "alg": -7}], "timeout": 60000, "attestation": "none",
+                "pubKeyCredParams": [{"type": "public-key", "alg": alg} for alg in webauthn.algorithms()], "timeout": 60000, "attestation": "none",
                 "authenticatorSelection": {"residentKey": "required", "userVerification": "preferred"},
                 "excludeCredentials": [{"type": "public-key", "id": p["cred_id"]} for p in self.db.passkeys(c.user["id"])]}
 
@@ -234,8 +234,8 @@ class Auth(Area):
         try:
             client = json.loads(webauthn.unb64u(str(b.get("clientDataJSON", ""))))
             self._take_challenge(str(client.get("challenge", "")), f"reg:{c.user['id']}")
-            cred, x, y, count = webauthn.verify_registration(rp_id, origin, client["challenge"], b["clientDataJSON"], str(b.get("attestationObject", "")))
-            self.db.passkey_add(c.user["id"], webauthn.b64u(cred), x, y, count, str(b.get("name", "")))
+            cred, key, count = webauthn.verify_registration(rp_id, origin, client["challenge"], b["clientDataJSON"], str(b.get("attestationObject", "")))
+            self.db.passkey_add(c.user["id"], webauthn.b64u(cred), key, count, str(b.get("name", "")))
         except (webauthn.WebAuthnError, ValueError, KeyError, AttributeError) as exc:
             raise ApiError(400, f"passkey registration failed: {exc}") from None
         self.db.audit(c.user["username"], "passkey_add", str(b.get("name", ""))[:64])

@@ -18,6 +18,7 @@ from typing import Any, Iterable, Iterator
 from . import projects, schema
 from .policy import DEFAULT_POLICY, normalize_preset
 from .secretbox import SecretBox
+from .webauthn import PublicKey
 
 SESSION_TTL = timedelta(days=7)
 OUTBOX_STATUSES = ("pending", "approved", "publishing", "published", "dropped", "failed")
@@ -203,12 +204,12 @@ class WebDB:
 
     # ---- passkeys (the challenge store is shared with OIDC: state = challenge, nonce = what it is for) ----
     def passkeys(self, user_id: int) -> list[dict[str, Any]]:
-        return self.q("SELECT id, cred_id, name, created_at, last_used_at FROM passkeys WHERE user_id = ? ORDER BY id", (user_id,))
+        return self.q("SELECT id, cred_id, name, alg, created_at, last_used_at FROM passkeys WHERE user_id = ? ORDER BY id", (user_id,))
 
-    def passkey_add(self, user_id: int, cred_id: str, x: int, y: int, count: int, name: str) -> None:
+    def passkey_add(self, user_id: int, cred_id: str, key: PublicKey, count: int, name: str) -> None:
         try:
-            self.x("INSERT INTO passkeys(user_id, cred_id, x, y, sign_count, name, created_at) VALUES (?,?,?,?,?,?,?)",
-                   (user_id, cred_id, f"{x:x}", f"{y:x}", count, name.strip()[:64] or "passkey", now_iso()))
+            self.x("INSERT INTO passkeys(user_id, cred_id, alg, x, y, pub, sign_count, name, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                   (user_id, cred_id, *key, count, name.strip()[:64] or "passkey", now_iso()))
         except sqlite3.IntegrityError:
             raise ValueError("this passkey is already registered") from None
 
