@@ -23,9 +23,9 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("rrm.web")
 STATIC_DIR = Path(__file__).parent / "static"
-STATIC_FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-                "/style.css": ("style.css", "text/css; charset=utf-8"),
-                "/i18n.js": ("i18n.js", "text/javascript; charset=utf-8")}
+_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
+STATIC_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
+                **{f"/{f.name}": (f.name, _TYPES[f.suffix]) for f in STATIC_DIR.iterdir() if f.suffix in _TYPES}}
 MAX_API_BODY = 1 << 20
 COOKIE = "rrm_session"
 SCIM_TYPE = "application/scim+json"

@@ -2282,7 +2282,8 @@ def test_translations_keep_placeholders_and_cover_the_strings_used(tmp_path: Pat
     sentences.add(f"Needs at least {MIN_SAMPLES} reviewed triage results, with both duplicates and non-duplicates.")
     sentences -= {"SLA 5 h"}  # the same in every language
     literal = r"'((?:[^'\\]|\\.)*)'"
-    used = {re.sub(r"\\(.)", r"\1", k) for m in re.finditer(rf"\bt\((?:[^()']*\? )?{literal}(?: : {literal})?", (static / "app.js").read_text())
+    source = "\n".join(f.read_text() for f in static.glob("*.js") if f.name != "i18n.js")
+    used = {re.sub(r"\\(.)", r"\1", k) for m in re.finditer(rf"\bt\((?:[^()']*\? )?{literal}(?: : {literal})?", source)
             for k in m.groups() if k}
     script = tmp_path / "t.mjs"
     script.write_text(
