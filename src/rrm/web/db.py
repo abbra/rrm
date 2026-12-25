@@ -35,6 +35,18 @@ def same_forge(slot: dict[str, Any], forge: str, host: str) -> bool:
     return slot["forge"] == forge and slot["host"].rstrip("/") == host.rstrip("/")
 
 
+def host_guarded(project: dict[str, Any] | None, host: str, restricted: bool) -> bool:
+    """Whether requests to a forge host must stay on public addresses: a host the project uses keeps its rule, a new one gets
+    it from who enters it (`restricted`: a project admin)."""
+    known = []
+    if project:
+        known.append((project["host"], bool(project["host_guarded"])))
+        if tracker := project["tracker"]:
+            known.append((tracker["host"], bool(tracker.get("guarded"))))
+    rules = [guarded for h, guarded in known if h.rstrip("/") == host.rstrip("/")]
+    return all(rules) if rules else restricted and bool(host)
+
+
 def validate_bugzilla_host(host: str) -> None:
     try:
         urlguard.check(host, resolve=False)
@@ -75,7 +87,7 @@ CREATE TABLE IF NOT EXISTS projects (
     repo TEXT NOT NULL, host TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,
     bot_login TEXT NOT NULL DEFAULT '', token TEXT NOT NULL DEFAULT '', webhook_secret TEXT NOT NULL,
     llm_json TEXT NOT NULL, policy_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-    tracker_json TEXT NOT NULL DEFAULT '');
+    tracker_json TEXT NOT NULL DEFAULT '', host_guarded INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     delivery_id TEXT NOT NULL, kind TEXT NOT NULL, action TEXT NOT NULL DEFAULT '', ref TEXT NOT NULL DEFAULT '',
@@ -206,6 +218,8 @@ class WebDB:
             self.conn.execute("ALTER TABLE outbox ADD COLUMN edited INTEGER NOT NULL DEFAULT 0")
         if "tracker_json" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(projects)")}:  # pre-split-project DBs
             self.conn.execute("ALTER TABLE projects ADD COLUMN tracker_json TEXT NOT NULL DEFAULT ''")
+        if "host_guarded" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(projects)")}:
+            self.conn.execute("ALTER TABLE projects ADD COLUMN host_guarded INTEGER NOT NULL DEFAULT 0")
         if "team_id" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(projects)")}:
             self.conn.execute("ALTER TABLE projects ADD COLUMN team_id INTEGER")
         if "assignee" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(outbox)")}:
@@ -611,7 +625,7 @@ class WebDB:
 
     def save_project(self, data: dict[str, Any], project_id: int | None = None, *, restricted: bool = False) -> int:
         """Empty tokens keep the stored values only on the same forge and server. `restricted`: saved by a project admin, who may
-        only point the model at a public address or at one from a preset."""
+        only add public forge addresses, and point the model at a public address or at one from a preset."""
         existing = self.get_project(project_id) if project_id else None
         if project_id and not existing:
             raise LookupError("project not found")
@@ -660,7 +674,8 @@ class WebDB:
                 # Moving the project's home between the two slots (issues and pull requests on different forges) keeps its token.
                 keep = (tracker["token"] if tracker and same_forge(tracker, tf, thost)
                         else existing["refs"]["token"] if existing and same_forge(existing, tf, thost) else "")
-                tracker = {"forge": tf, "repo": trepo, "host": thost, "token": str(t.get("token") or "") or keep}
+                tracker = {"forge": tf, "repo": trepo, "host": thost, "token": str(t.get("token") or "") or keep,
+                           "guarded": host_guarded(existing, thost, restricted)}
         llm_in = data.get("llm") or {}
         llm = {**existing["llm"], "api_key": existing["refs"]["api_key"]} if existing else {"provider": "heuristic", "model": "", "base_url": "", "api_key": ""}
         for k in ("provider", "model", "base_url"):
@@ -728,14 +743,16 @@ class WebDB:
             if existing:
                 self.x(
                     "UPDATE projects SET team_id=?, name=?, forge=?, repo=?, host=?, enabled=?, bot_login=?, token=?, "
-                    "webhook_secret=?, llm_json=?, policy_json=?, tracker_json=?, updated_at=? WHERE id=?",
-                    (team_id, name, forge, repo, host, int(enabled), bot, token, secret, json.dumps(llm), json.dumps(policy), tracker_json, now, project_id),
+                    "webhook_secret=?, llm_json=?, policy_json=?, tracker_json=?, host_guarded=?, updated_at=? WHERE id=?",
+                    (team_id, name, forge, repo, host, int(enabled), bot, token, secret, json.dumps(llm), json.dumps(policy), tracker_json,
+                     int(host_guarded(existing, host, restricted)), now, project_id),
                 )
                 return project_id  # type: ignore[return-value]
             return self.x(
                 "INSERT INTO projects(team_id, slug, name, forge, repo, host, enabled, bot_login, token, webhook_secret, "
-                "llm_json, policy_json, tracker_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (team_id, slug, name, forge, repo, host, int(enabled), bot, token, secret, json.dumps(llm), json.dumps(policy), tracker_json, now, now),
+                "llm_json, policy_json, tracker_json, host_guarded, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (team_id, slug, name, forge, repo, host, int(enabled), bot, token, secret, json.dumps(llm), json.dumps(policy), tracker_json,
+                 int(host_guarded(None, host, restricted)), now, now),
             ).lastrowid  # type: ignore[return-value]
         except sqlite3.IntegrityError:
             raise ValueError(f"project slug {slug!r} already exists") from None

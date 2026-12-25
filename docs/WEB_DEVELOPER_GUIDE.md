@@ -626,6 +626,7 @@ Stored per project as `policy`. Defaults and validation are in `src/rrm/web/poli
 - Only `http(s)`, never link-local addresses, and every redirect is checked. `--block-private-urls` also refuses private networks.
 - Model addresses set by a global administrator, in a project or a preset, may be on a private network, with or without `--block-private-urls`. The same goes for the server's own default address.
 - A project administrator can use a preset's address but not edit it, and can otherwise enter only public model addresses. These are checked again at every request and redirect.
+- A project administrator cannot add a forge or tracker on a private network. Addresses they enter are also checked at every request and redirect. Those a global administrator set follow `--block-private-urls`.
 - DNS rebinding is not covered; use an egress firewall if you need that. LDAP, SMTP and the backup command are not checked.
 
 **Erasing a person** replaces them with `erased` in the project's memory, or deletes their content on request, and removes stored webhooks that mention them. The audit log keeps only a hash. Other projects, backups and published comments are not changed.

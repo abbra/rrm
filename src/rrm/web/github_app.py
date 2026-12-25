@@ -58,7 +58,7 @@ def installation_token(project: dict[str, Any], now: float | None = None) -> str
         headers={"Authorization": f"Bearer {make_jwt(app['app_id'], app['private_key'], now)}",
                  "Accept": "application/vnd.github+json", "User-Agent": "rrm/0.1", "Content-Type": "application/json"})
     try:
-        res = json.loads(_urlopen_retry(req))
+        res = json.loads(_urlopen_retry(req, False if project["host_guarded"] else None))
     except Exception as exc:
         raise AppError(f"GitHub refused the app credentials: {exc}") from None
     expires = time.mktime(time.strptime(res["expires_at"], "%Y-%m-%dT%H:%M:%SZ")) - time.timezone
