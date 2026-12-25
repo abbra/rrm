@@ -334,7 +334,7 @@ curl -H "Authorization: Bearer $RRM_TOKEN" https://rrm.example.org/api/outbox?st
 | `GET /api/outbox` | `status` (also `all`, `in_flight`), `project_id`, `assignee=me\|none\|<user>`, `q`, `recent=7d`, `limit`, `offset`, `counts=1` |
 | `GET /api/outbox/<id>`, `…/diff`, `…/compare` | Detail; reviewed diff (first 300,000 characters); difference to the previous review |
 | `PUT /api/outbox/<id>` | `{body, labels, close}`; clears earlier approvals |
-| `POST /api/outbox/<id>/approve`, `/drop`, `/requeue` | `409` if you already voted |
+| `POST /api/outbox/<id>/approve`, `/drop`, `/requeue` | `409` if you already voted, or `/requeue` on an item that has not failed. Changing an item (text, labels, closing, findings, duplicate) removes its votes |
 | `POST /api/outbox/<id>/findings` | `{finding_id, dismissed}` or `{finding_id, message}` |
 | `POST /api/outbox/<id>/duplicate` | `{duplicate_of}`; empty for none |
 | `POST /api/outbox/<id>/assign` | `{assignee}`; empty to unassign |

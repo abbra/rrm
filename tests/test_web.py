@@ -3606,6 +3606,22 @@ def test_quorum_needs_distinct_approvers_and_resets_on_edit(web: Harness) -> Non
     assert s == 200 and out["status"] == "approved" and out["decided_by"] == "bob"
 
 
+def test_a_vote_for_a_comment_does_not_count_for_closing_as_duplicate(web: Harness) -> None:
+    web.db.create_user("bob", web.password, "approver")
+    p = make_project(web, approvals_required=2, duplicate_action="comment_close")
+    ids = [web.db.add_outbox(p["id"], None, "issue_triage", ref, title="t", body="x", detail={"candidates": [{"external_id": "7", "title": "old", "url": ""}]})
+           for ref in ("8", "9")]
+    for i in ids:
+        assert web.req("POST", f"/api/outbox/{i}/approve")[1]["status"] == "pending"
+    assert web.req("POST", "/api/login", {"username": "bob", "password": web.password})[0] == 200
+    assert web.req("POST", f"/api/outbox/{ids[0]}/duplicate", {"duplicate_of": "7"})[1]["close"] is True
+    web.req("POST", "/api/outbox/bulk", {"ids": [ids[1]], "action": "label", "add": ["wontfix"]})
+    for i in ids:
+        assert web.req("POST", f"/api/outbox/{i}/requeue")[0] == 409  # no way around the votes
+        assert web.req("POST", f"/api/outbox/{i}/approve")[1]["status"] == "pending"
+        assert web.req("GET", f"/api/outbox/{i}")[1]["detail"]["approvals"] == ["bob"]
+
+
 def test_closing_needs_the_closing_quorum(web: Harness) -> None:
     p = make_project(web, close_approvals_required=2)
     closing = web.db.add_outbox(p["id"], None, "issue_triage", "9", title="dup", body="x", close=True)

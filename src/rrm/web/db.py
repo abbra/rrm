@@ -919,39 +919,6 @@ class WebDB:
         r = self.one("SELECT * FROM outbox WHERE id = ?", (item_id,))
         return self.outbox_row(r) if r else None
 
-    def decide_outbox(self, item_id: int, new_status: str, actor: str, *, auto: bool = False) -> dict[str, Any]:
-        """pending|failed -> approved|dropped. Atomic so two admins cannot both publish the same item."""
-        allowed = ("pending", "failed") if new_status == "approved" else ("pending", "failed", "approved")
-        with self._lock:
-            cur = self.x(
-                f"UPDATE outbox SET status=?, decided_by=?, decided_at=?, auto=?, error='' "
-                f"WHERE id=? AND status IN ({','.join('?' for _ in allowed)})",
-                (new_status, actor, now_iso(), int(auto), item_id, *allowed),
-            )
-            if cur.rowcount == 0:
-                item = self.get_outbox(item_id)
-                if not item:
-                    raise LookupError("outbox item not found")
-                raise ValueError(f"item is {item['status']}; cannot set {new_status}")
-        return self.get_outbox(item_id)  # type: ignore[return-value]
-
-    def claim_approved(self) -> dict[str, Any] | None:
-        while True:
-            row = self.one("SELECT id FROM outbox WHERE status='approved' ORDER BY id LIMIT 1")
-            if not row:
-                return None
-            if self.x("UPDATE outbox SET status='publishing', owner=? WHERE id=? AND status='approved'",
-                      (self.instance, row["id"])).rowcount:
-                return self.get_outbox(row["id"])
-
-    def finish_outbox(self, item_id: int, *, result: Any, error: str = "") -> None:
-        if error:
-            self.x("UPDATE outbox SET status='failed', error=?, result_json=? WHERE id=?",
-                   (error, json.dumps(result), item_id))
-        else:
-            self.x("UPDATE outbox SET status='published', published_at=?, result_json=?, error='' WHERE id=?",
-                   (now_iso(), json.dumps(result), item_id))
-
     # ---- per-project roles -------------------------------------------------------------
     def members(self, project_id: int) -> list[dict[str, Any]]:
         return self.q("SELECT u.username, m.role FROM project_members m JOIN users u ON u.id = m.user_id "
@@ -1157,11 +1124,13 @@ class WebDB:
 
     def reap_orphans(self) -> int:
         """Return jobs and publications claimed by dead (or unknown) instances to the queue."""
-        alive = "SELECT id FROM instances WHERE beat >= ?"
-        cutoff = time.time() - self.INSTANCE_TTL
-        a = self.x(f"UPDATE jobs SET status='queued' WHERE status='running' AND owner NOT IN ({alive})", (cutoff,)).rowcount
-        b = self.x(f"UPDATE outbox SET status='approved' WHERE status='publishing' AND owner NOT IN ({alive})", (cutoff,)).rowcount
-        return a + b
+        from . import outbox  # noqa: PLC0415
+
+        with self.tx():
+            alive = [r["id"] for r in self.q("SELECT id FROM instances WHERE beat >= ?", (time.time() - self.INSTANCE_TTL,))]
+            marks = ",".join("?" * len(alive))
+            jobs = self.x(f"UPDATE jobs SET status='queued' WHERE status='running' AND owner NOT IN ({marks})", alive).rowcount
+            return jobs + outbox.release_orphans(self, alive)
 
     def lease(self, name: str, ttl: float) -> bool:
         """Scheduled work that must not run on two instances at once: free, expired, or already ours."""
