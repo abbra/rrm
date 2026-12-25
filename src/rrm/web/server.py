@@ -2,39 +2,35 @@
 
 from __future__ import annotations
 
-import hmac
 import ipaddress
-import ssl
-import logging
 import secrets
+import ssl
 import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
-from .api.overview import Overview
-from .api.auth import Auth
-from .api.account import Account
-from .api.members import Members
-from .api.projects import Projects
-from .api.outbox import Outbox
-from .api.jobs import Jobs
-from .api.needinfo import Needinfo
-from .api.webhooks import Webhooks
-from .api.admin import Admin
-from .http import ApiError, Handler, Request, Status
-from .access import Route
-from .db import WebDB
 from . import scim
+from .access import Route
+from .api.account import Account
+from .api.admin import Admin
+from .api.auth import Auth
+from .api.jobs import Jobs
+from .api.members import Members
+from .api.needinfo import Needinfo
+from .api.outbox import Outbox
+from .api.overview import Overview
+from .api.projects import Projects
+from .api.scim import Scim
+from .api.webhooks import Webhooks
+from .db import WebDB
+from .http import Handler
 from .ldapauth import LDAP
-from .oidc import OIDC
 from .metrics import WebhookCounters
+from .oidc import OIDC
 from .worker import Worker
 
-log = logging.getLogger("rrm.web")
-
-
-AREAS = (Overview, Auth, Account, Members, Projects, Outbox, Jobs, Needinfo, Webhooks, Admin)
+AREAS = (Overview, Auth, Account, Members, Projects, Outbox, Jobs, Needinfo, Webhooks, Admin, Scim)
 
 
 class App:
@@ -52,11 +48,9 @@ class App:
         self.closing = threading.Event()
         self.setup_token = secrets.token_urlsafe(16) if db.user_count() == 0 else ""
         self.routes: list[Route] = []
-        self._register()
         for area in AREAS:
             area(self).register(self.route)
 
-    # ---- helpers --------------------------------------------------------------------
     def route(self, method: str, pattern: str, fn: Callable[..., Any], *, role: str, scope: str = "global") -> None:
         self.routes.append(Route.of(method, pattern, fn, role, scope))
 
@@ -74,63 +68,6 @@ class App:
             if not trusted(hop):
                 return hop
         return peer
-
-    # ---- routes ---------------------------------------------------------------------
-    def _register(self) -> None:
-        r = self.route
-        for method, handler in (("GET", self.scim_list), ("POST", self.scim_create)):
-            r(method, r"/scim/v2/Users", handler, role="public")
-        for method, handler in (("GET", self.scim_get), ("PUT", self.scim_replace), ("PATCH", self.scim_patch), ("DELETE", self.scim_delete)):
-            r(method, r"/scim/v2/Users/([^/]+)", handler, role="public")
-        r("GET", r"/scim/v2/ServiceProviderConfig", lambda c: self._scim(c, lambda: scim.service_provider_config()), role="public")
-
-    # ---- SCIM: provisioning by an identity provider, authenticated by one static bearer token ----
-    def _scim(self, c: Request, fn: Any) -> Any:
-        supplied = c.headers.get("Authorization", "").removeprefix("Bearer ")
-        if not self.scim_token:
-            raise ApiError(404, "not found")
-        if not hmac.compare_digest(supplied.encode(), self.scim_token.encode()):
-            raise ApiError(401, "SCIM token required")
-        try:
-            return fn()
-        except scim.ScimError as exc:
-            raise ApiError(exc.status, exc.detail, exc.scim_type) from None
-
-    @property
-    def _base(self) -> str:
-        return self.public_url
-
-    def scim_list(self, c: Request) -> Any:
-        return self._scim(c, lambda: self.scim.list(c.query, self._base))
-
-    def scim_create(self, c: Request) -> Any:
-        return self._scim(c, lambda: Status(201, self.scim.create(c.json(), self._base)))
-
-    def scim_get(self, c: Request, uid: str) -> Any:
-        return self._scim(c, lambda: self.scim.get(uid, self._base))
-
-    def scim_replace(self, c: Request, uid: str) -> Any:
-        return self._scim(c, lambda: self.scim.replace(uid, c.json(), self._base))
-
-    def scim_patch(self, c: Request, uid: str) -> Any:
-        return self._scim(c, lambda: self.scim.patch(uid, c.json(), self._base))
-
-    def scim_delete(self, c: Request, uid: str) -> Any:
-        return self._scim(c, lambda: (self.scim.delete(uid), Status(204, None))[1])
-
-    # ---- auth -----------------------------------------------------------------------
-
-    # ---- own account: two-factor and API tokens (session only, never via a bearer token) ----
-
-    # ---- saved review-queue filters, private to the user ----
-
-    # ---- dashboard / lists ------------------------------------------------------------
-
-    # ---- projects ---------------------------------------------------------------------
-
-    # ---- outbox -----------------------------------------------------------------------
-
-    # ---- webhooks ---------------------------------------------------------------------
 
 
 def make_server(app: App, host: str = "127.0.0.1", port: int = 8080, *, tls: tuple[str, str] | None = None) -> ThreadingHTTPServer:
