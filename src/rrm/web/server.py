@@ -301,6 +301,7 @@ class App:
         r("POST", "/api/invite", self.invite_info, auth=False)
         r("POST", "/api/invite/accept", self.invite_accept, auth=False)
         r("POST", "/api/invite/join", self.invite_join)
+        r("GET", "/api/policy/defaults", lambda c: DEFAULT_POLICY)
         r("GET", "/api/presets", lambda c: {"items": self.db.list_presets() if c.user["role"] != "member" or "admin" in self.db.member_roles(c.user["id"]).values() else []})
         r("GET", "/api/presets/export", self.preset_export)
         r("POST", "/api/presets/import", self.preset_import)
