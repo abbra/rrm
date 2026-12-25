@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import csv
 import hmac
-import io
 import hashlib
 import ipaddress
 import ssl
@@ -18,14 +16,15 @@ import sqlite3
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote
 
 from .. import urlguard
 from ..storage.sync import StoreBundle
-from .access import Route, admits, can, is_admin, visible, visible_rows
+from .http import COOKIE, ApiError, Handler, Redirect, Request, Status, Stream, Text, csv_text, integer
+from .access import Route, can, is_admin, visible, visible_rows
 from . import accounts, jobs, mail, needinfo, openapi, outbox, releasenotes, sarif, typestate, workflow
 from ..forges import BugzillaForgeAdapter, ForgeUnsupported, format_review_markdown
 from ..models import ReviewFinding, ReviewRecord
@@ -38,7 +37,6 @@ from .ldapauth import LDAP, LDAPDenied, LDAPError
 from .oidc import OIDC, OIDCError, STATE_TTL
 from .intake import handle_mail, handle_webhook, replay_webhook
 from .metrics import CONTENT_TYPE, WebhookCounters, render as render_metrics
-from . import trace
 from .webhooks import WebhookError, delivery_meta, replay_headers
 from .notify import EVENTS, KINDS, validate_target
 from .erase import erase_in_memory, erase_in_web
@@ -50,76 +48,11 @@ from .tuning import tune
 from .worker import Worker, issue_adapter, issue_view, project_adapter, project_config
 
 log = logging.getLogger("rrm.web")
-STATIC_DIR = Path(__file__).parent / "static"
-STATIC_FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-                "/style.css": ("style.css", "text/css; charset=utf-8"),
-                "/i18n.js": ("i18n.js", "text/javascript; charset=utf-8")}
-MAX_API_BODY = 1 << 20
 BULK_REDELIVER_MAX = 200  # per request; the response says `more` when ignored deliveries remain
 REPLAY_HOURLY_CAP = 1000  # replays per project per rolling hour; protects the queue from a runaway "redeliver all"
 MAX_STORED_PAYLOAD = 256 << 10  # larger accepted deliveries are logged but cannot be redelivered
 MAX_HOOK_BODY = 25 << 20  # GitHub caps webhook payloads at 25 MB
-COOKIE = "rrm_session"
 LOGIN_WINDOW, LOGIN_MAX_FAILURES = 300, 10
-
-
-SCIM_TYPE = "application/scim+json"
-
-
-class Redirect:
-    def __init__(self, url: str, cookies: list[str] | None = None) -> None:
-        self.url, self.cookies = url, cookies or []
-
-
-def _csv_text(header: list[str], rows: list[list[Any]], filename: str) -> "Text":
-    out = io.StringIO()
-    w = csv.writer(out)
-    w.writerow(header)
-    for r in rows:  # a leading = + - @ would be run as a formula by spreadsheets
-        w.writerow([f"'{v}" if isinstance(v, str) and v[:1] in "=+-@\t\r" else v for v in r])
-    return Text(out.getvalue(), "text/csv; charset=utf-8", filename)
-
-
-class Text:
-    """Non-JSON response body; `filename` makes browsers download it."""
-
-    def __init__(self, body: str, content_type: str, filename: str = "") -> None:
-        self.body, self.content_type, self.filename = body.encode(), content_type, filename
-
-
-class Stream:
-    """Server-sent events: one `data: {}` per database change (the page then re-fetches), pings in between.
-
-    Ends after `max_seconds` or at shutdown; EventSource reconnects and so re-authenticates.
-    """
-
-    def __init__(self, db: WebDB, closing: threading.Event, release: Callable[[], None], max_seconds: float = 3600.0) -> None:
-        self.db, self.closing, self.release, self.max_seconds = db, closing, release, max_seconds
-
-    def run(self, h: "Handler") -> None:
-        try:
-            h.send_response(200)
-            for k, v in (("Content-Type", "text/event-stream"), ("Cache-Control", "no-store"), ("X-Accel-Buffering", "no"),
-                         ("X-Content-Type-Options", "nosniff")):
-                h.send_header(k, v)
-            h.end_headers()
-            h.close_connection = True
-            h.wfile.write(b"retry: 3000\n\n")
-            h.wfile.flush()
-            seen, idle, end = self.db.wait_change(-1, 0), 0, time.monotonic() + self.max_seconds
-            while not self.closing.is_set() and time.monotonic() < end:
-                now = self.db.wait_change(seen, 1.0)
-                idle = 0 if now != seen else idle + 1
-                if now != seen or idle >= 15:
-                    h.wfile.write(b"data: {}\n\n" if now != seen else b": ping\n\n")
-                    h.wfile.flush()
-                    idle = 0
-                seen = now
-        except sqlite3.ProgrammingError:  # shutdown closed the database while this stream was waiting for a change
-            if not self.closing.is_set():
-                raise
-        finally:
-            self.release()
 
 
 def _search(text: str, columns: tuple[str, ...]) -> tuple[list[str], list[Any]]:
@@ -129,26 +62,6 @@ def _search(text: str, columns: tuple[str, ...]) -> tuple[list[str], list[Any]]:
         return [], []
     like = "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     return ["(" + " OR ".join(f"{col} LIKE ? ESCAPE '\\'" for col in columns) + ")"], [like] * len(columns)
-
-
-class ApiError(Exception):
-    def __init__(self, status: int, message: str, scim_type: str = "") -> None:
-        super().__init__(message)
-        self.status, self.message, self.scim_type = status, message, scim_type
-
-
-class Status:
-    """A JSON result with a status other than 200 (None body: no content)."""
-
-    def __init__(self, status: int, body: Any) -> None:
-        self.status, self.body = status, body
-
-
-def _int(value: str | None, default: int, lo: int = 0, hi: int = 1000) -> int:
-    try:
-        return max(lo, min(hi, int(value))) if value not in (None, "") else default
-    except ValueError:
-        raise ApiError(400, "expected an integer") from None
 
 
 class App:
@@ -384,7 +297,7 @@ class App:
 
     MAX_STREAMS = 64
 
-    def stream(self, c: "Request") -> Stream:
+    def stream(self, c: Request) -> Stream:
         with self._streams_lock:
             if self._streams >= self.MAX_STREAMS:
                 raise ApiError(503, "too many live-update connections")
@@ -397,7 +310,7 @@ class App:
         return Stream(self.db, self.closing, release)
 
     # ---- SCIM: provisioning by an identity provider, authenticated by one static bearer token ----
-    def _scim(self, c: "Request", fn: Any) -> Any:
+    def _scim(self, c: Request, fn: Any) -> Any:
         supplied = c.headers.get("Authorization", "").removeprefix("Bearer ")
         if not self.scim_token:
             raise ApiError(404, "not found")
@@ -412,25 +325,25 @@ class App:
     def _base(self) -> str:
         return self.public_url
 
-    def scim_list(self, c: "Request") -> Any:
+    def scim_list(self, c: Request) -> Any:
         return self._scim(c, lambda: self.scim.list(c.query, self._base))
 
-    def scim_create(self, c: "Request") -> Any:
+    def scim_create(self, c: Request) -> Any:
         return self._scim(c, lambda: Status(201, self.scim.create(c.json(), self._base)))
 
-    def scim_get(self, c: "Request", uid: str) -> Any:
+    def scim_get(self, c: Request, uid: str) -> Any:
         return self._scim(c, lambda: self.scim.get(uid, self._base))
 
-    def scim_replace(self, c: "Request", uid: str) -> Any:
+    def scim_replace(self, c: Request, uid: str) -> Any:
         return self._scim(c, lambda: self.scim.replace(uid, c.json(), self._base))
 
-    def scim_patch(self, c: "Request", uid: str) -> Any:
+    def scim_patch(self, c: Request, uid: str) -> Any:
         return self._scim(c, lambda: self.scim.patch(uid, c.json(), self._base))
 
-    def scim_delete(self, c: "Request", uid: str) -> Any:
+    def scim_delete(self, c: Request, uid: str) -> Any:
         return self._scim(c, lambda: (self.scim.delete(uid), Status(204, None))[1])
 
-    def metrics(self, c: "Request") -> Text:
+    def metrics(self, c: Request) -> Text:
         # Disabled (404) unless a token is configured: the numbers and project slugs are not public.
         if not self.metrics_token:
             raise ApiError(404, "not found")
@@ -440,13 +353,13 @@ class App:
         return Text(render_metrics(self.db, self.webhook_counts, self.worker.timings if self.worker else None), CONTENT_TYPE)
 
     # ---- auth -----------------------------------------------------------------------
-    def session(self, c: "Request") -> dict[str, Any]:
+    def session(self, c: Request) -> dict[str, Any]:
         c.user = self.db.session_user(c.cookie_token)  # public: it also tells the page that nobody is signed in
         return {"authenticated": bool(c.user), "setup_required": bool(self.setup_token),
                 "username": c.user["username"] if c.user else "", "role": c.user["role"] if c.user else "", "public_url": self.public_url, "oidc": self.oidc is not None, "ldap": self.ldap is not None, "passkeys": bool(self.public_url),
                 "memberships": self.db.member_roles(c.user["id"]) if c.user else {}}
 
-    def _login_response(self, c: "Request", user: dict[str, Any]) -> dict[str, Any]:
+    def _login_response(self, c: Request, user: dict[str, Any]) -> dict[str, Any]:
         token = self.db.new_session(user["id"], c.ip, c.headers.get("User-Agent", ""))
         flags = "; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800" + ("; Secure" if self.secure_cookies else "")
         c.set_cookie = f"{COOKIE}={token}{flags}"
@@ -459,7 +372,7 @@ class App:
             raise ApiError(404, "single sign-on is not configured")
         return f"{self.public_url}/api/oidc/callback"
 
-    def oidc_login(self, c: "Request") -> Redirect:
+    def oidc_login(self, c: Request) -> Redirect:
         redirect_uri = self._oidc_redirect_uri()
         try:
             url, rec = self.oidc.authorize_url(redirect_uri)  # type: ignore[union-attr]
@@ -470,7 +383,7 @@ class App:
         flags = f"; HttpOnly; SameSite=Lax; Path=/api/oidc; Max-Age={STATE_TTL}" + ("; Secure" if self.secure_cookies else "")
         return Redirect(url, [f"{self.STATE_COOKIE}={rec['state']}{flags}"])
 
-    def oidc_callback(self, c: "Request") -> Redirect:
+    def oidc_callback(self, c: Request) -> Redirect:
         redirect_uri = self._oidc_redirect_uri()
         state = c.query.get("state", "")
         jar = {k.strip(): v for k, _, v in (p.partition("=") for p in c.headers.get("Cookie", "").split(";"))}
@@ -490,7 +403,7 @@ class App:
         clear = f"{self.STATE_COOKIE}=; HttpOnly; SameSite=Lax; Path=/api/oidc; Max-Age=0"
         return Redirect(self.public_url + "/", [c.set_cookie, clear])
 
-    def setup(self, c: "Request") -> dict[str, Any]:
+    def setup(self, c: Request) -> dict[str, Any]:
         b = c.json()
         with self._lock:
             if not self.setup_token or not hmac.compare_digest(str(b.get("token", "")), self.setup_token):
@@ -503,7 +416,7 @@ class App:
         self.db.audit(b["username"], "setup", "first admin created")
         return self._login_response(c, {"id": uid, "username": b["username"].strip()})
 
-    def login(self, c: "Request") -> dict[str, Any]:
+    def login(self, c: Request) -> dict[str, Any]:
         b = c.json()
         name = str(b.get("username", "")).strip().lower()[:64]
         keys = (c.ip, f"user:{name}")  # per address and per account, so spreading guesses over many IPs does not help
@@ -529,7 +442,7 @@ class App:
         self.db.audit(user["username"], "login", c.ip)
         return self._login_response(c, user)
 
-    def _ldap_login(self, c: "Request", username: str, password: str) -> dict[str, Any] | None:
+    def _ldap_login(self, c: Request, username: str, password: str) -> dict[str, Any] | None:
         """Directory sign-in for names that are not local password accounts (a local account is never taken over)."""
         local = self.db.one("SELECT sso, provisioned FROM users WHERE username = ?", (username.strip().lower(),))
         if local and not (str(local["sso"] or "").startswith("ldap|") or (local["provisioned"] and not local["sso"])):
@@ -544,18 +457,18 @@ class App:
             return None
 
     # ---- own account: two-factor and API tokens (session only, never via a bearer token) ----
-    def _session_only(self, c: "Request") -> None:
+    def _session_only(self, c: Request) -> None:
         if c.via_token:
             raise ApiError(403, "manage your account in the web UI, not with an API token")
 
     # ---- saved review-queue filters, private to the user ----
     FILTER_KEYS = ("status", "project", "q", "assignee", "recent")
 
-    def filter_list(self, c: "Request") -> dict[str, Any]:
+    def filter_list(self, c: Request) -> dict[str, Any]:
         return {"items": [{"id": r["id"], "name": r["name"], "filter": json.loads(r["filter_json"])}
                           for r in self.db.q("SELECT id, name, filter_json FROM saved_filters WHERE user_id = ? ORDER BY name", (c.user["id"],))]}
 
-    def filter_save(self, c: "Request") -> dict[str, Any]:
+    def filter_save(self, c: Request) -> dict[str, Any]:
         b = c.json()
         name = str(b.get("name", "")).strip()
         spec = b.get("filter")
@@ -570,7 +483,7 @@ class App:
                   "ON CONFLICT(user_id, name) DO UPDATE SET filter_json = excluded.filter_json", (c.user["id"], name, json.dumps(spec), now_iso()))
         return self.filter_list(c)
 
-    def filter_delete(self, c: "Request", fid: str) -> dict[str, Any]:
+    def filter_delete(self, c: Request, fid: str) -> dict[str, Any]:
         if not self.db.x("DELETE FROM saved_filters WHERE id = ? AND user_id = ?", (int(fid), c.user["id"])).rowcount:
             raise ApiError(404, "no such filter")
         return self.filter_list(c)
@@ -593,11 +506,11 @@ class App:
         if not rec or rec["nonce"] != purpose:
             raise ApiError(400, "the passkey challenge expired; try again")
 
-    def passkey_list(self, c: "Request") -> dict[str, Any]:
+    def passkey_list(self, c: Request) -> dict[str, Any]:
         self._session_only(c)
         return {"available": bool(self.public_url), "items": [{k: v for k, v in p.items() if k != "cred_id"} for p in self.db.passkeys(c.user["id"])]}
 
-    def passkey_begin(self, c: "Request") -> dict[str, Any]:
+    def passkey_begin(self, c: Request) -> dict[str, Any]:
         self._session_only(c)
         rp_id, _ = self._rp()
         return {"challenge": self._challenge(f"reg:{c.user['id']}"), "rp": {"id": rp_id, "name": "rrm"},
@@ -606,7 +519,7 @@ class App:
                 "authenticatorSelection": {"residentKey": "required", "userVerification": "preferred"},
                 "excludeCredentials": [{"type": "public-key", "id": p["cred_id"]} for p in self.db.passkeys(c.user["id"])]}
 
-    def passkey_finish(self, c: "Request") -> dict[str, Any]:
+    def passkey_finish(self, c: Request) -> dict[str, Any]:
         self._session_only(c)
         b = c.json()
         rp_id, origin = self._rp()
@@ -620,20 +533,20 @@ class App:
         self.db.audit(c.user["username"], "passkey_add", str(b.get("name", ""))[:64])
         return {"ok": True}
 
-    def passkey_delete(self, c: "Request", pid: str) -> dict[str, Any]:
+    def passkey_delete(self, c: Request, pid: str) -> dict[str, Any]:
         self._session_only(c)
         if not self.db.passkey_delete(c.user["id"], int(pid)):
             raise ApiError(404, "no such passkey")
         self.db.audit(c.user["username"], "passkey_delete", pid)
         return {"ok": True}
 
-    def passkey_login_begin(self, c: "Request") -> dict[str, Any]:
+    def passkey_login_begin(self, c: Request) -> dict[str, Any]:
         rp_id, _ = self._rp()
         if self._throttled(c.ip):
             raise ApiError(429, "too many failed logins; try again later")
         return {"challenge": self._challenge("login"), "rpId": rp_id, "timeout": 60000, "userVerification": "preferred", "allowCredentials": []}
 
-    def passkey_login_finish(self, c: "Request") -> dict[str, Any]:
+    def passkey_login_finish(self, c: Request) -> dict[str, Any]:
         b = c.json()
         rp_id, origin = self._rp()
         if self._throttled(c.ip):
@@ -656,11 +569,11 @@ class App:
         self.db.audit(row["username"], "login", f"{c.ip} (passkey)")
         return self._login_response(c, user)  # type: ignore[arg-type]  # a passkey is already two factors: no TOTP prompt
 
-    def totp_status(self, c: "Request") -> dict[str, Any]:
+    def totp_status(self, c: Request) -> dict[str, Any]:
         self._session_only(c)
         return {"enabled": bool(c.user["totp_secret"]), "recovery_left": accounts.two_factor(self.db, c.user).recovery_left()}
 
-    def totp_setup(self, c: "Request") -> dict[str, Any]:
+    def totp_setup(self, c: Request) -> dict[str, Any]:
         self._session_only(c)
         factor = accounts.two_factor(self.db, c.user)
         if not isinstance(factor, accounts.Off):
@@ -668,7 +581,7 @@ class App:
         _, secret = factor.begin()
         return {"secret": secret, "uri": totp.uri(secret, c.user["username"])}
 
-    def totp_enable(self, c: "Request") -> dict[str, Any]:
+    def totp_enable(self, c: Request) -> dict[str, Any]:
         self._session_only(c)
         factor = accounts.two_factor(self.db, c.user)
         codes = factor.finish(str(c.json().get("code", ""))) if isinstance(factor, accounts.Enrolling) else None
@@ -677,7 +590,7 @@ class App:
         self.db.audit(c.user["username"], "totp_enable")
         return {"ok": True, "recovery_codes": codes}  # shown once
 
-    def totp_recovery(self, c: "Request") -> dict[str, Any]:
+    def totp_recovery(self, c: Request) -> dict[str, Any]:
         self._session_only(c)
         factor = accounts.two_factor(self.db, c.user)
         if not isinstance(factor, accounts.On):
@@ -688,7 +601,7 @@ class App:
         self.db.audit(c.user["username"], "recovery_codes_regenerated")
         return {"recovery_codes": codes}
 
-    def totp_disable(self, c: "Request") -> dict[str, Any]:
+    def totp_disable(self, c: Request) -> dict[str, Any]:
         self._session_only(c)
         if not self.db.check_login(c.user["username"], str(c.json().get("password", ""))):
             raise ApiError(403, "password is wrong")
@@ -696,11 +609,11 @@ class App:
         self.db.audit(c.user["username"], "totp_disable")
         return {"ok": True}
 
-    def tokens_list(self, c: "Request") -> dict[str, Any]:
+    def tokens_list(self, c: Request) -> dict[str, Any]:
         self._session_only(c)
         return {"items": self.db.list_api_tokens(c.user["id"])}
 
-    def token_create(self, c: "Request") -> dict[str, Any]:
+    def token_create(self, c: Request) -> dict[str, Any]:
         self._session_only(c)
         name = str(c.json().get("name", "")).strip()
         if not name:
@@ -709,36 +622,36 @@ class App:
         self.db.audit(c.user["username"], "token_create", name)
         return {"id": tid, "name": name, "token": token}  # shown once; only its hash is stored
 
-    def token_delete(self, c: "Request", tid: str) -> dict[str, Any]:
+    def token_delete(self, c: Request, tid: str) -> dict[str, Any]:
         self._session_only(c)
         if not self.db.delete_api_token(c.user["id"], int(tid)):
             raise ApiError(404, "token not found")
         self.db.audit(c.user["username"], "token_delete", tid)
         return {"ok": True}
 
-    def sessions_list(self, c: "Request") -> dict[str, Any]:
+    def sessions_list(self, c: Request) -> dict[str, Any]:
         self._session_only(c)
         return {"items": self.db.list_sessions(c.user["id"], c.cookie_token)}
 
-    def sessions_revoke_others(self, c: "Request") -> dict[str, Any]:
+    def sessions_revoke_others(self, c: Request) -> dict[str, Any]:
         self._session_only(c)
         n = self.db.revoke_other_sessions(c.user["id"], c.cookie_token)
         self.db.audit(c.user["username"], "sessions_revoke_others", str(n))
         return {"revoked": n}
 
-    def session_revoke(self, c: "Request", sid: str) -> dict[str, Any]:
+    def session_revoke(self, c: Request, sid: str) -> dict[str, Any]:
         self._session_only(c)
         if not self.db.revoke_session(c.user["id"], int(sid)):
             raise ApiError(404, "session not found")
         self.db.audit(c.user["username"], "session_revoke", sid)
         return {"ok": True}
 
-    def logout(self, c: "Request") -> dict[str, Any]:
+    def logout(self, c: Request) -> dict[str, Any]:
         self.db.end_session(c.cookie_token)
         c.set_cookie = f"{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
         return {"ok": True}
 
-    def user_create(self, c: "Request") -> dict[str, Any]:
+    def user_create(self, c: Request) -> dict[str, Any]:
         b = c.json()
         try:
             uid = accounts.create(self.db, str(b.get("username", "")), str(b.get("password", "")), str(b.get("role", "")))
@@ -747,7 +660,7 @@ class App:
         self.db.audit(c.user["username"], "user_create", f"{b['username']} ({b['role']})")
         return {"id": uid, "username": b["username"].strip()}
 
-    def user_update(self, c: "Request", uid: str) -> dict[str, Any]:
+    def user_update(self, c: Request, uid: str) -> dict[str, Any]:
         role = str(c.json().get("role", ""))
         if int(uid) == c.user["id"]:
             raise ApiError(400, "you cannot change your own role")
@@ -758,7 +671,7 @@ class App:
         self.db.audit(c.user["username"], "user_role", f"#{uid} -> {role}")
         return {"ok": True}
 
-    def user_delete(self, c: "Request", uid: str) -> dict[str, Any]:
+    def user_delete(self, c: Request, uid: str) -> dict[str, Any]:
         if int(uid) == c.user["id"]:
             raise ApiError(400, "you cannot delete your own account")
         try:
@@ -768,7 +681,7 @@ class App:
         self.db.audit(c.user["username"], "user_delete", uid)
         return {"ok": True}
 
-    def password(self, c: "Request") -> dict[str, Any]:
+    def password(self, c: Request) -> dict[str, Any]:
         b = c.json()
         if not self.db.check_login(c.user["username"], str(b.get("current", ""))):
             raise ApiError(403, "current password is wrong")
@@ -786,7 +699,7 @@ class App:
         hint = t if ch["kind"] == "email" else re.sub(r"^(https?://[^/]+).*$", r"\1/…", t)
         return {k: v for k, v in ch.items() if k not in ("target", "secret")} | {"target_hint": hint, "has_secret": bool(ch["secret"])}
 
-    def channel_save(self, c: "Request", cid: str = "") -> dict[str, Any]:
+    def channel_save(self, c: Request, cid: str = "") -> dict[str, Any]:
         b = c.json()
         old = self.db.get_channel(int(cid)) if cid else None
         if cid and not old:
@@ -823,13 +736,13 @@ class App:
         self.db.audit(c.user["username"], "channel_save", f"{name} ({kind})")
         return self._channel_public(self.db.get_channel(saved))  # type: ignore[arg-type]
 
-    def channel_delete(self, c: "Request", cid: str) -> dict[str, Any]:
+    def channel_delete(self, c: Request, cid: str) -> dict[str, Any]:
         if not self.db.delete_channel(int(cid)):
             raise ApiError(404, "channel not found")
         self.db.audit(c.user["username"], "channel_delete", cid)
         return {"ok": True}
 
-    def channel_test(self, c: "Request", cid: str) -> dict[str, Any]:
+    def channel_test(self, c: Request, cid: str) -> dict[str, Any]:
         ch = self.db.get_channel(int(cid))
         if not ch:
             raise ApiError(404, "channel not found")
@@ -838,10 +751,10 @@ class App:
         err = self.worker.notifier.deliver(ch, "test", "RRM test notification", f"Sent by {c.user['username']}.", {"event": "test"})
         return {"ok": not err, "error": err}
 
-    def trends(self, c: "Request") -> dict[str, Any]:
+    def trends(self, c: Request) -> dict[str, Any]:
         """Per UTC day for the last `days` (default 30, max 365): webhooks received, results produced, published, dropped, failed jobs."""
-        days = _int(c.query.get("days"), 30, 1, 365)
-        pid = _int(c.query["project_id"], 0) if c.query.get("project_id") else None
+        days = integer(c.query.get("days"), 30, 1, 365)
+        pid = integer(c.query["project_id"], 0) if c.query.get("project_id") else None
         today = datetime.now(timezone.utc).date()
         span = [(today - timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
         series = {k: dict.fromkeys(span, 0) for k in ("events", "reviews", "triage", "published", "dropped", "jobs_failed")}
@@ -857,9 +770,9 @@ class App:
                     series[key][r["day"]] = r["n"]
         return {"days": span, "series": {k: [v[d] for d in span] for k, v in series.items()}}
 
-    def process_stats(self, c: "Request") -> dict[str, Any]:
+    def process_stats(self, c: Request) -> dict[str, Any]:
         """Per project over the last `days`: hours from result to decision (median, 90th percentile), decision to publish, backlog age, SLA breaches."""
-        days = _int(c.query.get("days"), 30, 1, 365)
+        days = integer(c.query.get("days"), 30, 1, 365)
         since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - days * 86400))
         now = datetime.now(timezone.utc)
         hrs = lambda a, b: (datetime.fromisoformat(b) - datetime.fromisoformat(a)).total_seconds() / 3600  # noqa: E731
@@ -881,7 +794,7 @@ class App:
                         "sla_hours": p["policy"]["sla_hours"], "breaches": sum(1 for r in rows if r["alerted"])})
         return {"days": days, "projects": out}
 
-    def feedback_stats(self, c: "Request") -> dict[str, Any]:
+    def feedback_stats(self, c: Request) -> dict[str, Any]:
         """How admins treat generated results: kept as-is, edited first, or dropped; per project and verdict."""
         def rows(by: str) -> list[dict[str, Any]]:
             return self.db.q(
@@ -893,7 +806,7 @@ class App:
         return {"projects": [{**r, "project": (self.db.get_project(r["key"]) or {}).get("slug", "")} for r in rows("project_id")],
                 "verdicts": rows("CASE WHEN verdict = '' THEN kind ELSE verdict END")}
 
-    def dashboard(self, c: "Request") -> dict[str, Any]:
+    def dashboard(self, c: Request) -> dict[str, Any]:
         n = lambda sql, *a: self.db.q(sql, a)[0]["n"]  # noqa: E731
         since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 7 * 86400))
         seen = visible_rows(c)
@@ -910,14 +823,14 @@ class App:
                 f"FROM events x WHERE {seen} ORDER BY x.id DESC LIMIT 10"),
         }
 
-    def _page(self, table: str, where: list[str], params: list[Any], c: "Request", select: str, order: str) -> dict[str, Any]:
+    def _page(self, table: str, where: list[str], params: list[Any], c: Request, select: str, order: str) -> dict[str, Any]:
         clause = (" WHERE " + " AND ".join(where)) if where else ""
-        limit, offset = _int(c.query.get("limit"), 25, 1, 200), _int(c.query.get("offset"), 0, 0, 10**9)
+        limit, offset = integer(c.query.get("limit"), 25, 1, 200), integer(c.query.get("offset"), 0, 0, 10**9)
         total = self.db.q(f"SELECT COUNT(*) n FROM {table} x{clause}", params)[0]["n"]
         rows = self.db.q(f"SELECT {select} FROM {table} x{clause} ORDER BY {order} LIMIT ? OFFSET ?", [*params, limit, offset])
         return {"items": rows, "total": total}
 
-    def _filters(self, c: "Request", status_ok: tuple[str, ...] = (), search: tuple[str, ...] = (),
+    def _filters(self, c: Request, status_ok: tuple[str, ...] = (), search: tuple[str, ...] = (),
                  status_groups: dict[str, tuple[str, ...]] | None = None) -> tuple[list[str], list[Any]]:
         where: list[str] = [visible_rows(c)]
         params: list[Any] = []
@@ -937,22 +850,22 @@ class App:
                 params.append(status)
         if c.query.get("project_id"):
             where.append("x.project_id = ?")
-            params.append(_int(c.query["project_id"], 0))
+            params.append(integer(c.query["project_id"], 0))
         return where, params
 
-    def events_list(self, c: "Request") -> dict[str, Any]:
+    def events_list(self, c: Request) -> dict[str, Any]:
         where, params = self._filters(c)
         return self._page("events", where, params, c,
                           "x.*, (SELECT slug FROM projects WHERE id = x.project_id) AS project_slug", "x.id DESC")
 
-    def jobs_list(self, c: "Request") -> dict[str, Any]:
+    def jobs_list(self, c: Request) -> dict[str, Any]:
         where, params = self._filters(c, search=("x.ref", "x.kind", "x.error"), status_groups={"active": ("queued", "running")})
         page = self._page("jobs", where, params, c,
                           "x.id, x.project_id, x.kind, x.ref, x.status, x.priority, x.attempts, x.error, x.created_at, x.started_at, "
                           "x.finished_at, (SELECT slug FROM projects WHERE id = x.project_id) AS project_slug", "x.id DESC")
         return page
 
-    def job_detail(self, c: "Request", jid: str) -> dict[str, Any]:
+    def job_detail(self, c: Request, jid: str) -> dict[str, Any]:
         job = self.db.one("SELECT j.*, (SELECT slug FROM projects WHERE id = j.project_id) AS project_slug "
                           "FROM jobs j WHERE id=?", (int(jid),))
         if not job:
@@ -968,19 +881,19 @@ class App:
         except (typestate.NotFound, typestate.WrongState):
             raise ApiError(409, refusal) from None
 
-    def job_retry(self, c: "Request", jid: str) -> dict[str, Any]:
+    def job_retry(self, c: Request, jid: str) -> dict[str, Any]:
         self._job(jid, jobs.Retryable, "only failed or cancelled jobs can be retried", lambda j: j.retry())
         self.db.audit(c.user["username"], "job_retry", jid)
         return self.db.one("SELECT id, project_id, kind, ref, status, attempts, error, created_at, started_at, finished_at "
                            "FROM jobs WHERE id=?", (int(jid),)) or {}
 
-    def job_cancel(self, c: "Request", jid: str) -> dict[str, Any]:
+    def job_cancel(self, c: Request, jid: str) -> dict[str, Any]:
         # shortcut: a running job cannot be interrupted (handlers are synchronous); cancel it before it starts
         self._job(jid, jobs.Queued, "only queued jobs can be cancelled", lambda j: j.cancel(c.user["username"]))
         self.db.audit(c.user["username"], "job_cancel", jid)
         return {"id": int(jid), "status": "cancelled"}
 
-    def job_run(self, c: "Request", jid: str) -> dict[str, Any]:
+    def job_run(self, c: Request, jid: str) -> dict[str, Any]:
         if not self.worker:
             raise ApiError(409, "no worker available")
         if not self.worker.start_manual_job(int(jid)):
@@ -988,7 +901,7 @@ class App:
         self.db.audit(c.user["username"], "job_run", jid)
         return {"id": int(jid), "started": True}
 
-    def job_priority(self, c: "Request", jid: str) -> dict[str, Any]:
+    def job_priority(self, c: Request, jid: str) -> dict[str, Any]:
         prio = c.json().get("priority")
         if isinstance(prio, bool) or not isinstance(prio, int) or not -100 <= prio <= 100:
             raise ApiError(400, "priority must be an integer between -100 and 100")
@@ -996,17 +909,17 @@ class App:
         self.db.audit(c.user["username"], "job_priority", f"{jid} priority={prio}")
         return {"id": int(jid), "priority": prio}
 
-    def audit_list(self, c: "Request") -> dict[str, Any]:
+    def audit_list(self, c: Request) -> dict[str, Any]:
         where, params = _search(c.query.get("q", ""), ("x.actor", "x.action", "x.detail"))
         return self._page("audit", where, params, c, "x.*", "x.id DESC")
 
-    def needinfo_list(self, c: "Request") -> dict[str, Any]:
+    def needinfo_list(self, c: Request) -> dict[str, Any]:
         pid = c.query.get("project_id", "")
         if pid and not pid.isdigit():
             raise ApiError(400, "project_id must be a number")
         return needinfo.build(self.db, int(pid) if pid else None, c.query.get("who", "").strip(), c.query.get("stage", ""), visible=visible(c))
 
-    def needinfo_remind(self, c: "Request") -> dict[str, Any]:
+    def needinfo_remind(self, c: Request) -> dict[str, Any]:
         """Queue and approve a reminder now for the selected open requests; publishing still goes through the worker (and dry run)."""
         items = c.json().get("items")
         if not isinstance(items, list) or not items or not all(isinstance(i, dict) and isinstance(i.get("project_id"), int) and isinstance(i.get("ref"), str) for i in items):
@@ -1024,7 +937,7 @@ class App:
             queued += 1
         return {"queued": queued, "skipped": skipped}
 
-    def needinfo_close(self, c: "Request") -> dict[str, Any]:
+    def needinfo_close(self, c: Request) -> dict[str, Any]:
         """Queue and approve a close proposal (resolution INCOMPLETE) now for the selected open requests."""
         items = c.json().get("items")
         if not isinstance(items, list) or not items or not all(isinstance(i, dict) and isinstance(i.get("project_id"), int) and isinstance(i.get("ref"), str) for i in items):
@@ -1042,7 +955,7 @@ class App:
             queued += 1
         return {"queued": queued, "skipped": skipped}
 
-    def needinfo_note(self, c: "Request") -> dict[str, Any]:
+    def needinfo_note(self, c: Request) -> dict[str, Any]:
         """Write `note` to the audit log, once per selected open request."""
         b = c.json()
         items, note = b.get("items"), str(b.get("note", "")).strip()
@@ -1060,7 +973,7 @@ class App:
                 skipped += 1
         return {"noted": done, "skipped": skipped}
 
-    def _needinfo_notes(self, c: "Request", limit: int) -> list[dict[str, Any]]:
+    def _needinfo_notes(self, c: Request, limit: int) -> list[dict[str, Any]]:
         """Audit notes of the requests in `?items=<project_id>:<ref>,…` (at most 200), newest first."""
         refs = []
         for part in c.query.get("items", "").split(",")[:200]:
@@ -1077,17 +990,17 @@ class App:
         out.sort(key=lambda n: n["at"], reverse=True)
         return out
 
-    def needinfo_notes(self, c: "Request") -> dict[str, Any]:
+    def needinfo_notes(self, c: Request) -> dict[str, Any]:
         out = self._needinfo_notes(c, 500)
         return {"items": out[:500], "total": len(out)}
 
-    def needinfo_notes_export(self, c: "Request") -> Text:
+    def needinfo_notes_export(self, c: Request) -> Text:
         out = self._needinfo_notes(c, self.EXPORT_MAX)
         self.db.audit(c.user["username"], "needinfo_notes_export", f"{len(out)} rows")
         cols = ["project", "ref", "at", "actor", "note"]
-        return _csv_text(cols, [[n[k] for k in cols] for n in out], "needinfo-notes.csv")
+        return csv_text(cols, [[n[k] for k in cols] for n in out], "needinfo-notes.csv")
 
-    def needinfo_notes_delete(self, c: "Request") -> dict[str, Any]:
+    def needinfo_notes_delete(self, c: Request) -> dict[str, Any]:
         """Delete the audit notes of the selected requests; one `needinfo_notes_deleted` entry per request keeps who removed which text."""
         items = c.json().get("items")
         if not isinstance(items, list) or not items or not all(isinstance(i, dict) and isinstance(i.get("project_id"), int) and isinstance(i.get("ref"), str) for i in items):
@@ -1108,7 +1021,7 @@ class App:
                 deleted += len(rows)
         return {"deleted": deleted}
 
-    def needinfo_snooze(self, c: "Request") -> dict[str, Any]:
+    def needinfo_snooze(self, c: Request) -> dict[str, Any]:
         """Hold back the scheduled reminder and close of the selected open requests for `days` days (0 lifts the snooze)."""
         b = c.json()
         items, days = b.get("items"), b.get("days")
@@ -1126,7 +1039,7 @@ class App:
             skipped += not ok
         return {"updated": done, "skipped": skipped}
 
-    def needinfo_message(self, c: "Request") -> dict[str, Any]:
+    def needinfo_message(self, c: Request) -> dict[str, Any]:
         """Set the reminder text of the selected open requests (empty `message` goes back to the project's)."""
         b = c.json()
         items, message = b.get("items"), b.get("message", "")
@@ -1144,7 +1057,7 @@ class App:
             skipped += not ok
         return {"updated": done, "skipped": skipped}
 
-    def needinfo_reassign(self, c: "Request") -> dict[str, Any]:
+    def needinfo_reassign(self, c: Request) -> dict[str, Any]:
         """Hand the needinfo flag of the selected open requests to another person (a Bugzilla login) on the tracker."""
         b = c.json()
         items, who = b.get("items"), str(b.get("who", "")).strip()
@@ -1167,7 +1080,7 @@ class App:
             skipped += not ok
         return {"reassigned": moved, "skipped": skipped, "errors": errors[:10]}
 
-    def needinfo_drop(self, c: "Request") -> dict[str, Any]:
+    def needinfo_drop(self, c: Request) -> dict[str, Any]:
         """Drop the pending reminders and close proposals of the selected requests (the request goes back to waiting)."""
         items = c.json().get("items")
         if not isinstance(items, list) or not items or not all(isinstance(i, dict) and isinstance(i.get("project_id"), int) and isinstance(i.get("ref"), str) for i in items):
@@ -1186,7 +1099,7 @@ class App:
             skipped += not rows
         return {"dropped": dropped, "skipped": skipped}
 
-    def needinfo_export(self, c: "Request") -> Text:
+    def needinfo_export(self, c: Request) -> Text:
         """The (filtered) open needinfo requests as CSV; reporter addresses are personal data, so admins only."""
         pid = c.query.get("project_id", "")
         if pid and not pid.isdigit():
@@ -1194,9 +1107,9 @@ class App:
         d = needinfo.build(self.db, int(pid) if pid else None, c.query.get("who", "").strip(), c.query.get("stage", ""), self.EXPORT_MAX)
         self.db.audit(c.user["username"], "needinfo_export", f"{len(d['items'])} rows")
         cols = ["project", "ref", "title", "url", "who", "requested_at", "days", "stage"]
-        return _csv_text(cols, [[i[k] for k in cols] for i in d["items"]], "needinfo.csv")
+        return csv_text(cols, [[i[k] for k in cols] for i in d["items"]], "needinfo.csv")
 
-    def event_feed(self, c: "Request") -> dict[str, Any]:
+    def event_feed(self, c: Request) -> dict[str, Any]:
         """Cursor feed of the audit log for other systems: oldest first, resume with `next` as `after`."""
         try:
             after, limit = int(c.query.get("after", 0)), min(int(c.query.get("limit", 100)), 1000)
@@ -1212,7 +1125,7 @@ class App:
 
     EXPORT_MAX = 100_000
 
-    def audit_export(self, c: "Request") -> Text:
+    def audit_export(self, c: Request) -> Text:
         fmt = c.query.get("format", "csv")
         if fmt not in ("csv", "json"):
             raise ApiError(400, "format must be csv or json")
@@ -1227,9 +1140,9 @@ class App:
         self.db.audit(c.user["username"], "audit_export", f"{len(rows)} rows as {fmt}")
         if fmt == "json":
             return Text(json.dumps(rows, indent=1), "application/json", "audit.json")
-        return _csv_text(["id", "at", "actor", "action", "detail"], [list(r.values()) for r in rows], "audit.csv")
+        return csv_text(["id", "at", "actor", "action", "detail"], [list(r.values()) for r in rows], "audit.csv")
 
-    def cleanup_now(self, c: "Request") -> dict[str, Any]:
+    def cleanup_now(self, c: Request) -> dict[str, Any]:
         if not self.worker:
             raise ApiError(409, "background worker is not running")
         counts = self.worker.cleanup()
@@ -1237,12 +1150,12 @@ class App:
         return {"removed": counts}
 
     # ---- projects ---------------------------------------------------------------------
-    def project_get(self, c: "Request", pid: str) -> dict[str, Any]:
+    def project_get(self, c: Request, pid: str) -> dict[str, Any]:
         out = self.project_public(self._project(pid), reveal=can(c, int(pid), "admin"))
         out["worker_running"] = self.worker is not None and any(t.is_alive() for t in self.worker._threads)
         return out
 
-    def _write_project(self, c: "Request", pid: int | None) -> dict[str, Any]:
+    def _write_project(self, c: Request, pid: int | None) -> dict[str, Any]:
         data = c.json()
         if not is_admin(c):
             old = self._project(str(pid))
@@ -1262,10 +1175,10 @@ class App:
         self.db.audit(c.user["username"], "project_update" if pid else "project_create", p["slug"])
         return self.project_public(p)
 
-    def project_create(self, c: "Request") -> dict[str, Any]:
+    def project_create(self, c: Request) -> dict[str, Any]:
         return self._write_project(c, None)
 
-    def project_register_webhook(self, c: "Request", pid: str) -> dict[str, Any]:
+    def project_register_webhook(self, c: Request, pid: str) -> dict[str, Any]:
         """Create or update the forge-side webhook that points at this server (needs --public-url and a token)."""
         p = self._project(pid)
         if not self.public_url:
@@ -1281,7 +1194,7 @@ class App:
         self.db.audit(c.user["username"], "webhook_register", f"{p['slug']} {'created' if res['created'] else 'updated'}")
         return res
 
-    def project_erase(self, c: "Request", pid: str) -> dict[str, Any]:
+    def project_erase(self, c: Request, pid: str) -> dict[str, Any]:
         """{"identifier": login|name|email, "delete_content"?: bool}. Audited by hash, never by the identifier."""
         p, b = self._project(pid), c.json()
         ident = str(b.get("identifier", "")).strip()
@@ -1296,7 +1209,7 @@ class App:
 
     EXPORT_FORMAT = "rrm-project/1"
 
-    def project_export(self, c: "Request", pid: str) -> Text:
+    def project_export(self, c: Request, pid: str) -> Text:
         """Settings without credentials: no forge token, LLM key or webhook secret."""
         p = self._project(pid)
         doc = {"format": self.EXPORT_FORMAT, **{k: p[k] for k in ("slug", "name", "forge", "repo", "host", "bot_login", "enabled")},
@@ -1304,7 +1217,7 @@ class App:
         self.db.audit(c.user["username"], "project_export", p["slug"])
         return Text(json.dumps(doc, indent=2) + "\n", "application/json", f"{p['slug']}.rrm.json")
 
-    def project_import(self, c: "Request") -> dict[str, Any]:
+    def project_import(self, c: Request) -> dict[str, Any]:
         """{"settings": <exported document>, "project_id"?, "slug"?}: create a project from it, or with project_id
         replace that project's name, LLM choice, bot login and policy (its repo, forge and credentials stay)."""
         b = c.json()
@@ -1361,7 +1274,7 @@ class App:
         except ValueError as exc:
             raise ApiError(403, f"{exc}. Only a global admin can use this server address") from None
 
-    def _check_member_reach(self, c: "Request", data: dict[str, Any], old: dict[str, Any]) -> None:
+    def _check_member_reach(self, c: Request, data: dict[str, Any], old: dict[str, Any]) -> None:
         """Settings that name another project or a team must not lead a member out of the projects it sees."""
         try:
             slugs = set(normalize_policy(data.get("policy"))["cross_project_duplicates"])
@@ -1375,18 +1288,18 @@ class App:
         if team and team != old["team_id"] and team not in [t["id"] for t in self._teams(c)]:
             raise ApiError(403, "you have no access to this team")
 
-    def project_update(self, c: "Request", pid: str) -> dict[str, Any]:
+    def project_update(self, c: Request, pid: str) -> dict[str, Any]:
         self._project(pid)
         return self._write_project(c, int(pid))
 
-    def project_delete(self, c: "Request", pid: str) -> dict[str, Any]:
+    def project_delete(self, c: Request, pid: str) -> dict[str, Any]:
         p = self._project(pid)
         self.db.delete_project(p["id"])
         shutil.rmtree(self.root / "projects" / p["slug"], ignore_errors=True)
         self.db.audit(c.user["username"], "project_delete", p["slug"])
         return {"ok": True}
 
-    def bugzilla_products(self, c: "Request") -> dict[str, Any]:
+    def bugzilla_products(self, c: Request) -> dict[str, Any]:
         b = c.json()
         host, token = b.get("host", ""), b.get("token", "")
         pid, tracker = b.get("project_id"), b.get("tracker", False)
@@ -1408,7 +1321,7 @@ class App:
         adapter.private = False if pid is not None and host_guarded(p, host, not is_admin(c)) else None
         return {"products": _bugzilla_products(adapter)}
 
-    def project_test(self, c: "Request", pid: str) -> dict[str, Any]:
+    def project_test(self, c: Request, pid: str) -> dict[str, Any]:
         p = self._project(pid)
         tv = issue_view(p)
         try:
@@ -1433,17 +1346,17 @@ class App:
             return {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
         return {"ok": True, "message": f"Connected to {tv['forge']}:{tv['repo']} ({len(items)} sample issue fetched)"}
 
-    def project_sync(self, c: "Request", pid: str) -> dict[str, Any]:
+    def project_sync(self, c: Request, pid: str) -> dict[str, Any]:
         p = self._project(pid)
         self.db.audit(c.user["username"], "project_sync", p["slug"])
         return {"job_id": jobs.enqueue(self.db, p["id"], "sync_issues")}
 
-    def project_poll(self, c: "Request", pid: str) -> dict[str, Any]:
+    def project_poll(self, c: Request, pid: str) -> dict[str, Any]:
         p = self._project(pid)
         self.db.audit(c.user["username"], "project_poll", p["slug"])
         return {"job_id": jobs.enqueue(self.db, p["id"], "poll_project")}
 
-    def project_enqueue(self, c: "Request", pid: str) -> dict[str, Any]:
+    def project_enqueue(self, c: Request, pid: str) -> dict[str, Any]:
         p, b = self._project(pid), c.json()
         kind, ref = str(b.get("kind", "")), str(b.get("ref", "")).strip().lstrip("#")
         if kind not in ("review_pr", "triage_issue") or not ref.isdigit():
@@ -1451,7 +1364,7 @@ class App:
         self.db.audit(c.user["username"], "enqueue", f"{p['slug']} {kind} #{ref}")
         return {"job_id": jobs.enqueue(self.db, p["id"], kind, ref)}
 
-    def _teams(self, c: "Request") -> list[dict[str, Any]]:
+    def _teams(self, c: Request) -> list[dict[str, Any]]:
         """All teams; for a member only those owning a project it sees, without the names of their other projects."""
         teams, ids = self.db.list_teams(), visible(c)
         if ids is None:
@@ -1462,12 +1375,12 @@ class App:
     PRESETS_FORMAT = "rrm-presets/1"
     PRESETS_IMPORT_MAX = 100
 
-    def preset_export(self, c: "Request") -> Text:
+    def preset_export(self, c: Request) -> Text:
         presets = [{k: p[k] for k in ("name", "description", "llm", "policy")} for p in self.db.list_presets()]
         self.db.audit(c.user["username"], "preset_export", f"{len(presets)} presets")
         return Text(json.dumps({"format": self.PRESETS_FORMAT, "presets": presets}, indent=1), "application/json", "rrm-presets.json")
 
-    def preset_import(self, c: "Request") -> dict[str, Any]:
+    def preset_import(self, c: Request) -> dict[str, Any]:
         """{"presets": <exported document>, "overwrite"?: bool}: all-or-nothing validation; a preset whose name exists is skipped
         unless overwrite is true."""
         b = c.json()
@@ -1492,7 +1405,7 @@ class App:
         self.db.audit(c.user["username"], "preset_import", f"{created} created, {updated} replaced, {skipped} skipped")
         return {"created": created, "updated": updated, "skipped": skipped}
 
-    def preset_save(self, c: "Request", pid: int | None) -> dict[str, Any]:
+    def preset_save(self, c: Request, pid: int | None) -> dict[str, Any]:
         old = next((p["name"] for p in self.db.list_presets() if p["id"] == pid), None)
         try:
             saved = self.db.save_preset(c.json(), pid)
@@ -1503,14 +1416,14 @@ class App:
         self.db.audit(c.user["username"], "preset_save", saved["name"] if old in (None, saved["name"]) else f"{old} -> {saved['name']}")
         return saved
 
-    def preset_delete(self, c: "Request", pid: str) -> dict[str, Any]:
+    def preset_delete(self, c: Request, pid: str) -> dict[str, Any]:
         name = next((p["name"] for p in self.db.list_presets() if p["id"] == int(pid)), None)
         if name is None or not self.db.delete_preset(int(pid)):
             raise ApiError(404, "no such preset")
         self.db.audit(c.user["username"], "preset_delete", name)
         return {"ok": True}
 
-    def _team_write(self, c: "Request", tid: int | None) -> dict[str, Any]:
+    def _team_write(self, c: Request, tid: int | None) -> dict[str, Any]:
         try:
             new_id = self.db.save_team(c.json(), tid)
         except LookupError:
@@ -1520,13 +1433,13 @@ class App:
         self.db.audit(c.user["username"], "team_update" if tid else "team_create", str(new_id))
         return next(t for t in self.db.list_teams() if t["id"] == new_id)
 
-    def team_delete(self, c: "Request", tid: str) -> dict[str, Any]:
+    def team_delete(self, c: Request, tid: str) -> dict[str, Any]:
         if not self.db.delete_team(int(tid)):
             raise ApiError(404, "no such team")
         self.db.audit(c.user["username"], "team_delete", tid)
         return {"ok": True}
 
-    def team_member_set(self, c: "Request", tid: str) -> dict[str, Any]:
+    def team_member_set(self, c: Request, tid: str) -> dict[str, Any]:
         b = c.json()
         if not any(t["id"] == int(tid) for t in self.db.list_teams()):
             raise ApiError(404, "no such team")
@@ -1539,13 +1452,13 @@ class App:
         self.db.audit(c.user["username"], "team_member_set", f"{tid} {b['username']} {b['role']}")
         return next(t for t in self.db.list_teams() if t["id"] == int(tid))
 
-    def team_member_remove(self, c: "Request", tid: str, username: str) -> dict[str, Any]:
+    def team_member_remove(self, c: Request, tid: str, username: str) -> dict[str, Any]:
         if not self.db.remove_team_member(int(tid), unquote(username)):
             raise ApiError(404, "not a member")
         self.db.audit(c.user["username"], "team_member_remove", f"{tid} {username}")
         return next(t for t in self.db.list_teams() if t["id"] == int(tid))
 
-    def member_set(self, c: "Request", pid: str) -> dict[str, Any]:
+    def member_set(self, c: Request, pid: str) -> dict[str, Any]:
         p, b = self._project(pid), c.json()
         try:
             self.db.set_member(p["id"], str(b.get("username", "")), str(b.get("role", "")))
@@ -1556,17 +1469,17 @@ class App:
         self.db.audit(c.user["username"], "member_set", f"{p['slug']} {b['username']} {b['role']}")
         return {"items": self.db.members(p["id"])}
 
-    def member_remove(self, c: "Request", pid: str, username: str) -> dict[str, Any]:
+    def member_remove(self, c: Request, pid: str, username: str) -> dict[str, Any]:
         p = self._project(pid)
         if not self.db.remove_member(p["id"], unquote(username)):
             raise ApiError(404, "not a member")
         self.db.audit(c.user["username"], "member_remove", f"{p['slug']} {username}")
         return {"items": self.db.members(p["id"])}
 
-    def invite_list(self, c: "Request", pid: str) -> dict[str, Any]:
+    def invite_list(self, c: Request, pid: str) -> dict[str, Any]:
         return {"items": accounts.invites(self.db, self._project(pid)["id"]), "roles": list(ROLES)}
 
-    def invite_create(self, c: "Request", pid: str) -> dict[str, Any]:
+    def invite_create(self, c: Request, pid: str) -> dict[str, Any]:
         """{"role", "max_uses"?: 1, "days"?: 7}: a sign-up invitation for this project. The token is shown once."""
         p, b = self._project(pid), c.json()
         role, uses, days = b.get("role"), b.get("max_uses", 1), b.get("days", 7)
@@ -1577,23 +1490,23 @@ class App:
         self.db.audit(c.user["username"], "invite_create", f"{p['slug']} {role} uses={uses} days={days}")
         return {"token": token, **self.invite_list(c, pid)}
 
-    def invite_revoke(self, c: "Request", pid: str, iid: str) -> dict[str, Any]:
+    def invite_revoke(self, c: Request, pid: str, iid: str) -> dict[str, Any]:
         p = self._project(pid)
         if not accounts.revoke_invite(self.db, p["id"], int(iid)):
             raise ApiError(404, "no such invitation")
         self.db.audit(c.user["username"], "invite_revoke", f"{p['slug']} #{iid}")
         return self.invite_list(c, pid)
 
-    def _audit_invite(self, c: "Request", who: str, action: str, invite: dict[str, Any]) -> None:
+    def _audit_invite(self, c: Request, who: str, action: str, invite: dict[str, Any]) -> None:
         slug = self._project(str(invite["project_id"]))["slug"]
         self.db.audit(who, action, f"{slug} {invite['role']} #{invite['id']} from {invite['creator']} ({c.ip})")
 
-    def invite_info(self, c: "Request") -> dict[str, Any]:
+    def invite_info(self, c: Request) -> dict[str, Any]:
         """{"token"}: the project and role an invitation gives. The token travels in the body, so it stays out of access logs."""
         invite = accounts.find_invite(self.db, str(c.json().get("token", ""))).row
         return {"project": invite["project"], "role": invite["role"]}
 
-    def invite_accept(self, c: "Request") -> dict[str, Any]:
+    def invite_accept(self, c: Request) -> dict[str, Any]:
         """{"token", "username", "password"}: create the account, give it the project role and sign it in."""
         b = c.json()
         invite = accounts.find_invite(self.db, str(b.get("token", "")))
@@ -1605,7 +1518,7 @@ class App:
         self._audit_invite(c, name, "invite_accept", invite.row)
         return self._login_response(c, {"id": uid, "username": name})
 
-    def invite_join(self, c: "Request") -> dict[str, Any]:
+    def invite_join(self, c: Request) -> dict[str, Any]:
         """{"token"}: give the signed-in account the invitation's project role."""
         self._session_only(c)
         invite = accounts.find_invite(self.db, str(c.json().get("token", "")))
@@ -1616,7 +1529,7 @@ class App:
         self._audit_invite(c, c.user["username"], "invite_join", invite.row)
         return {"ok": True}
 
-    def project_usage(self, c: "Request", pid: str) -> dict[str, Any]:
+    def project_usage(self, c: Request, pid: str) -> dict[str, Any]:
         p = self._project(pid)
         pol = p["policy"]
         history = self.db.q("SELECT day, calls, tokens_in, tokens_out FROM llm_usage WHERE project_id=? ORDER BY day DESC LIMIT 30", (p["id"],))
@@ -1629,21 +1542,21 @@ class App:
                 "limits": {k: pol[k] for k in ("daily_llm_calls", "daily_llm_tokens", "daily_llm_cost")},
                 "priced": budget_priced(pol), "history": history}
 
-    def project_threshold(self, c: "Request", pid: str) -> dict[str, Any]:
+    def project_threshold(self, c: Request, pid: str) -> dict[str, Any]:
         p = self._project(pid)
         rows = self.db.q("SELECT * FROM outbox WHERE project_id=? AND kind='issue_triage' AND status NOT IN ('pending') "
                          "ORDER BY id DESC LIMIT 2000", (p["id"],))
         return tune([self.db.outbox_row(r) for r in rows], p["policy"]["duplicate_threshold"])
 
-    def project_release_notes(self, c: "Request", pid: str) -> dict[str, Any]:
+    def project_release_notes(self, c: Request, pid: str) -> dict[str, Any]:
         p = self._project(pid)
-        days = _int(c.query.get("days"), 14, 1, 365)
+        days = integer(c.query.get("days"), 14, 1, 365)
         since = (datetime.now(timezone.utc) - timedelta(days=days)).replace(microsecond=0).isoformat()
         rows = self.db.q("SELECT * FROM outbox WHERE project_id=? AND kind='pr_review' AND status='published' AND published_at >= ? ORDER BY id DESC",
                          (p["id"], since))
         return {"days": days, **releasenotes.draft([self.db.outbox_row(r) for r in rows], f"{p['name']}: last {days} days")}
 
-    def project_backtest(self, c: "Request", pid: str) -> dict[str, Any]:
+    def project_backtest(self, c: Request, pid: str) -> dict[str, Any]:
         """Body: {policy: {changed fields}, limit?}. Replays the project's latest results under the proposed policy."""
         p = self._project(pid)
         b = c.json()
@@ -1654,13 +1567,13 @@ class App:
             proposed = normalize_policy({**p["policy"], **patch})
         except ValueError as exc:
             raise ApiError(400, str(exc))
-        rows = self.db.q("SELECT * FROM outbox WHERE project_id=? ORDER BY id DESC LIMIT ?", (p["id"], _int(b.get("limit"), 500, 1, 2000)))
+        rows = self.db.q("SELECT * FROM outbox WHERE project_id=? ORDER BY id DESC LIMIT ?", (p["id"], integer(b.get("limit"), 500, 1, 2000)))
         return backtest(proposed, [self.db.outbox_row(r) for r in rows])
 
-    def project_memory(self, c: "Request", pid: str) -> dict[str, Any]:
+    def project_memory(self, c: Request, pid: str) -> dict[str, Any]:
         p = self._project(pid)
         with StoreBundle(project_config(self.root, p)) as bundle:
-            issues = bundle.forums.search(c.query.get("q", ""), limit=_int(c.query.get("limit"), 50, 1, 200))
+            issues = bundle.forums.search(c.query.get("q", ""), limit=integer(c.query.get("limit"), 50, 1, 200))
             return {"stats": bundle.summary_stats(),
                     "issues": [{"id": i.external_id, "title": i.title, "status": i.status, "author": i.author,
                                 "updated_at": i.updated_at, "url": i.url, "labels": i.labels} for i in issues],
@@ -1669,7 +1582,7 @@ class App:
                                       "expertise": x.expertise_topics} for x in bundle.contributors.list_contributors()]}
 
     # ---- outbox -----------------------------------------------------------------------
-    def outbox_list(self, c: "Request") -> dict[str, Any]:
+    def outbox_list(self, c: Request) -> dict[str, Any]:
         search = ("x.target_title", "x.target_ref", "x.body", "x.verdict")
         where, params = self._filters(c, OUTBOX_STATUSES, search, {"in_flight": ("approved", "publishing")})
         recent = c.query.get("recent", "")
@@ -1685,9 +1598,9 @@ class App:
             params.append("" if who == "none" else c.user["username"] if who == "me" else who)
         if c.query.get("item"):  # open the page containing a linked review, even in a long queue
             newer = " AND ".join([*where, "x.id > ?"])
-            item_id = _int(c.query["item"], 0, 1, 2**63 - 1)
+            item_id = integer(c.query["item"], 0, 1, 2**63 - 1)
             n = self.db.q(f"SELECT COUNT(*) n FROM outbox x WHERE {newer}", [*params, item_id])[0]["n"]
-            limit = _int(c.query.get("limit"), 25, 1, 200)
+            limit = integer(c.query.get("limit"), 25, 1, 200)
             c.query["offset"] = str(n // limit * limit)
         page = self._page("outbox", where, params, c, "x.*", "x.id DESC")
         if c.query.get("item"):
@@ -1698,7 +1611,7 @@ class App:
             scope.append(visible_rows(c))
             if c.query.get("project_id"):
                 scope.append("x.project_id = ?")
-                args.append(_int(c.query["project_id"], 0))
+                args.append(integer(c.query["project_id"], 0))
             if since:
                 scope.append("COALESCE(NULLIF(x.published_at,''), x.decided_at) >= ?")
                 args.append(since)
@@ -1725,7 +1638,7 @@ class App:
 
     DIFF_MAX = 300_000  # characters sent to the browser
 
-    def outbox_compare(self, c: "Request", oid: str) -> dict[str, Any]:
+    def outbox_compare(self, c: Request, oid: str) -> dict[str, Any]:
         """Findings of this review against the previous review of the same pull request."""
         item = self._outbox(oid)
         if item["kind"] != "pr_review":
@@ -1744,7 +1657,7 @@ class App:
                 "resolved": [f for k, f in old.items() if k not in new],
                 "persisting": [f for k, f in new.items() if k in old]}
 
-    def outbox_diff(self, c: "Request", oid: str) -> dict[str, Any]:
+    def outbox_diff(self, c: Request, oid: str) -> dict[str, Any]:
         """The PR diff a review was written against, from the project's review memory."""
         item = self._outbox(oid)
         review_id = (item.get("detail") or {}).get("review_id")
@@ -1759,7 +1672,7 @@ class App:
         diff = row["diff_text"]
         return {"diff": diff[:self.DIFF_MAX], "truncated": len(diff) > self.DIFF_MAX}
 
-    def outbox_finding(self, c: "Request", oid: str) -> dict[str, Any]:
+    def outbox_finding(self, c: Request, oid: str) -> dict[str, Any]:
         """Dismiss (or restore) one finding of a pending review: it leaves the line comments and, if the text was not edited, the body."""
         item, b = outbox.load(self.db, int(oid), outbox.Undecided), c.json()
         fid = str(b.get("finding_id", ""))
@@ -1798,7 +1711,7 @@ class App:
         out["body_regenerated"] = not item.row["edited"]
         return out
 
-    def outbox_assign(self, c: "Request", oid: str) -> dict[str, Any]:
+    def outbox_assign(self, c: Request, oid: str) -> dict[str, Any]:
         """Give a pending item to a user (or to nobody with an empty name)."""
         item, who = outbox.load(self.db, int(oid), outbox.Undecided), str(c.json().get("assignee", "")).strip()
         if who and not self.db.one("SELECT 1 FROM users WHERE username=? AND active=1", (who,)):
@@ -1807,7 +1720,7 @@ class App:
         self.db.audit(c.user["username"], "outbox_assign", f"{oid} -> {who or 'nobody'}")
         return self._outbox_public(item.row)
 
-    def outbox_edit(self, c: "Request", oid: str) -> dict[str, Any]:
+    def outbox_edit(self, c: Request, oid: str) -> dict[str, Any]:
         b = c.json()
 
         def change(row: dict[str, Any]) -> dict[str, Any]:
@@ -1822,7 +1735,7 @@ class App:
         self.db.audit(c.user["username"], "outbox_edit", oid)
         return self._outbox_public(item.row)
 
-    def outbox_duplicate(self, c: "Request", oid: str) -> dict[str, Any]:
+    def outbox_duplicate(self, c: Request, oid: str) -> dict[str, Any]:
         """Correct a triage result: `duplicate_of` = one of the shown candidates, or "" for "not a duplicate"."""
         item, b = outbox.load(self.db, int(oid), outbox.Undecided), c.json()
         if item.row["kind"] != "issue_triage":
@@ -1852,7 +1765,7 @@ class App:
         self.db.audit(c.user["username"], "outbox_duplicate", f"{oid} -> {dup or 'not a duplicate'}")
         return self._outbox_public(item.row, True)
 
-    def _decide(self, c: "Request", oid: int, action: str) -> dict[str, Any]:
+    def _decide(self, c: Request, oid: int, action: str) -> dict[str, Any]:
         actor = c.user["username"]
         if action == "drop":
             dropped = outbox.load(self.db, oid, outbox.Droppable).drop(actor)
@@ -1867,10 +1780,10 @@ class App:
             self.db.audit(actor, "outbox_approve_vote", f"{oid} {len(after.row['detail']['approvals'])}/{outbox.votes_needed(after.row, policy)}")
         return after.row
 
-    def outbox_decide(self, c: "Request", oid: str, action: str) -> dict[str, Any]:
+    def outbox_decide(self, c: Request, oid: str, action: str) -> dict[str, Any]:
         return self._outbox_public(self._decide(c, int(oid), action))
 
-    def outbox_bulk(self, c: "Request") -> dict[str, Any]:
+    def outbox_bulk(self, c: Request) -> dict[str, Any]:
         b = c.json()
         ids, action = b.get("ids"), b.get("action")
         if action not in ("approve", "drop", "label") or not isinstance(ids, list) or not all(isinstance(i, int) for i in ids):
@@ -1896,12 +1809,12 @@ class App:
         return {"updated": done}
 
     # ---- webhooks ---------------------------------------------------------------------
-    def webhook(self, c: "Request", slug: str, handler: Any = handle_webhook, tracker: bool = False) -> dict[str, Any]:
+    def webhook(self, c: Request, slug: str, handler: Any = handle_webhook, tracker: bool = False) -> dict[str, Any]:
         p = self.db.get_project_by_slug(slug)
         if not p:
             raise ApiError(404, "unknown project")
         event, delivery = delivery_meta(c.headers)
-        size = _int(c.headers.get("Content-Length"), 0, 0, 10**12)
+        size = integer(c.headers.get("Content-Length"), 0, 0, 10**12)
         try:
             body = c.body(MAX_HOOK_BODY)
             result = handler(self.db, p, c.headers, body, tracker=True) if tracker else handler(self.db, p, c.headers, body)
@@ -1918,7 +1831,7 @@ class App:
         self.webhook_counts.inc(slug, result["status"])
         return result
 
-    def slack_action(self, c: "Request") -> dict[str, Any]:
+    def slack_action(self, c: Request) -> dict[str, Any]:
         """Approve/Drop buttons on Slack messages. Slack signs the call; the Slack username must equal an rrm username."""
         key = os.environ.get("RRM_SLACK_SIGNING_SECRET", "")
         if not key:
@@ -1948,7 +1861,7 @@ class App:
             return {"response_type": "ephemeral", "replace_original": False, "text": str(exc)}
         return {"replace_original": True, "text": f"#{oid} {'approved' if action == 'approve' else 'dropped'} by {who}."}
 
-    def sarif_upload(self, c: "Request", slug: str) -> dict[str, Any]:
+    def sarif_upload(self, c: Request, slug: str) -> dict[str, Any]:
         p = self.db.get_project_by_slug(slug)
         if not p:
             raise ApiError(404, "unknown project")
@@ -1969,7 +1882,7 @@ class App:
                   (p["id"], ref, json.dumps(results), now_iso()))
         return {"stored": len(results)}
 
-    def deliveries_list(self, c: "Request") -> dict[str, Any]:
+    def deliveries_list(self, c: Request) -> dict[str, Any]:
         where, params = self._filters(c)
         outcome = c.query.get("outcome", "")
         if outcome and outcome != "all":
@@ -1980,7 +1893,7 @@ class App:
                           "x.received_at, x.payload IS NOT NULL AS has_payload, "
                           "(SELECT slug FROM projects WHERE id = x.project_id) AS project_slug", "x.id DESC")
 
-    def redeliver(self, c: "Request", did: str) -> dict[str, Any]:
+    def redeliver(self, c: Request, did: str) -> dict[str, Any]:
         d = self.db.get_delivery(int(did))
         if not d:
             raise ApiError(404, "delivery not found")
@@ -2001,7 +1914,7 @@ class App:
                            "AND delivery_id LIKE '%~replay-%'", (p["id"], since))["n"]
         return max(0, REPLAY_HOURLY_CAP - used)
 
-    def _replay(self, c: "Request", p: dict[str, Any], d: dict[str, Any]) -> dict[str, Any]:
+    def _replay(self, c: Request, p: dict[str, Any], d: dict[str, Any]) -> dict[str, Any]:
         replay_id = f"{d['delivery_id'].split('~replay-')[0]}~replay-{secrets.token_hex(3)}"
         try:
             result = replay_webhook(self.db, p, d["headers"], d["payload"], replay_id)
@@ -2013,7 +1926,7 @@ class App:
         self.webhook_counts.inc(p["slug"], result["status"])
         return result
 
-    def redeliver_ignored(self, c: "Request", pid: str) -> dict[str, Any]:
+    def redeliver_ignored(self, c: Request, pid: str) -> dict[str, Any]:
         """Replay every ignored delivery of a project (oldest first) that was not already replayed into a job."""
         p = self._project(pid)
         if not p["enabled"]:
@@ -2032,7 +1945,7 @@ class App:
                       f"{p['slug']}: " + ", ".join(f"{k}={v}" for k, v in out.items()))
         return out
 
-    def redeliver_failed(self, c: "Request", pid: str) -> dict[str, Any]:
+    def redeliver_failed(self, c: Request, pid: str) -> dict[str, Any]:
         """Replay accepted deliveries whose job failed, unless a later replay already produced a job for them."""
         p = self._project(pid)
         if not p["enabled"]:
@@ -2052,17 +1965,17 @@ class App:
                       f"{p['slug']}: " + ", ".join(f"{k}={v}" for k, v in out.items()))
         return out
 
-    def redeliver_all(self, c: "Request", pid: str) -> dict[str, Any]:
+    def redeliver_all(self, c: Request, pid: str) -> dict[str, Any]:
         """Replay every original stored payload (not earlier replays), oldest first, one page per call.
 
         Pass the returned `next_after` as `after` to continue; it is absent on the last page."""
         return self._replay_originals(c, pid, "webhook_redeliver_all")
 
-    def redeliver_range(self, c: "Request", pid: str) -> dict[str, Any]:
+    def redeliver_range(self, c: Request, pid: str) -> dict[str, Any]:
         """Like redeliver_all, limited to deliveries received in [since, until); at least one bound is required."""
         return self._replay_originals(c, pid, "webhook_redeliver_range", ranged=True)
 
-    def _replay_originals(self, c: "Request", pid: str, action: str, ranged: bool = False) -> dict[str, Any]:
+    def _replay_originals(self, c: Request, pid: str, action: str, ranged: bool = False) -> dict[str, Any]:
         p, b = self._project(pid), c.json()
         after = b.get("after", 0)
         if isinstance(after, bool) or not isinstance(after, int) or after < 0:
@@ -2094,7 +2007,7 @@ class App:
         self.db.audit(c.user["username"], action, f"{detail}: " + ", ".join(f"{k}={v}" for k, v in out.items()))
         return out
 
-    def _replay_many(self, c: "Request", p: dict[str, Any], ids: list[int], dry: bool = False) -> dict[str, Any]:
+    def _replay_many(self, c: Request, p: dict[str, Any], ids: list[int], dry: bool = False) -> dict[str, Any]:
         """Replay `ids`, or with `dry` only report them. Stops early (`capped`) at the hourly replay limit."""
         if dry:
             return {"dry_run": True, "would_replay": len(ids), "delivery_ids": ids}
@@ -2113,7 +2026,7 @@ class App:
             out[status if status in ("queued", "ignored") else "ignored"] += 1
         return out
 
-    def redeliver_selected(self, c: "Request", pid: str) -> dict[str, Any]:
+    def redeliver_selected(self, c: Request, pid: str) -> dict[str, Any]:
         """Replay the chosen deliveries of one project; ids that are foreign or have no stored payload are skipped."""
         p = self._project(pid)
         ids = c.json().get("delivery_ids")
@@ -2148,7 +2061,7 @@ def _bugzilla_products(adapter: BugzillaForgeAdapter) -> list[str]:
         raise ApiError(502, str(exc)) from None
 
 
-def _dry(c: "Request") -> bool:
+def _dry(c: Request) -> bool:
     return bool(c.json().get("dry_run"))
 
 
@@ -2165,132 +2078,6 @@ def _bound(value: Any, name: str, end: bool) -> str:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat()
-
-
-class Request:
-    def __init__(self, handler: "Handler") -> None:
-        self.h, self.db = handler, handler.app.db
-        self.method = handler.command
-        parsed = urlparse(handler.path)
-        self.path = parsed.path
-        self.query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
-        self.headers = handler.headers
-        self.ip = handler.app.client_ip(handler.client_address[0], handler.headers.get("X-Forwarded-For", ""))
-        self.user: dict[str, Any] | None = None
-        self.set_cookie = ""
-        self.via_token = False  # authenticated with an API token instead of a session cookie
-        self._body: bytes | None = None
-        cookie = handler.headers.get("Cookie", "")
-        self.cookie_token = next((p.split("=", 1)[1] for p in (x.strip() for x in cookie.split(";"))
-                                  if p.startswith(f"{COOKIE}=")), "")
-
-    def body(self, limit: int = MAX_API_BODY) -> bytes:
-        if self._body is None:
-            try:
-                n = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                raise ApiError(400, "bad Content-Length") from None
-            if n > limit:
-                raise ApiError(413, "request body too large")
-            self._body = self.h.rfile.read(n)
-        return self._body
-
-    def json(self) -> dict[str, Any]:
-        try:
-            data = json.loads(self.body() or b"{}")
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise ApiError(400, "body must be valid JSON") from None
-        if not isinstance(data, dict):
-            raise ApiError(400, "body must be a JSON object")
-        return data
-
-
-class Handler(BaseHTTPRequestHandler):
-    server_version = "rrm-web"
-    app: App  # set on the subclass created by make_server
-
-    def log_message(self, fmt: str, *args: Any) -> None:
-        log.info("%s %s", self.address_string(), fmt % args)
-
-    def _send(self, status: int, payload: bytes, ctype: str, extra: dict[str, Any] | None = None) -> None:
-        self.send_response(status)
-        self.send_header("X-Request-Id", trace.current.get())
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(payload)))
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-        self.send_header("Cache-Control", "no-store")
-        for k, v in (extra or {}).items():
-            for one in (v if isinstance(v, list) else [v]):
-                self.send_header(k, one)
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(payload)
-
-    def _json(self, status: int, obj: Any, cookie: str = "") -> None:
-        self._send(status, json.dumps(obj).encode(), "application/json", {"Set-Cookie": cookie} if cookie else None)
-
-    def _dispatch(self) -> None:
-        trace.current.set(trace.accept(self.headers.get("X-Request-Id")))
-        req = Request(self)
-        try:
-            if self.command in ("GET", "HEAD") and req.path in STATIC_FILES:
-                name, ctype = STATIC_FILES[req.path]
-                return self._send(200, (STATIC_DIR / name).read_bytes(), ctype)
-            allowed_methods = set()
-            for route in self.app.routes:
-                m = route.pattern.match(req.path)
-                if not m:
-                    continue
-                allowed_methods.add(route.method)
-                if route.method != self.command:
-                    continue
-                if route.role != "public":
-                    bearer = req.headers.get("Authorization", "")
-                    if bearer.startswith("Bearer rrm_"):
-                        req.user, req.via_token = self.app.db.token_user(bearer[7:]), True
-                    else:
-                        req.user = self.app.db.session_user(req.cookie_token)
-                    if not req.user:
-                        raise ApiError(401, "authentication required")
-                    if not admits(req, route, m.groups()):
-                        raise ApiError(403, f"requires the {route.role} role")
-                if self.command != "GET" and req.path.startswith("/api/") and req.headers.get("X-Requested-With") != "rrm" and not req.via_token:
-                    raise ApiError(403, "missing X-Requested-With header")  # CSRF guard; SameSite=Strict is the first layer
-                result = route.fn(req, *m.groups())
-                if isinstance(result, Stream):
-                    return result.run(self)
-                if isinstance(result, Redirect):
-                    return self._send(302, b"", "text/plain", {"Location": result.url, "Set-Cookie": result.cookies})
-                if isinstance(result, Text):
-                    extra = {"Content-Disposition": f'attachment; filename="{result.filename}"'} if result.filename else None
-                    return self._send(200, result.body, result.content_type, extra)
-                if isinstance(result, Status):
-                    return self._send(result.status, json.dumps(result.body).encode() if result.body is not None else b"", SCIM_TYPE)
-                if req.path.startswith("/scim/"):
-                    return self._send(200, json.dumps(result).encode(), SCIM_TYPE)
-                return self._json(200, result, req.set_cookie)
-            if allowed_methods:
-                raise ApiError(405, "method not allowed")
-            raise ApiError(404, "not found")
-        except typestate.NotFound as exc:
-            self._json(404, {"error": str(exc)})
-        except typestate.WrongState as exc:
-            self._json(409, {"error": str(exc)})
-        except ApiError as exc:
-            if req.path.startswith("/scim/"):
-                self._send(exc.status, json.dumps(scim.error_body(exc.status, exc.message, exc.scim_type)).encode(), SCIM_TYPE)
-            else:
-                self._json(exc.status, {"error": exc.message})
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        except Exception:
-            log.exception("unhandled error for %s %s", self.command, self.path)
-            self._json(500, {"error": "internal server error"})
-
-    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = _dispatch
 
 
 def make_server(app: App, host: str = "127.0.0.1", port: int = 8080, *, tls: tuple[str, str] | None = None) -> ThreadingHTTPServer:
